@@ -19,6 +19,7 @@ from .advanced_options_input import (
 from .advanced_options_native_adapters import (
     AdvancedOptionsNativeInputBundle,
 )
+from .advanced_options_lane_funnel import lane_funnel_executors  # G106 FU1 (Nov 19): OFF = the executors as they are
 from .advanced_options_producers import AdvancedOptionsProducerPlan
 from .advanced_options_reference_state import (
     AdvancedOptionsReferenceState,
@@ -369,7 +370,7 @@ class AdvancedOptionsCanonicalLoaders:
             input_stage.control_plane,
             input_stage.input_gate,
             facts.input_receipt,
-            facts.native_inputs.executors(),
+            lane_funnel_executors(facts.native_inputs),  # G106 FU1: OFF = facts.native_inputs.executors()
             input_stage.reference_generation,
             facts.reference_repository,
             facts.evidence_builder,

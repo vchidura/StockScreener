@@ -990,6 +990,11 @@ def _load_o1(
     vertical_tolerance = None
     if vertical_policy is not None and o1dv_mark_tolerance_mode() is O1DVMarkToleranceMode.RECORD:
         vertical_tolerance = tolerance_inputs(vertical_inputs, plan)
+    # G106 FU4 (Nov 19): REALTIME_V3_PKG_HORIZON (OFF = nothing). RECORD keeps the event quotes, cutoff marks, spots and
+    # valuation inputs this load already holds for the PKG_HORIZON_RECORD line (no read); never raises.
+    from .advanced_options_pkg_horizon import note_pkg_horizon_inputs
+
+    note_pkg_horizon_inputs(plan, rows, vertical_inputs)
     # G106 AL7: REALTIME_V3_O1_AGGRESSOR_SIDE (OFF = today: nothing read). An invalid value raises here, so the window
     # fails loudly. RECORD/ON: one guarded read of the session's stored prints of the contracts at O1's ratio.
     aggressor_mode = o1_aggressor_side_mode()
@@ -1808,6 +1813,10 @@ def _os_participation_inputs(cursor, plan, captured):
             for row in cursor.fetchall()
         )
     vertical = load_o1_vertical_inputs_cursor(cursor, plan) if live_underlyings else None
+    # G106 FU4 (Nov 19): REALTIME_V3_PKG_HORIZON=RECORD keeps these 5m bars (ATR5M seed) and marks; OFF: nothing.
+    from .advanced_options_pkg_horizon import note_pkg_horizon_bars
+
+    note_pkg_horizon_bars(plan.cutoff, intraday, vertical)
     return signals, prints, vertical
 
 
@@ -1846,6 +1855,13 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         contract = vertical.by_ticker[ticker]
         return usable_mark(contract, vertical.marks, unmarked, plan.cutoff)
 
+    # G106 FU3: the stock-only arm (None = REALTIME_V3_OS_STOCK_ARM OFF and confirmation not STOCK_ONLY: nothing runs)
+    from .advanced_options_os_stock_arm import (
+        STOCK_ONLY_EVENT_KEY, attach_stock_arm, stock_arm_window, sticky_stock_outcome,
+    )
+
+    stock = stock_arm_window(plan, vertical, marked, policy)
+    stock_only = stock is not None and stock.applied
     result = []
     for detector in (DetectorFamily.OS1, DetectorFamily.OS2):
         lane, identity = lanes[detector]
@@ -1872,6 +1888,8 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
             )
             for signal, first_window in signals.get(detector.value, ())
         )
+        if stock is not None:  # STOCK_ONLY: the arm decides; RECORD: the outcomes unchanged (the same objects)
+            outcomes = stock.apply(detector.value, signals.get(detector.value, ()), outcomes)
         record = OSParticipationLaneRecord(detector.value, mode, policy, plan.cutoff, outcomes=outcomes,
                                            refill_mode=refill_mode)
         if mode is not OSParticipationMode.ON:
@@ -1880,18 +1898,24 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         by_signal = {str(signal.signal_id): signal for signal, _ in signals.get(detector.value, ())}
         event_ids = {
             outcome.signal.signal_id: os_participation_event_id(
-                detector.value, outcome.signal.signal_id, outcome.confirmed_contract)
+                detector.value, outcome.signal.signal_id,
+                STOCK_ONLY_EVENT_KEY if stock_only else outcome.confirmed_contract)
             for outcome in outcomes
         }
+        held = {}  # STOCK_ONLY: a stored package unmarked at this window keeps its event (no second package)
         stored = _packages_for_events(
             cursor,
             cohort_id=plan.control_plane.cohort_id,
-            event_ids=tuple(event_ids[outcome.signal.signal_id] for outcome in outcomes if outcome.confirmed),
+            event_ids=tuple(event_ids[outcome.signal.signal_id] for outcome in outcomes
+                            if outcome.confirmed or stock_only),
             unmarked_instrument_ids=plan.unmarked_instrument_ids,
+            **({"filtered_out": held} if stock_only else {}),
         )
         invocations = []
         for outcome in outcomes:
             event_id = event_ids[outcome.signal.signal_id]
+            if stock_only:  # one package per signal: a stored package keeps its contract
+                outcome = sticky_stock_outcome(outcome, stored.get(event_id) or held.get(event_id))
             package = None
             if outcome.confirmed:
                 package = stored.get(event_id)
@@ -1912,7 +1936,11 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         if refill_mode is OSRefillMode.ON:
             # The refill (ON) chose the v2 contracts, so its policy joins the v2 identity (OFF / RECORD: unchanged).
             v2_identity = (*v2_identity, ("OS_REFILL", OS_REFILL_POLICY_SHA256))
+        if stock_only:  # the record shows the outcomes the invocations carry (stored contracts kept)
+            record = replace(record, outcomes=tuple(row.outcome for row in invocations))
         result.append((AdvancedOptionsLaneInputs(tuple(invocations), record=record), v2_identity))
+    if stock is not None:  # REALTIME_V3_OS_STOCK_ARM=RECORD: the arm's record rides on each lane's v2 record
+        result = [(attach_stock_arm(lane, stock), identity) for lane, identity in result]
     return result[0], result[1]
 
 
@@ -1936,6 +1964,11 @@ def assemble_advanced_options_native_inputs_cursor(
     else:
         o1_vertical = {}
         o1, o1_identity = _load_o1(cursor, plan, evidence, vertical_out=o1_vertical)
+    # G106 O1 identity split (Nov 19): REALTIME_V3_O1_IDENTITY (OFF = the lane as it is, nothing read); RECORD = one
+    # guarded read of the O1 names' 5m bars attached to the lane (never in an identity). Never raises.
+    from .advanced_options_o1_identity import attach_o1_identity_inputs
+
+    o1 = attach_o1_identity_inputs(cursor, plan, o1)
     # G106 AL5: REALTIME_V3_OS_PARTICIPATION (OFF = today: nothing captured, nothing read). Invalid value: raises.
     os_mode = os_participation_mode()
     os_captured = (

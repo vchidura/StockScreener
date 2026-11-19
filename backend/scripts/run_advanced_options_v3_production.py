@@ -472,6 +472,10 @@ def _docker_service_main(argv) -> int | None:
         os_participation_policy()
         # G106 review (Nov 19): REALTIME_V3_OS_REFILL (OFF / RECORD / ON), the OS expression refill.
         os_refill_mode()
+        # G106 FU3 (Nov 19): REALTIME_V3_OS_STOCK_ARM (OFF / RECORD), the OS stock-only arm's record.
+        from realtime.advanced_options_os_stock_arm import os_stock_arm_mode
+
+        os_stock_arm_mode()
         # G106 AL6 / AL7: REALTIME_V3_O1_ZERO_DTE and REALTIME_V3_O1_AGGRESSOR_SIDE (OFF / RECORD / ON) and their
         # thresholds (REALTIME_V3_O1_MIN_DTE, REALTIME_V3_O1_AGGRESSOR_MIN_DOMINANCE_PCT / _MIN_SIDE_PREMIUM).
         from realtime.advanced_options_o1_gates import (
@@ -491,12 +495,21 @@ def _docker_service_main(argv) -> int | None:
 
         o1_episodes_mode()
         o1_episode_policy()
+        # G106 O1 identity split (Nov 19): REALTIME_V3_O1_IDENTITY (OFF / RECORD; ON is not built and refused).
+        from realtime.advanced_options_o1_identity import o1_identity_mode
+
+        o1_identity_mode()
         # G106 O1 tuning (Nov 18): REALTIME_V3_O1_AGGRESSOR_POLICY (STRICT / CONTRADICTION_ONLY) is read by
         # o1_aggressor_side_policy() above; REALTIME_V3_OPTIONS_ALERT_CONTEXT (OFF / RECORD), RECORD loads the page's
         # exposure modules here.
         from realtime.advanced_options_alert_context import prepare_options_alert_context
 
         prepare_options_alert_context()
+        # G106 FU4 (Nov 19): REALTIME_V3_PKG_HORIZON (OFF / RECORD): an invalid value stops the window service here;
+        # RECORD reads and hashes its policy file here.
+        from realtime.advanced_options_pkg_horizon import prepare_pkg_horizon
+
+        prepare_pkg_horizon()
         # --- G106 D5 F0DTE BEGIN: REALTIME_V3_F0DTE (OFF / RECORD / ON) and its integer thresholds
         # (REALTIME_V3_F0DTE_*): an invalid value stops the window service here (never silently OFF).
         from realtime.advanced_options_f0dte import f0dte_mode, f0dte_policy
@@ -504,6 +517,11 @@ def _docker_service_main(argv) -> int | None:
         f0dte_mode()
         f0dte_policy()
         # --- G106 D5 F0DTE END
+        # --- G106 FU1 (Nov 19): REALTIME_V3_LANE_FUNNEL (OFF / RECORD): an invalid value stops the window service here.
+        from realtime.advanced_options_lane_funnel import lane_funnel_mode
+
+        lane_funnel_mode()
+        # --- end G106 FU1
         # --- Nov 18 night (stream W): REALTIME_V3_WINDOW_INPUT_SNAPSHOT (G102 R93, OFF / ON),
         # REALTIME_V3_WINDOW_SAFE_STOP (G102 R90, OFF / ON), REALTIME_V3_VTERM (G106 D11, OFF / RECORD),
         # REALTIME_V3_OS_DEBIT_VERTICAL (G106 D7, OFF / RECORD): an invalid value stops the window service here.

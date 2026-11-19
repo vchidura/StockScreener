@@ -50,6 +50,7 @@ from .advanced_options_o1_gates import O1GateRun
 from .advanced_options_alert_context import note_o1_alert_context, note_os_alert_context  # G106 alert context
 from .advanced_options_os_debit_vertical import log_os_debit_vertical_record  # G106 D7 (Nov 18 night)
 from .contracts import canonical_sha256
+from .advanced_options_lane_funnel import note_o1_finding, record_o1_lane_funnel  # G106 FU1 (Nov 19), RECORD only
 from .detector_adapters import (
     run_o1_adapter,
     run_o3_adapter,
@@ -109,6 +110,9 @@ class AdvancedOptionsLaneInputs:
     # (`advanced_options_os_debit_vertical.OSDebitVerticalLane`), logged by the executor. Never part of any identity
     # or comparison; None when the switch is OFF.
     os_vertical: object | None = field(default=None, compare=False)
+    # G106 O1 identity split (REALTIME_V3_O1_IDENTITY RECORD, Nov 19): the O1 names' 5m bars for the identity record
+    # (`advanced_options_o1_identity.O1IdentityInputs`). Never compared, never in an identity; None when OFF.
+    o1_identity: object | None = field(default=None, compare=False)
     # G106 O1 episodes (REALTIME_V3_O1_EPISODES RECORD/ON, Nov 19): the session's episode inputs
     # (`advanced_options_o1_episodes.O1EpisodeInputs`) for the O1 executor's rule. In the O1 input identity only under ON;
     # never compared; None when the switch is OFF.
@@ -506,6 +510,17 @@ def _log_o1_liquidity_floor_record(context, mode, entries, failures, policy=None
         }, ())
 
 
+def _note_pkg_horizon(lane, context, invocations, evaluations, extra=None) -> None:
+    """G106 FU4 (Nov 19): REALTIME_V3_PKG_HORIZON=RECORD notes the lane's invocations and evaluations (references) for
+    the window's PKG_HORIZON_RECORD line, written after the window has run; OFF: nothing. Never raises."""
+    try:
+        from .advanced_options_pkg_horizon import note_pkg_horizon
+
+        note_pkg_horizon(lane, context.cutoff, invocations, evaluations, extra)
+    except Exception:  # noqa: BLE001 - recording never fails the window
+        pass
+
+
 # --- G106 D5 F0DTE BEGIN
 def _f0dte_evaluations(context) -> tuple:
     """G106 D5 (REALTIME_V3_F0DTE=ON): the F0DTE alerts the window's F0DTE run left for this cutoff
@@ -555,6 +570,7 @@ def build_advanced_o1_executor(
                 decision_at=invocation.source.received_at,
             )
             finding = result.output
+            note_o1_finding(context.cutoff, invocation.event_id, finding)  # G106 FU1: OFF returns at once
             if floor_mode is not O1LiquidityFloorMode.OFF:
                 try:
                     floored = apply_activity_liquidity_floor(invocation.source, finding, floor_policy)
@@ -622,15 +638,30 @@ def build_advanced_o1_executor(
         if episodes is not None:
             evaluations = episodes.apply(evaluations, context.cutoff)
         # --- end G106 O1 episodes ---
+        # --- G106 FU1 (Nov 19): REALTIME_V3_LANE_FUNNEL (OFF = returns at once). RECORD: the O1 LANE_FUNNEL_RECORD
+        # line from what this window computed above (after the episode rule; F0DTE has its own); never raises. ---
+        record_o1_lane_funnel(context.cutoff, inputs, evaluations, floor_mode=floor_mode, floor_policy=floor_policy,
+                              floor_entries=floor_entries, floor_failures=floor_failures, gates=gates,
+                              vertical_entries=vertical_entries, selection_enabled=O1_PACKAGE_SELECTION_ENABLED,
+                              unavailable_reasons=unavailable_reasons)
+        # --- end G106 FU1 ---
         # --- G106 O1 tuning (Nov 18): REALTIME_V3_OPTIONS_ALERT_CONTEXT (OFF = nothing); notes only, never raises ---
         note_o1_alert_context(context.cutoff, evaluations, inputs.invocations)
         # --- end G106 alert context ---
+        # --- G106 O1 identity split (Nov 19): REALTIME_V3_O1_IDENTITY (OFF = nothing); RECORD = one O1_IDENTITY_RECORD
+        # line classifying every detected event (O1_ACTIVITY / O1_FLOW_DIRECTIONAL / O1_STOCK_CONFIRMED). Changes
+        # nothing; never raises. ---
+        from .advanced_options_o1_identity import record_o1_identity
+
+        record_o1_identity(context.cutoff, evaluations, inputs)
+        # --- end G106 O1 identity ---
         # --- G106 D5 F0DTE BEGIN (REALTIME_V3_F0DTE=ON): this window's 0DTE alerts ride the O1 lane (the cycle's
         # detector set is fixed by the control plane). OFF / RECORD: nothing is added. An UNAVAILABLE O1 lane cannot
         # carry evaluations, so F0DTE adds none then. Never raises.
         if unavailable_reasons is None or evaluations:
             evaluations.extend(_f0dte_evaluations(context))
         # --- G106 D5 F0DTE END
+        _note_pkg_horizon("O1", context, inputs.invocations, evaluations)  # G106 FU4: OFF = nothing; never raises
         if unavailable_reasons is not None and not evaluations:
             return AdvancedOptionsNativeLaneResult(
                 NativeLaneState.UNAVAILABLE,
@@ -683,6 +714,7 @@ def build_advanced_o3_executor(
                 _plain(observation),
                 invocation.package,
             ))
+        _note_pkg_horizon("O3", context, inputs.invocations, evaluations)  # G106 FU4: OFF = nothing; never raises
         return AdvancedOptionsNativeLaneResult(
             NativeLaneState.COMPLETE,
             (),
@@ -770,6 +802,8 @@ def build_advanced_os_executor(
         # --- end G106 alert context ---
         # G106 D7 (REALTIME_V3_OS_DEBIT_VERTICAL RECORD; OFF: os_vertical is None, nothing logged); never raises.
         log_os_debit_vertical_record(detector.value, context.cutoff, inputs.os_vertical, evaluations)
+        # G106 FU4: OFF = nothing; never raises.
+        _note_pkg_horizon(detector.value, context, inputs.invocations, evaluations, inputs.os_vertical)
         return AdvancedOptionsNativeLaneResult(
             NativeLaneState.COMPLETE,
             (),

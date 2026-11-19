@@ -1,0 +1,53 @@
+{
+  "version": "pkg-horizon-v1",
+  "description": "G106 FU4 (Nov 19 2026): RECORD-only evaluation of every option package the Options window builds or records, at the setup's horizon. Conservative entry (debit = bought asks - sold bids, credit = sold bids - bought asks) next to the midpoint entry; leg quote age and cross-leg skew; Black-Scholes repricing of each leg on its own IV at TARGET, STOP and TIME_EXIT (spot unchanged), each at IV -2 / 0 / +2 vol points; P/L against the conservative entry; reward/risk at the horizon against reward/risk at expiry. No decision, identity, hash or write depends on it (review G106_DETECTOR_QUALITY_REVIEW_20261118 section 5).",
+  "review_source": "docs/g106/G106_DETECTOR_QUALITY_REVIEW_20261118.md#5",
+  "seeds": {
+    "horizon_minutes": 60,
+    "horizon_minutes_note": "SEED. Intraday horizon from the cutoff when the setup has no time exit of its own (O1, OS1/OS2, O3, the debit-vertical RECORD lanes); capped at the package's exit deadline and the earliest leg expiry close. F0DTE uses its own time exit (the package's exit deadline: +45 min or 15 min before the close).",
+    "move_basis_order": ["ATR5M", "IMPLIED_MOVE"],
+    "move_basis_note": "SEED. The move a seeded TARGET / STOP uses. ATR5M = the mean true range of the underlying's last 5-minute RTH bars the window holds in memory (the OS v2 read, REALTIME_V3_OS_PARTICIPATION RECORD/ON: the last <= 9 final LIVE_OBSERVED bars of the session), scaled to the horizon by sqrt(horizon minutes / 5). IMPLIED_MOVE (when the window has fewer bars than atr5m_minimum_true_ranges + 1) = spot x the anchor leg's IV x sqrt(horizon in years, calendar seconds / (365 x 86400)), the OA2 basis.",
+    "atr5m_minimum_true_ranges": 3,
+    "atr5m_maximum_bars": 9,
+    "target_move_multiple": "1.0",
+    "stop_move_multiple": "1.0",
+    "target_stop_note": "SEED. A seeded TARGET = spot + direction x 1.0 x move; a seeded STOP = spot - direction x 1.0 x move (the same against).",
+    "iv_shift_vol_points": "2",
+    "iv_shift_note": "SEED. Each scenario is also valued with every leg's IV shifted by -2 and +2 vol points (absolute, 0.02), floored at minimum_iv.",
+    "minimum_iv": "0.01",
+    "maximum_leg_age_seconds": 5,
+    "maximum_leg_age_note": "SEED. Flag LEG_AGE when a leg's valuation quote is older than this at the cutoff (the common mark rule is 1 s; the Nov 19 mark-tolerance experiment records 5 s / 15 s). Flag only.",
+    "maximum_cross_leg_skew_seconds": 1,
+    "maximum_cross_leg_skew_note": "SEED. Flag LEG_SKEW when the legs' quote times differ by more than this. Flag only.",
+    "fallback_risk_free_rate": "0",
+    "fallback_dividend_yield": "0",
+    "fallback_rate_note": "SEED. Used only when the window's reference state has no valuation input for the leg's (underlying, expiry); the item is flagged RATE_FALLBACK."
+  },
+  "setup_levels": {
+    "O1": "TARGET = the OA2 model target (option_alert_valuation.MODEL_EXIT_POLICY: spot + direction x target_sigma (1.0) x spot x IV of the event contract x sqrt(years from the cutoff to the package's exit deadline)); STOP = the O1 episode invalidation (spot x (1 - direction x invalidation_adverse_move_bp / 10000), 150 bp, the O1 episodes policy of the process); horizon = SEED. Direction = the event contract's type (call +1, put -1). Applies to the O1 package and the O1 debit-vertical RECORD/ON vertical.",
+    "OS1_OS2": "TARGET = the stock signal's target (trigger + direction x |trigger - prior close|); STOP = the signal's stop (the prior close); horizon = SEED. Applies to the OS package (v1 pairing or v2 ON) and the D7 OS debit-vertical RECORD vertical.",
+    "O3": "STOP = the invocation's structural invalidation; TARGET = SEED move in the confirmed direction; horizon = SEED.",
+    "F0DTE": "Horizon = the package's exit deadline (the F0DTE time exit); TARGET / STOP = SEED move in / against the alert's direction (the F0DTE management targets are premium fractions, +50% / -35%, visible in the P/L fractions)."
+  },
+  "pricing": {
+    "conservative_entry": "per share, package convention SELL +, BUY -: sum over SELL legs of bid x ratio - sum over BUY legs of ask x ratio (a debit is negative). Quote-based estimate, not a fill.",
+    "midpoint_entry": "the same with each leg's midpoint of the same quote",
+    "cost": "midpoint entry - conservative entry (>= 0): the half spreads paid at entry; a conservative exit would cost about the same again (not charged in the P/L)",
+    "valuation_quote": "per leg, the freshest quote the window holds: the window's cutoff mark (ADVANCED_NBBO evidence at or before the cutoff) when there is one, else the package's own quote (O1: the event's recorded NBBO; O3: its leg snapshot; F0DTE: the cutoff quote in its payload), else the package's entry mark (no sides: no conservative entry, P/L against the midpoint, flag NO_QUOTE_SIDES)"
+  },
+  "valuation": {
+    "model": "Black-Scholes-Merton (options.analytics.greeks.price_and_greeks), European, continuous dividend yield; a leg past its expiry close is worth its intrinsic value",
+    "iv": "each leg's own IV, solved (options.analytics.greeks.solve_local_greeks) from its valuation midpoint at the cutoff with the cutoff spot, so the model reprices the entry midpoint exactly; a leg whose IV is not identifiable takes the IV of another leg of the package with the same expiry (flag IV_PARTNER), else the package has no scenario values (reason IV_UNAVAILABLE)",
+    "time": "calendar seconds from the time to the expiry's session close / (365 x 86400) (continuous; the production whole-day convention would leave a multi-day contract no intraday decay)",
+    "spot": "the window's spot for the underlying (rolling-state tick price, `spots_from_rolling_state`), else the package's own (debit vertical, O3 snapshot, F0DTE payload)",
+    "rate_dividend": "the window's reference-state valuation input for (underlying, expiry); O3 legs carry their own",
+    "time_zero": "the window's cutoff"
+  },
+  "outputs": {
+    "pl": "per share, position value at the scenario + conservative entry (midpoint entry when the legs have no sides); arrays are [IV -2, IV, IV +2]; T = TARGET, S = STOP, X = TIME_EXIT (spot unchanged); E = the package's exit deadline, spot and IV unchanged",
+    "rr_horizon": "pl T / -pl S at IV (None when the STOP scenario does not lose)",
+    "rr_expiry": "expiry payoff P/L at the TARGET level / -expiry payoff P/L at the STOP level (None when the STOP level does not lose at expiry)",
+    "rr_expiry_max": "maximum expiry profit / maximum expiry loss over all spots (None when unbounded)"
+  },
+  "execution_permission": false
+}

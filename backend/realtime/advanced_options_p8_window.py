@@ -1303,6 +1303,12 @@ def build_and_run_p8_serial_window(
         underlyings=tuple(control.universe.option_underlyings), window_id=str(binding.window_id),
     )
     # --- end G106 D11 ---
+    # --- G106 FU4 (Nov 19): REALTIME_V3_PKG_HORIZON (OFF = nothing). RECORD: one PKG_HORIZON_RECORD line per window
+    # (every package the lanes built or recorded, repriced at the setup's horizon), in memory, no read; never raises. ---
+    from .advanced_options_pkg_horizon import record_pkg_horizon
+
+    record_pkg_horizon(cutoff=cutoff, window_id=str(binding.window_id))
+    # --- end G106 FU4 ---
     if started.enabled != frozenset(runners):
         raise RuntimeError("P8 serial stage membership changed")
     return {

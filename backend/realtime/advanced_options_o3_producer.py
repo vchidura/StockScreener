@@ -37,6 +37,7 @@ from time import monotonic as _monotonic
 from typing import Callable, Mapping, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from .advanced_options_lane_funnel import lane_funnel_recording, note_o3_assembly  # G106 FU1 (Nov 19)
 from .advanced_options_o3_inputs import (
     O3_INPUTS_CONTRACT,
     CreditVertical,
@@ -545,10 +546,11 @@ def assemble_o3_inputs(
         )
 
     today_outcomes: dict[str, O3InputRecord | tuple[str, ...]] = {}
+    funnel = lane_funnel_recording()  # G106 FU1: REALTIME_V3_LANE_FUNNEL=RECORD keeps each vertical's outcome too
     if refill_mode is not O3RefillMode.ON:
         for vertical in candidates:
             outcome = evaluate(vertical)
-            if refill_mode is O3RefillMode.RECORD:
+            if refill_mode is O3RefillMode.RECORD or funnel:
                 today_outcomes[vertical.identity_sha256] = outcome
             if isinstance(outcome, tuple):
                 for reason in outcome:
@@ -606,6 +608,10 @@ def assemble_o3_inputs(
                             tuple(sorted(by_underlying.get(underlying, Counter()).items())))
         for underlying in sorted(set(by_underlying) | set(considered))
     )
+    if funnel:  # G106 FU1: this cutoff's producer counts for the O3 LANE_FUNNEL_RECORD line; never raises
+        note_o3_assembly(cutoff, contracts=contracts, spots=spots_only, candidates=candidates, outcomes=today_outcomes,
+                         rejections=rejections, considered=candidates_considered, records=records,
+                         refill_mode=refill_mode, refill=refill)
     return O3InputBuild(tuple(records), tuple(sorted(rejections.items())), candidates_considered, outcomes,
                         refill=refill)
 

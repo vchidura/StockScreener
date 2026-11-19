@@ -40,7 +40,9 @@ hash is unchanged by them. Level context (no extra read; from the signal's own 1
 signal bar's close vs the prior day's high, low and close, in ATR14. The opening range is not included (the window loads
 only the last 9 5m bars). An ON path exists and stays unused: `REALTIME_V3_OS_PARTICIPATION_CONFIRMATION=FLOW20` (default
 RATIO) makes flow20 the v2 confirmation (the confirming contract = the floor-passing candidate of the signal's type with
-the largest ask-side premium) and is then stamped into the v2 policy document; anything but RATIO or FLOW20 refuses start.
+the largest ask-side premium) and is then stamped into the v2 policy document; STOCK_ONLY (G106 FU3, Nov 19) makes the
+stock-only arm the confirmation (`advanced_options_os_stock_arm`); anything but RATIO, FLOW20 or STOCK_ONLY refuses
+start.
 
 flow20 strict (G106 review Nov 18 section 4, Nov 19): every flow20 record also carries `strict`, a RECORD-only sub-verdict
 under named SEED thresholds (net in the signal's direction >= $50,000, |imbalance| >= 20%, classified premium >=
@@ -99,7 +101,7 @@ ASK, BID, INSIDE, COMPLEX = "AT_OR_ABOVE_ASK", "AT_OR_BELOW_BID", "INSIDE_SPREAD
 FLOW20_WINDOW_SECONDS = 1200
 FLOW20_DEFAULTS = {"minimum_net_premium": 0, "minimum_imbalance_pct": 0, "minimum_classified_premium": 0}
 FLOW20_CONFIDENCE = ("HIGH", "MEDIUM")
-CONFIRMATIONS = ("RATIO", "FLOW20")
+CONFIRMATIONS = ("RATIO", "FLOW20", "STOCK_ONLY")
 
 REASON_NO_RECENT_PRINT = "OSP_NO_WATCHED_PRINT_WITHIN_30_MIN"
 REASON_BELOW_BASELINE = "OSP_PARTICIPATION_BELOW_BASELINE"
@@ -229,7 +231,8 @@ def os_participation_policy_from(environ: Mapping[str, str], floor_policy=None) 
     raw_confirmation = environ.get(OS_PARTICIPATION_CONFIRMATION_SETTING)
     confirmation = (raw_confirmation or "").strip().upper() or "RATIO"
     if confirmation not in CONFIRMATIONS:
-        raise ValueError(f"{OS_PARTICIPATION_CONFIRMATION_SETTING} must be RATIO or FLOW20, not {raw_confirmation!r}")
+        raise ValueError(
+            f"{OS_PARTICIPATION_CONFIRMATION_SETTING} must be RATIO, FLOW20 or STOCK_ONLY, not {raw_confirmation!r}")
     flow20_document = {
         "version": "os_name_flow_confirmation_flow20_v1",
         "window_seconds": FLOW20_WINDOW_SECONDS,
@@ -258,6 +261,10 @@ def os_participation_policy_from(environ: Mapping[str, str], floor_policy=None) 
     if confirmation != "RATIO":
         # The unused ON path: flow20 becomes the v2 confirmation, so it is part of the v2 policy (RATIO: unchanged).
         document["confirmation"] = {"basis": confirmation, "flow20_sha256": flow20_sha256, **flow20_document}
+    if confirmation == "STOCK_ONLY":  # G106 FU3: the stock-only arm's own policy is the v2 confirmation
+        from .advanced_options_os_stock_arm import stock_only_confirmation_document
+
+        document["confirmation"] = stock_only_confirmation_document()
     return OSParticipationPolicy(
         minimum_prior_open_interest=floor_policy.minimum_prior_open_interest,
         minimum_day_volume=floor_policy.minimum_day_volume, floor_policy_sha256=floor_policy.sha256,
@@ -583,7 +590,7 @@ def evaluate_os_participation(
     )
 
 
-# --- expression refill (REALTIME_V3_OS_REFILL RECORD / ON) ----------------------------------------------------------------
+# --- expression refill (REALTIME_V3_OS_REFILL RECORD / ON) ------------------------------------------------------------
 
 def _ratio_order(row: ContractParticipation):
     return (row.ratio, row.contract_ticker)  # today's `best` key (max)
@@ -663,7 +670,7 @@ def _refilled_outcome(refill: OSRefillMode, signal: OSSignalView, *, cutoff, flo
     )
 
 
-# --- live signals through their validity --------------------------------------------------------------------------------
+# --- live signals through their validity ------------------------------------------------------------------------------
 
 def live_signals(*, security_id, underlyer: str, bars: Sequence, equity_cutoff: datetime, decision_at: datetime,
                  session_close: datetime, current_ids: Iterable[str] = ()) -> list:
@@ -701,7 +708,7 @@ def os_participation_event_id(detector: str, signal_id: str, contract: str | Non
     return uuid5(NAMESPACE_URL, f"advanced-options-stock-first-v2:{detector}:{signal_id}:{contract or '-'}")
 
 
-# --- record --------------------------------------------------------------------------------------------------------------
+# --- record -----------------------------------------------------------------------------------------------------------
 
 @dataclass(frozen=True, slots=True)
 class OSParticipationLaneRecord:
@@ -715,6 +722,8 @@ class OSParticipationLaneRecord:
     status: str = "OK"  # OK / INPUTS_UNAVAILABLE:<why> / LANE_BLOCKED
     reasons: tuple[str, ...] = ()
     refill_mode: OSRefillMode = OSRefillMode.OFF  # REALTIME_V3_OS_REFILL (Nov 19); OFF adds nothing to the lines
+    # G106 FU3: REALTIME_V3_OS_STOCK_ARM=RECORD only (`advanced_options_os_stock_arm.StockArmLane`); None adds nothing.
+    stock_arm: object | None = field(default=None, compare=False)
 
 
 def v1_signal_outcomes(evaluations) -> dict[str, dict]:
@@ -854,6 +863,10 @@ def log_os_participation(record: OSParticipationLaneRecord | None, evaluations) 
             "contract": "os-participation-window-v1", "mode": record.mode.value, "detector": record.detector,
             "status": "RECORD_FAILED", "reason": f"{type(error).__name__}: {error}"[:200],
         }, sort_keys=True), file=sys.stderr, flush=True)
+    if record.stock_arm is not None:  # G106 FU3: one OS_STOCK_ARM_RECORD line (never raises)
+        from .advanced_options_os_stock_arm import log_os_stock_arm
+
+        log_os_stock_arm(record)
 
 
 __all__ = [

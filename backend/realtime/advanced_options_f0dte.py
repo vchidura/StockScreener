@@ -79,6 +79,7 @@ from pydantic import Field
 
 from equity.behavior import Contract
 
+from .advanced_options_lane_funnel import record_f0dte_lane_failed, record_f0dte_lane_funnel  # G106 FU1 (Nov 19)
 from .advanced_options_o1_liquidity_floor import non_negative_int_setting
 
 F0DTE_SETTING = "REALTIME_V3_F0DTE"
@@ -1277,6 +1278,7 @@ def run_f0dte_window(*, provider, binding, rolling, marks, flow_environment, bar
                        context={"cutoff": cutoff.isoformat(), "mode": mode.value})
         except Exception:  # noqa: BLE001
             pass
+        record_f0dte_lane_failed(cutoff, mode, reason)  # G106 FU1: OFF returns at once; never raises
         return None
 
 
@@ -1419,6 +1421,10 @@ def _run(mode, policy, state, *, provider, binding, rolling, marks, flow_environ
         _print_line(F0DTE_ALERT_EVENT, document)
     for document in outcomes:
         _print_line(F0DTE_OUTCOME_EVENT, document)
+    # G106 FU1 (Nov 19): REALTIME_V3_LANE_FUNNEL=RECORD: the F0DTE LANE_FUNNEL_RECORD line (OFF returns at once; never
+    # raises).
+    record_f0dte_lane_funnel(result, mode=mode, policy=policy, prints_reason=prints_reason,
+                             alerts_built=len(alert_documents), package_failures=package_failures)
     output = F0DTEWindowOutput(cutoff=cutoff, evaluations=tuple(evaluations))
     with _OUTPUTS_LOCK:
         _OUTPUTS[cutoff.isoformat()] = output

@@ -1084,3 +1084,13 @@ Matrix rows: section 7, QR1-QR12. Gates: ops `rollout/g106-review-20261119/R144_
   window). Expected load at 16 names ~165 requests/window typical, ~390 heavy, ~12-13k/day.
 - **QR5-QR8** in build from ~07:50 in worktrees g106-fu1-funnel / fu2-o1split / fu3-osstock / fu4-horizon (r144 tree staged),
   each replayed on Nov 16-18 data before any gate.
+- **08:21-08:38 QR5-QR8 builders done** (worktrees g106-fu1..fu4 on r144; replays under `recovery-20261104/evidence/g106-fu-20261119/`):
+  QR6 O1 identity (fu2 3918e23d..., 36 tests; 901/7 vs 865/7), QR8 horizon (fu4 eff6a59e..., 18 tests; 883/7 vs 865/7), QR5 lane
+  funnel (fu1 86a300bf..., 28 tests; 755/5 vs 727/5), QR7 stock-only OS arm (fu3 fe1e58db..., 16 tests; 789/5 vs 773/5). Findings
+  as in matrix rows QR5-QR8 (O1 523 of 853 gated detections without a package; 0 of 16 Nov 18 O1 alerts stock-confirmed; STOCK_ONLY
+  would have produced 45 packages / 14 portal rows on Nov 18 vs 0; expiry R/R overstated horizon R/R in 174 of 174 packages).
+- **08:40 r145** `sha256:c180a46825805bef3a199b2211ee8a30db4f4dfef571084fffc91f113a0f5c5c` = 111d049 + fu2 + fu4 + fu1 + fu3 (plain
+  apply, no conflicts; image code == worktree 1,018 files). Gates: unit 39 files 963 / 7 vs r144 865 / 7 identical ids (+98 new);
+  DB 7 files 27 / 11 = r144 identical; in-image 446 pass; start check: new keys RECORD OK, ON / invalid refused, OS v2 hash
+  unchanged. Offered to live session stockscreener-76 (took over from b12f812e at 08:14) as RECORD: ops
+  `rollout/g106-review-20261119/R145_GATES.md`.
