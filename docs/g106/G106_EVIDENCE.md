@@ -1057,3 +1057,30 @@ alerts); whether the lifecycle restart near the open interrupts a stage lease (t
   ~118 swaps/window); bursts last ~1 window (90%); no outcome edge on one afternoon -> AL10 phases 2-3 no-go/defer; next: better
   selection rule + snapshot alert lane, RECORD-first.
 - **H1-lite:** close chain export `recovery-20261104/evidence/chain-daily/2026-11-17.jsonl.gz` (21,232 rows, 16 names).
+
+## Nov 19 (Thu) - detector quality review taken; r144 (QR1-QR3) live RECORD; QR4-QR8 (times UTC)
+
+Build session stockscreener-2d (live session b12f812e applies hotfixes). Review: `G106_DETECTOR_QUALITY_REVIEW_20261118.md`.
+Matrix rows: section 7, QR1-QR12. Gates: ops `rollout/g106-review-20261119/R144_GATES.md`; evidence `recovery-20261104/evidence/r144-20261119/`.
+
+- **07:05-07:31 build:** three builders from main 38c890f: rv-a (QR1 OS expression refill + QR3 flow-confidence fields; patch
+  sha256 64d0e8ab..., 350 pass / 0 fail vs base 333 / 0 on 12 suites, OFF parity hash c1409f4f... on 72 OS cases), rv-b (QR2 O3
+  refill; 8a9630e5..., 235 / 0 vs base 197 / 0, OFF parity 8 scenarios incl. the review's SPY 585-597 case), C (QR4 REST
+  enrichment runner, 24 offline tests).
+- **07:33 r144** `sha256:f199c368070489b7d2ff495f35448aa6c2a4c77a1e85b257945cad1c3a470564` = 38c890f + rv-a + rv-b
+  (`build_candidate_from.sh`, image code == worktree 1,013 files). Unit 35 files 865 / 7 = base 7 identical ids; DB 7 files on a
+  throwaway sim-postgres 27 / 11 = base identical ids (base run on a clean worktree: the main checkout's backend/.env points the
+  DB fixtures at 127.0.0.1); in-image 327 pass; ON start check OK, invalid values refused.
+- **ON evidence (user ~07:40: alerts too few for RECORD; rehearse then ON):** Nov 18 window logs: O3 0 records in 70 runs, 605
+  pairs considered, 67 bound-pruned, 51 structural failures of kept picks (QR2 ON effect small). OS Nov 18 (EOD sec. 3): v1 0, v2
+  0 of 45 signals (participation below baseline 164, no watched print 85, floor 8); AL5 replay Nov 10-16 v2 13 alerts vs v1 8.
+  The OS refill acts only on confirmed signals: more OS alerts need QR7.
+- **07:44:46 r144 on the Options window** (live session, RECORD first: O3_REFILL / OS_REFILL RECORD, OS_PARTICIPATION RECORD);
+  its 15:07 job turns the three ON after 2-3 clean RECORD windows.
+- **QR4 smoke (Nov 18 20:55 window, 40 requests, off-hours):** all 200, p50 0.10 s / p95 0.39 s; 88 candidates (AL9 90), 17
+  watched; eligible premium $2.49M of which 63% multi-leg, 19% classified -> UNKNOWN; REST volume = chain volume change 96.7%
+  (5 of 6 within 3%); 88 / 88 candidates priceable as debit verticals from chain quotes (leg age p50 4 s), fresh quotes changed the
+  debit by p50 0.00 / p95 0.15; rate headers did not count down. Per-window chain copies added (3.0 MB gzip / 21,680 rows per
+  window). Expected load at 16 names ~165 requests/window typical, ~390 heavy, ~12-13k/day.
+- **QR5-QR8** in build from ~07:50 in worktrees g106-fu1-funnel / fu2-o1split / fu3-osstock / fu4-horizon (r144 tree staged),
+  each replayed on Nov 16-18 data before any gate.

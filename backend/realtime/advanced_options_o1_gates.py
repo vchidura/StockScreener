@@ -68,6 +68,14 @@ done: the research's S1 (bid-dominant, direction -type) agreed with the day 85% 
 direction would need another package (G106_DETECTOR_RESEARCH.md section 4, "record it as an observation"). Under v2 an
 unreadable prints read (O1AG_INPUTS_UNAVAILABLE) is UNCLEAR and keeps the alert: no evidence of a contradiction. In
 RECORD with v2 the window line also says what STRICT would have kept (`alerts_with_strict`, `selected_with_strict`).
+
+Coverage (G106 review Nov 18 section 4, Nov 19), RECORD lines only, never applied, no new switch: each
+O1_AGGRESSOR_RECORD line gains `coverage` (policy `o1_aggressor_coverage_record_v1`, own hash
+`O1_AGGRESSOR_COVERAGE_POLICY_SHA256`): the classified share (HIGH/MEDIUM ask + bid premium over the total premium of the
+prints read), the inside-spread share, `coverage_verdict` (BOUGHT / SOLD only when the rule above says so AND the
+classified share >= the 30% seed, else UNCLEAR_LOW_COVERAGE; an UNCLEAR class stays UNCLEAR), and the same over the 30
+minutes before the event (`recent`, from the same prints: no extra read). The window line gains `coverage` counts. The
+decision paths, the policies, their hashes and every existing field are unchanged.
 """
 from __future__ import annotations
 
@@ -76,8 +84,8 @@ import os
 import sys
 from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass, field
-from datetime import date, datetime
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from functools import lru_cache
@@ -90,6 +98,7 @@ from equity.behavior import Contract, Name, Sha256
 from options.dual_origin import ActivityFinding, ActivitySource, LiquidityFloorActivityFinding
 
 from .advanced_options_o1_liquidity_floor import non_negative_int_setting
+from .contracts import canonical_sha256
 
 O1_ZERO_DTE_SETTING = "REALTIME_V3_O1_ZERO_DTE"
 O1_MIN_DTE_SETTING = "REALTIME_V3_O1_MIN_DTE"
@@ -117,6 +126,22 @@ O1AG_INPUTS_UNAVAILABLE = "O1AG_INPUTS_UNAVAILABLE"
 
 ASK, BID, INSIDE, COMPLEX, STALE = (
     "AT_OR_ABOVE_ASK", "AT_OR_BELOW_BID", "INSIDE_SPREAD", "EXCLUDED_COMPLEX", "QUOTE_STALE")
+
+# Coverage (Nov 19): RECORD-only fields of the aggressor record, uncalibrated seeds, own document and hash.
+O1_AGGRESSOR_COVERAGE_MIN_CLASSIFIED_SHARE_PCT = 30
+O1_AGGRESSOR_RECENT_WINDOW = timedelta(minutes=30)
+O1_AGGRESSOR_COVERAGE_POLICY_DOCUMENT = {
+    "version": "o1_aggressor_coverage_record_v1",
+    "applied": False,
+    "thresholds": "UNCALIBRATED_SEEDS",
+    "classified_share": "HIGH_MEDIUM_ASK_PLUS_BID_PREMIUM_OVER_TOTAL_PREMIUM_OF_THE_PRINTS_READ",
+    "inside_share": "INSIDE_SPREAD_PREMIUM_OVER_TOTAL_PREMIUM_OF_THE_PRINTS_READ",
+    "minimum_classified_share_pct": O1_AGGRESSOR_COVERAGE_MIN_CLASSIFIED_SHARE_PCT,
+    "coverage_verdict": "AGGRESSOR_CLASS_IF_BOUGHT_OR_SOLD_AND_SHARE_AT_LEAST_MINIMUM_ELSE_UNCLEAR_LOW_COVERAGE",
+    "recent_window_seconds": int(O1_AGGRESSOR_RECENT_WINDOW.total_seconds()),
+    "recent_basis": "THE_SAME_PRINTS_EVENT_MINUS_WINDOW_EXCLUSIVE_TO_EVENT_INCLUSIVE_SAME_RULE_AND_SEED",
+}
+O1_AGGRESSOR_COVERAGE_POLICY_SHA256 = canonical_sha256(O1_AGGRESSOR_COVERAGE_POLICY_DOCUMENT)
 
 
 class O1GateMode(str, Enum):
@@ -298,6 +323,9 @@ class O1AggressorTally:
     first_print_at: datetime | None = None
     last_print_at: datetime | None = None
     inputs_reason: str | None = None
+    # Coverage (Nov 19, record only): the same contract's prints of the 30 minutes before the event (O1AggressorPrints
+    # sets it). Never compared, never in `identity()`, never in the evidence.
+    recent: "O1AggressorRecent | None" = field(default=None, compare=False)
 
     @property
     def total_premium(self) -> Decimal:
@@ -344,6 +372,15 @@ def o1_aggressor_tally(prints: Sequence[O1AggressorPrint], *, policy: AggressorS
         last_print_at=max(times, default=None))
 
 
+@dataclass(frozen=True, slots=True)
+class O1AggressorRecent:
+    """Coverage (Nov 19, record only): one contract's prints in (start, end] - the 30 minutes before an O1 event."""
+
+    start: datetime
+    end: datetime
+    tally: O1AggressorTally
+
+
 class O1AggressorPrints:
     """The session's stored prints by contract, for the per-event tallies (each event: the prints at or before it)."""
 
@@ -361,7 +398,13 @@ class O1AggressorPrints:
         if self.inputs_reason is not None:
             return o1_aggressor_tally((), policy=policy, inputs_reason=self.inputs_reason)
         rows = self._by_contract.get(contract_ticker, [])
-        return o1_aggressor_tally(rows[:bisect_right(self._times.get(contract_ticker, []), at)], policy=policy)
+        times = self._times.get(contract_ticker, [])
+        end = bisect_right(times, at)
+        tally = o1_aggressor_tally(rows[:end], policy=policy)
+        # Coverage (record only): the same prints of the 30 minutes before the event; never in identity or evidence.
+        start = at - O1_AGGRESSOR_RECENT_WINDOW
+        recent = o1_aggressor_tally(rows[bisect_right(times, start):end], policy=policy)
+        return replace(tally, recent=O1AggressorRecent(start=start, end=at, tally=recent))
 
 
 def type_direction(contract_type: str) -> int:
@@ -584,6 +627,7 @@ class O1GateEntry:
     dte_reasons: tuple[str, ...]
     zero_dte_applied: bool
     aggressor: AggressorSideEvidence | None = None
+    aggressor_recent: O1AggressorRecent | None = None  # coverage (Nov 19, record only)
 
     @property
     def detected(self) -> bool:
@@ -596,7 +640,8 @@ class O1GateEntry:
 
 
 def o1_gate_entry(invocation, finding, *, below_floor, minimum_dte: MinimumDtePolicy | None, zero_dte_applied: bool,
-                  aggressor: AggressorSideEvidence | None = None) -> O1GateEntry:
+                  aggressor: AggressorSideEvidence | None = None,
+                  aggressor_recent: O1AggressorRecent | None = None) -> O1GateEntry:
     """`finding` = the finding entering the gates; `minimum_dte` = the 0DTE policy when that gate is RECORD or ON."""
     source, package = invocation.source, invocation.package
     variant, entry_mark = "", None
@@ -612,7 +657,7 @@ def o1_gate_entry(invocation, finding, *, below_floor, minimum_dte: MinimumDtePo
         has_package=package is not None, open_interest=source.open_interest, day_volume=source.day_volume,
         volume_oi_ratio=finding.volume_oi_ratio, entry_mark=entry_mark, dte=dte,
         dte_reasons=minimum_dte_reasons(dte, minimum_dte) if minimum_dte is not None else (),
-        zero_dte_applied=zero_dte_applied, aggressor=aggressor)
+        zero_dte_applied=zero_dte_applied, aggressor=aggressor, aggressor_recent=aggressor_recent)
 
 
 def _alerts(entries: Iterable[O1GateEntry]) -> dict[tuple[str, str], O1GateEntry]:
@@ -805,8 +850,56 @@ def o1_aggressor_documents(*, mode: O1GateMode, cutoff: datetime, entries: Seque
                           else "OBSERVATION"),
             "window_alert": e.event_id in alert_ids,
             "applied": mode is O1GateMode.ON,
+            "coverage": aggressor_coverage_record(a, e.aggressor_recent, policy),
         })
+    window["coverage"] = {
+        "policy": O1_AGGRESSOR_COVERAGE_POLICY_DOCUMENT["version"],
+        "policy_sha256": O1_AGGRESSOR_COVERAGE_POLICY_SHA256,
+        "minimum_classified_share_pct": O1_AGGRESSOR_COVERAGE_MIN_CLASSIFIED_SHARE_PCT,
+        "by_verdict": dict(sorted(Counter(item["coverage"]["coverage_verdict"] for item in events).items())),
+        "recent_by_verdict": dict(sorted(Counter(
+            (item["coverage"]["recent"] or {}).get("coverage_verdict", "NOT_AVAILABLE") for item in events).items())),
+    }
     return window, events
+
+
+def coverage_verdict(aggressor_class: str, classified: Decimal, total: Decimal) -> str:
+    """BOUGHT / SOLD only when the class is and the classified share >= the seed; else UNCLEAR_LOW_COVERAGE (an
+    UNCLEAR class stays UNCLEAR)."""
+    if aggressor_class not in ("BOUGHT", "SOLD"):
+        return "UNCLEAR"
+    if total > 0 and classified * 100 >= O1_AGGRESSOR_COVERAGE_MIN_CLASSIFIED_SHARE_PCT * total:
+        return aggressor_class
+    return "UNCLEAR_LOW_COVERAGE"
+
+
+def _coverage_fields(tally: O1AggressorTally, aggressor_class: str) -> dict:
+    classified, total = tally.ask_premium + tally.bid_premium, tally.total_premium
+    return {
+        "classified_share": None if (v := _ratio(classified, total)) is None else str(v),
+        "inside_share": None if (v := _ratio(tally.inside_premium, total)) is None else str(v),
+        "coverage_verdict": coverage_verdict(aggressor_class, classified, total),
+    }
+
+
+def aggressor_coverage_record(evidence: AggressorSideEvidence, recent: O1AggressorRecent | None,
+                              policy: AggressorSidePolicy) -> dict:
+    """The `coverage` block of one O1_AGGRESSOR_RECORD line (record only; the class is the evidence's, unchanged).
+    `recent`: the same rule and seed over the prints of the 30 minutes before the event (None when not loaded)."""
+    document = {"policy": O1_AGGRESSOR_COVERAGE_POLICY_DOCUMENT["version"],
+                "policy_sha256": O1_AGGRESSOR_COVERAGE_POLICY_SHA256,
+                **_coverage_fields(evidence.tally(), evidence.aggressor_class), "recent": None}
+    if recent is not None:
+        tally = recent.tally
+        recent_class, recent_reasons = classify_aggressor(tally, policy)
+        document["recent"] = {
+            "window_start": recent.start.isoformat(), "window_end": recent.end.isoformat(), "prints": tally.prints,
+            "ask_premium": str(tally.ask_premium), "bid_premium": str(tally.bid_premium),
+            "inside_premium": str(tally.inside_premium), "total_premium": str(tally.total_premium),
+            "aggressor_class": recent_class, "reasons": list(recent_reasons),
+            **_coverage_fields(tally, recent_class),
+        }
+    return document
 
 
 def _print_line(event: str, document: Mapping[str, object]) -> None:
@@ -858,7 +951,7 @@ class O1GateRun:
     def apply(self, invocation, finding, below_floor: bool | None):
         """(the finding to use, whether the gates permit a package). RECORD gates leave `finding` as it is."""
         zero_dte_on = self.zero_dte_mode is O1GateMode.ON
-        aggressor = None
+        aggressor, recent = None, None
         if self.aggressor_side is not None:
             dte_drop = (zero_dte_on and finding.disposition == "DETECTED"
                         and minimum_dte_reasons(days_to_expiration(invocation.source), self.minimum_dte))
@@ -869,8 +962,9 @@ class O1GateRun:
                 if tally.inputs_reason is not None and self.aggressor_status == "OK":
                     self.aggressor_status = f"INPUTS_UNAVAILABLE:{tally.inputs_reason}"
                 aggressor = aggressor_side_evidence(tally, invocation.source.contract_type, self.aggressor_side)
+                recent = getattr(tally, "recent", None)
         self.entries.append(o1_gate_entry(invocation, finding, below_floor=below_floor, minimum_dte=self.minimum_dte,
-                                          zero_dte_applied=zero_dte_on, aggressor=aggressor))
+                                          zero_dte_applied=zero_dte_on, aggressor=aggressor, aggressor_recent=recent))
         if not self.any_on:
             return finding, True
         gated = apply_o1_gates(
@@ -918,6 +1012,9 @@ __all__ = [
     "O1_AGGRESSOR_POLICY_CONTRADICTION_ONLY", "O1_AGGRESSOR_POLICY_SETTING", "O1_AGGRESSOR_POLICY_STRICT",
     "aggressor_gate_outcome", "o1_aggressor_policy_name",
     "AGGRESSOR_SIDE_POLICY", "ActivityGatePolicy", "AggressorSideEvidence", "AggressorSidePolicy",
+    "O1_AGGRESSOR_COVERAGE_MIN_CLASSIFIED_SHARE_PCT", "O1_AGGRESSOR_COVERAGE_POLICY_DOCUMENT",
+    "O1_AGGRESSOR_COVERAGE_POLICY_SHA256", "O1_AGGRESSOR_RECENT_WINDOW", "O1AggressorRecent",
+    "aggressor_coverage_record", "coverage_verdict",
     "GatedActivityFinding", "MIN_DTE_POLICY", "MinimumDtePolicy", "O1AG_INPUTS_UNAVAILABLE",
     "O1AG_NO_CLASSIFIED_PREMIUM", "O1AG_NO_DOMINANT_SIDE", "O1AG_NO_STORED_PRINTS", "O1AG_SIDE_PREMIUM_BELOW_POLICY",
     "O1AggressorPrint", "O1AggressorPrints", "O1AggressorTally", "O1GateEntry", "O1GateMode", "O1GateRun",

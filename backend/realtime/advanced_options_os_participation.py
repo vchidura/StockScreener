@@ -41,6 +41,23 @@ signal bar's close vs the prior day's high, low and close, in ATR14. The opening
 only the last 9 5m bars). An ON path exists and stays unused: `REALTIME_V3_OS_PARTICIPATION_CONFIRMATION=FLOW20` (default
 RATIO) makes flow20 the v2 confirmation (the confirming contract = the floor-passing candidate of the signal's type with
 the largest ask-side premium) and is then stamped into the v2 policy document; anything but RATIO or FLOW20 refuses start.
+
+flow20 strict (G106 review Nov 18 section 4, Nov 19): every flow20 record also carries `strict`, a RECORD-only sub-verdict
+under named SEED thresholds (net in the signal's direction >= $50,000, |imbalance| >= 20%, classified premium >=
+$100,000, classified coverage >= 25% of the name's premium in the 20 minutes), its own document and hash
+(`flow20_strict_sha256`). Uncalibrated seeds; never applied; `confirmed` and the flow20 hash are unchanged.
+
+Expression refill (G106 review Nov 18 section 3, Nov 19), switch `REALTIME_V3_OS_REFILL` on the same window (acts only
+where v2 runs, i.e. REALTIME_V3_OS_PARTICIPATION RECORD/ON): today the confirming contract (the highest ratio; with
+FLOW20 the largest ask premium; the alternative's largest ask premium) is picked first and only then checked for a usable
+cutoff mark, so a lower-ranked packageable contract is never used. The refill keeps the confirmation evidence (today's
+pick) and separately takes the expression contract: the first contract in today's order whose `packageable(...)` is true,
+at most `OS_REFILL_MAX_TRIES` (5) tries per pick (results memoised per signal; a packageable check is an in-memory mark
+lookup). OFF (default, unset, blank) = today byte for byte (no extra packageable call, identical lines); RECORD = today's
+outcome unchanged, each OS_PARTICIPATION_RECORD line gains `refill` and the window line `refill` (how many signals the
+refill found a packageable contract today missed); ON = the outcome's contract is the expression contract when one is
+found (else today's) - implemented and tested, NOT to be switched on before RECORD evidence; anything else refuses start.
+Its own policy document and hash (`OS_REFILL_POLICY_SHA256`); the v2 policy hash is unchanged.
 """
 from __future__ import annotations
 
@@ -93,6 +110,40 @@ REASON_ALT_FEW_CLASSIFIED = "OSP_ALT_CLASSIFIED_VOLUME_BELOW_POLICY"
 REASON_FLOW20_NOT_CONFIRMED = "OSP_FLOW20_NOT_CONFIRMED"
 REASON_FLOW20_NO_CONTRACT = "OSP_FLOW20_NO_CONFIRMING_CONTRACT"
 
+# flow20 strict (Nov 19): RECORD-only sub-verdict, uncalibrated SEED thresholds, own document and hash.
+FLOW20_STRICT_SEEDS = {"minimum_net_premium": 50_000, "minimum_imbalance_pct": 20,
+                       "minimum_classified_premium": 100_000, "minimum_coverage_pct": 25}
+FLOW20_STRICT_DOCUMENT = {
+    "version": "os_name_flow_confirmation_flow20_strict_seed_v1",
+    "applied": False,
+    "thresholds": "UNCALIBRATED_SEEDS",
+    "tally": "THE_FLOW20_TALLY_OF_THE_SIGNAL",
+    "confirmed": ("NET_IN_SIGNAL_DIRECTION_AT_LEAST_MINIMUM_AND_ABS_IMBALANCE_AT_LEAST_MINIMUM_AND_CLASSIFIED_AT_LEAST"
+                  "_MINIMUM_AND_CLASSIFIED_OVER_TOTAL_PREMIUM_AT_LEAST_MINIMUM"),
+    **FLOW20_STRICT_SEEDS,
+}
+FLOW20_STRICT_SHA256 = canonical_sha256(FLOW20_STRICT_DOCUMENT)
+
+# Expression refill (Nov 19): REALTIME_V3_OS_REFILL, own document and hash.
+OS_REFILL_SETTING = "REALTIME_V3_OS_REFILL"
+OS_REFILL_POLICY_VERSION = "os_expression_refill_v1"
+OS_REFILL_MAX_TRIES = 5
+OS_REFILL_NOT_PACKAGEABLE = "NOT_PACKAGEABLE"
+OS_REFILL_POLICY_DOCUMENT = {
+    "version": OS_REFILL_POLICY_VERSION,
+    "evidence": "TODAYS_PICK_KEPT_AS_THE_CONFIRMATION_EVIDENCE",
+    "expression": "FIRST_CONTRACT_IN_TODAYS_ORDER_WITH_A_USABLE_CUTOFF_MARK",
+    "order": {
+        "RATIO": "CONFIRMING_CONTRACTS_BY_RATIO_THEN_TICKER_DESCENDING",
+        "FLOW20": "FLOOR_PASSING_CONTRACTS_OF_THE_SIGNAL_TYPE_BY_ASK_PREMIUM_THEN_TICKER_DESCENDING",
+        "ALTERNATIVE": "ALTERNATIVE_PASSING_CONTRACTS_BY_ASK_PREMIUM_THEN_TICKER_DESCENDING",
+    },
+    "maximum_tries_per_pick": OS_REFILL_MAX_TRIES,
+    "losers_listed": OS_REFILL_MAX_TRIES,
+    "on": "EXPRESSION_CONTRACT_REPLACES_TODAYS_CONTRACT_WHEN_FOUND_ELSE_TODAY",
+}
+OS_REFILL_POLICY_SHA256 = canonical_sha256(OS_REFILL_POLICY_DOCUMENT)
+
 
 class OSParticipationMode(str, Enum):
     OFF = "OFF"
@@ -108,6 +159,22 @@ def os_participation_mode(environ: Mapping[str, str] | None = None) -> OSPartici
         return OSParticipationMode(value)
     except ValueError:
         raise ValueError(f"{OS_PARTICIPATION_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+
+
+class OSRefillMode(str, Enum):
+    OFF = "OFF"
+    RECORD = "RECORD"
+    ON = "ON"
+
+
+def os_refill_mode(environ: Mapping[str, str] | None = None) -> OSRefillMode:
+    """`REALTIME_V3_OS_REFILL`; unset or blank is OFF. Anything but OFF, RECORD or ON raises (the window refuses start)."""
+    raw = (os.environ if environ is None else environ).get(OS_REFILL_SETTING)
+    value = (raw or "").strip().upper() or OSRefillMode.OFF.value
+    try:
+        return OSRefillMode(value)
+    except ValueError:
+        raise ValueError(f"{OS_REFILL_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,7 +426,24 @@ def flow20_record(tally: Flow20Tally | None, direction: int, policy: "OSParticip
         "classified_premium": str(classified), "total_premium": str(tally.total_premium),
         "coverage": None if tally.total_premium <= 0 else round(float(classified / tally.total_premium), 4),
         "prints": tally.prints, "confirmed": not reasons, "reasons": reasons,
+        "strict": flow20_strict_record(net, imbalance, classified, tally.total_premium),
     }
+
+
+def flow20_strict_record(net: Decimal, imbalance: Decimal | None, classified: Decimal, total: Decimal) -> dict:
+    """The flow20 strict sub-verdict (RECORD only, never applied): the seed thresholds of FLOW20_STRICT_DOCUMENT."""
+    seeds = FLOW20_STRICT_SEEDS
+    reasons = []
+    if net < seeds["minimum_net_premium"]:
+        reasons.append("FLOW20S_NET_BELOW_SEED")
+    if imbalance is None or abs(imbalance) * 100 < seeds["minimum_imbalance_pct"]:
+        reasons.append("FLOW20S_IMBALANCE_BELOW_SEED")
+    if classified < seeds["minimum_classified_premium"]:
+        reasons.append("FLOW20S_CLASSIFIED_BELOW_SEED")
+    if total <= 0 or classified * 100 < seeds["minimum_coverage_pct"] * total:
+        reasons.append("FLOW20S_COVERAGE_BELOW_SEED")
+    return {"policy": FLOW20_STRICT_DOCUMENT["version"], "policy_sha256": FLOW20_STRICT_SHA256, "applied": False,
+            "confirmed": not reasons, "reasons": reasons}
 
 
 def signal_levels(signal) -> dict | None:
@@ -405,6 +489,8 @@ class OSParticipationOutcome:
     packageable: bool
     alternative_packageable: bool
     flow20: Mapping[str, object] | None = None  # the flow20 measure (recorded; the confirmation only with FLOW20)
+    # The expression refill (REALTIME_V3_OS_REFILL RECORD/ON; None when OFF): what it tried and found. Record only.
+    refill: Mapping[str, object] | None = field(default=None, compare=False)
 
     @property
     def confirmed(self) -> bool:
@@ -419,10 +505,12 @@ def evaluate_os_participation(
     policy: OSParticipationPolicy,
     packageable: Callable[[str], bool] = lambda ticker: False,
     flow20: Flow20Tally | None = None,
+    refill: OSRefillMode = OSRefillMode.OFF,
 ) -> OSParticipationOutcome:
     """v2 for one live signal at one cutoff (pure). Candidates: the signal's underlying and type, latest print within the
     recency before the cutoff. Confirms: ratio >= 3 and the liquidity floor; the best confirming contract is the highest
-    ratio. Alternative (recorded only): floor + ask-side premium + ask share of classified volume."""
+    ratio. Alternative (recorded only): floor + ask-side premium + ask share of classified volume. `refill` (Nov 19):
+    OFF = exactly today; RECORD = today plus `refill`; ON = the expression contract (see `_refilled_outcome`)."""
     want = "C" if signal.direction == 1 else "P"
     floor = policy.floor
     candidates = [
@@ -460,6 +548,7 @@ def evaluate_os_participation(
     confirmed = best.contract_ticker if confirming else None
     alternative_contract = best_alternative.contract_ticker if alternative else None
     flow = flow20_record(flow20, signal.direction, policy, cutoff)
+    liquid = ()
     if policy.confirmation == "FLOW20":
         # The unused ON path (REALTIME_V3_OS_PARTICIPATION_CONFIRMATION=FLOW20): the name's flow confirms; the contract
         # is the floor-passing candidate of the signal's type with the largest ask-side premium.
@@ -472,6 +561,16 @@ def evaluate_os_participation(
             confirmed, reasons = None, (REASON_FLOW20_NO_CONTRACT,)
         else:
             confirmed, reasons, best = pick.contract_ticker, (), pick
+    if refill is not OSRefillMode.OFF:
+        return _refilled_outcome(
+            refill, signal, cutoff=cutoff, floor=floor, packageable=packageable, basis=policy.confirmation,
+            ordered=sorted(liquid if policy.confirmation == "FLOW20" else confirming,
+                           key=_ask_order if policy.confirmation == "FLOW20" else _ratio_order,
+                           reverse=True) if confirmed else [],
+            ordered_alternative=sorted(alternative, key=_ask_order, reverse=True),
+            confirmed=confirmed, alternative_contract=alternative_contract, reasons=reasons,
+            alternative_reasons=(() if alternative else tuple(sorted(alternative_reasons)) or (REASON_NO_RECENT_PRINT,)),
+            best=best, best_alternative=best_alternative, candidates=len(candidates), flow=flow)
     return OSParticipationOutcome(
         signal=signal, confirmed_contract=confirmed, alternative_contract=alternative_contract, reasons=reasons,
         alternative_reasons=(() if alternative else tuple(sorted(alternative_reasons)) or (REASON_NO_RECENT_PRINT,)),
@@ -481,6 +580,86 @@ def evaluate_os_participation(
         packageable=bool(confirmed) and packageable(confirmed),
         alternative_packageable=bool(alternative_contract) and packageable(alternative_contract),
         flow20=flow,
+    )
+
+
+# --- expression refill (REALTIME_V3_OS_REFILL RECORD / ON) ----------------------------------------------------------------
+
+def _ratio_order(row: ContractParticipation):
+    return (row.ratio, row.contract_ticker)  # today's `best` key (max)
+
+
+def _ask_order(row: ContractParticipation):
+    return (row.ask_premium, row.contract_ticker)  # today's FLOW20 pick / alternative key (max)
+
+
+def _refill_pick(ordered: Sequence[ContractParticipation], check: Callable[[str], bool]) -> dict:
+    """The expression of one pick: the first of `ordered` (today's order, today's pick first) that is packageable, at
+    most OS_REFILL_MAX_TRIES tries. Status: NOT_CONFIRMED (nothing to express), TODAY (today's pick is packageable),
+    REFILLED (a lower-ranked one is: today missed it), NONE_PACKAGEABLE (all tried), BUDGET_EXHAUSTED (tries used up)."""
+    found, losers = None, []
+    for rank, row in enumerate(ordered[:OS_REFILL_MAX_TRIES], 1):
+        if check(row.contract_ticker):
+            found = (rank, row)
+            break
+        losers.append({"contract": row.contract_ticker, "rank": rank, "reason": OS_REFILL_NOT_PACKAGEABLE,
+                       "ratio": None if row.ratio is None else round(float(row.ratio), 4),
+                       "ask_premium": str(row.ask_premium)})
+    tried = len(losers) + (found is not None)
+    if not ordered:
+        status = "NOT_CONFIRMED"
+    elif found is not None:
+        status = "TODAY" if found[0] == 1 else "REFILLED"
+    else:
+        status = "NONE_PACKAGEABLE" if tried == len(ordered) else "BUDGET_EXHAUSTED"
+    rank, row = found if found is not None else (None, None)
+    return {
+        "status": status, "contract": None if row is None else row.contract_ticker, "rank": rank,
+        "packageable": row is not None, "found_missed": status == "REFILLED", "ordered": len(ordered),
+        "tried": tried, "not_tried": len(ordered) - tried,
+        "ratio": None if row is None or row.ratio is None else round(float(row.ratio), 4),
+        "ask_premium": None if row is None else str(row.ask_premium),
+        "losers": losers[:OS_REFILL_MAX_TRIES],
+    }
+
+
+def _refilled_outcome(refill: OSRefillMode, signal: OSSignalView, *, cutoff, floor, packageable, basis, ordered,
+                      ordered_alternative, confirmed, alternative_contract, reasons, alternative_reasons, best,
+                      best_alternative, candidates, flow) -> OSParticipationOutcome:
+    """Today's outcome plus the refill (RECORD), or with the expression contracts (ON). The confirmation evidence
+    (`best`, the strongest confirming contract) stays today's in both. Each contract is checked once per signal."""
+    tested: dict[str, bool] = {}
+
+    def check(ticker: str) -> bool:
+        if ticker not in tested:
+            tested[ticker] = bool(packageable(ticker))
+        return tested[ticker]
+
+    today_packageable = bool(confirmed) and check(confirmed)
+    today_alternative_packageable = bool(alternative_contract) and check(alternative_contract)
+    expression = _refill_pick(ordered, check)
+    alternative = _refill_pick(ordered_alternative, check)
+    applied = refill is OSRefillMode.ON
+    contract, contract_packageable = confirmed, today_packageable
+    alternative_out, alternative_packageable = alternative_contract, today_alternative_packageable
+    if applied and expression["contract"] is not None:
+        contract, contract_packageable = expression["contract"], True
+    if applied and alternative["contract"] is not None:
+        alternative_out, alternative_packageable = alternative["contract"], True
+    return OSParticipationOutcome(
+        signal=signal, confirmed_contract=contract, alternative_contract=alternative_out, reasons=reasons,
+        alternative_reasons=alternative_reasons,
+        best=None if best is None else best.record(cutoff, floor),
+        best_alternative=None if best_alternative is None else best_alternative.record(cutoff, floor),
+        candidates=candidates, packageable=contract_packageable, alternative_packageable=alternative_packageable,
+        flow20=flow,
+        refill={
+            "mode": refill.value, "applied": applied, "policy": OS_REFILL_POLICY_VERSION,
+            "policy_sha256": OS_REFILL_POLICY_SHA256, "basis": basis, "evidence_contract": confirmed,
+            "evidence_packageable": today_packageable, "packageable_checks": len(tested),
+            "expression": expression,
+            "alternative": {**alternative, "evidence_contract": alternative_contract},
+        },
     )
 
 
@@ -535,6 +714,7 @@ class OSParticipationLaneRecord:
     outcomes: tuple[OSParticipationOutcome, ...] = ()
     status: str = "OK"  # OK / INPUTS_UNAVAILABLE:<why> / LANE_BLOCKED
     reasons: tuple[str, ...] = ()
+    refill_mode: OSRefillMode = OSRefillMode.OFF  # REALTIME_V3_OS_REFILL (Nov 19); OFF adds nothing to the lines
 
 
 def v1_signal_outcomes(evaluations) -> dict[str, dict]:
@@ -568,6 +748,9 @@ def os_participation_documents(record: OSParticipationLaneRecord, v1: Mapping[st
     counts = Counter()
     reasons = Counter()
     flow20_signals, flow20_confirmed = Counter(bull=0, bear=0), Counter(bull=0, bear=0)
+    flow20_strict = Counter(bull=0, bear=0)
+    refill = Counter()
+    refill_statuses, refill_alternative_statuses = Counter(), Counter()
     for outcome in record.outcomes:
         signal = outcome.signal
         v1_item = v1.get(signal.signal_id)
@@ -586,7 +769,14 @@ def os_participation_documents(record: OSParticipationLaneRecord, v1: Mapping[st
         side = "bull" if signal.direction == 1 else "bear"
         flow20_signals[side] += 1
         flow20_confirmed[side] += bool(outcome.flow20 and outcome.flow20.get("confirmed"))
+        flow20_strict[side] += bool(outcome.flow20 and (outcome.flow20.get("strict") or {}).get("confirmed"))
         reasons.update(outcome.reasons)
+        if outcome.refill is not None:
+            refill["found_missed"] += outcome.refill["expression"]["found_missed"]
+            refill["alternative_found_missed"] += outcome.refill["alternative"]["found_missed"]
+            refill["packageable_checks"] += outcome.refill["packageable_checks"]
+            refill_statuses[outcome.refill["expression"]["status"]] += 1
+            refill_alternative_statuses[outcome.refill["alternative"]["status"]] += 1
         lines.append({
             "contract": "os-participation-record-v1", "mode": record.mode.value,
             "policy": OS_PARTICIPATION_POLICY_VERSION, "policy_sha256": policy.policy_sha256,
@@ -606,6 +796,8 @@ def os_participation_documents(record: OSParticipationLaneRecord, v1: Mapping[st
             "flow20": outcome.flow20,
             "levels": signal.levels,
         })
+        if outcome.refill is not None:
+            lines[-1]["refill"] = outcome.refill
     window = {
         "contract": "os-participation-window-v1", "mode": record.mode.value, "detector": record.detector,
         "status": record.status, "lane_reasons": list(record.reasons),
@@ -629,7 +821,19 @@ def os_participation_documents(record: OSParticipationLaneRecord, v1: Mapping[st
         },
         "flow20_signals": dict(flow20_signals),
         "flow20_confirmed": dict(flow20_confirmed),
+        "flow20_strict_sha256": FLOW20_STRICT_SHA256,
+        "flow20_strict_confirmed": dict(flow20_strict),
     }
+    if record.refill_mode is not OSRefillMode.OFF:
+        window["refill"] = {
+            "mode": record.refill_mode.value, "applied": record.refill_mode is OSRefillMode.ON,
+            "policy": OS_REFILL_POLICY_VERSION, "policy_sha256": OS_REFILL_POLICY_SHA256,
+            "maximum_tries_per_pick": OS_REFILL_MAX_TRIES,
+            "found_missed": refill["found_missed"], "alternative_found_missed": refill["alternative_found_missed"],
+            "packageable_checks": refill["packageable_checks"],
+            "statuses": dict(sorted(refill_statuses.items())),
+            "alternative_statuses": dict(sorted(refill_alternative_statuses.items())),
+        }
     return lines, window
 
 
@@ -656,6 +860,9 @@ __all__ = [
     "ContractParticipation", "Flow20Tally", "OS_PARTICIPATION_CONFIRMATION_SETTING",
     "OS_PARTICIPATION_FLOW20_MIN_CLASSIFIED_PREMIUM_SETTING", "OS_PARTICIPATION_FLOW20_MIN_IMBALANCE_PCT_SETTING",
     "OS_PARTICIPATION_FLOW20_MIN_NET_PREMIUM_SETTING", "flow20_by_underlying", "flow20_record", "signal_levels",
+    "FLOW20_STRICT_DOCUMENT", "FLOW20_STRICT_SEEDS", "FLOW20_STRICT_SHA256", "flow20_strict_record",
+    "OS_REFILL_MAX_TRIES", "OS_REFILL_POLICY_DOCUMENT", "OS_REFILL_POLICY_SHA256", "OS_REFILL_POLICY_VERSION",
+    "OS_REFILL_SETTING", "OSRefillMode", "os_refill_mode",
     "OSParticipationLaneRecord", "OSParticipationMode", "OSParticipationOutcome",
     "OSParticipationPolicy", "OSParticipationPrint", "OSSignalView", "OS_PARTICIPATION_RECORD_EVENT",
     "OS_PARTICIPATION_SETTING", "OS_PARTICIPATION_WINDOW_EVENT", "contract_participation",

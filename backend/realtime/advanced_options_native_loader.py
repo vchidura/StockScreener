@@ -66,9 +66,11 @@ from .advanced_options_o1_episodes import O1EpisodesMode, load_o1_episode_inputs
 from .advanced_options_o3_inputs import o3_inputs_enabled
 from .advanced_options_os_participation import (
     EXTENDED_5M_BARS,
+    OS_REFILL_POLICY_SHA256,
     OSParticipationLaneRecord,
     OSParticipationMode,
     OSParticipationPrint,
+    OSRefillMode,
     contract_participation,
     flow20_by_underlying,
     evaluate_os_participation,
@@ -76,6 +78,7 @@ from .advanced_options_os_participation import (
     os_participation_event_id,
     os_participation_mode,
     os_participation_policy,
+    os_refill_mode,
     signal_view,
 )
 from .advanced_options_producers import AdvancedOptionsProducerPlan
@@ -1811,8 +1814,11 @@ def _os_participation_inputs(cursor, plan, captured):
 def _apply_os_participation(cursor, plan, mode, lanes, captured):
     """G106 AL5: v2 for OS1/OS2. RECORD: the lanes as they are, plus what v2 decided (never hashed, logged by the
     executors). ON: v2's invocations replace the v1 pairings. A failed read never fails the window: RECORD keeps v1 with
-    the reason recorded; ON blocks the lane with it (fail closed)."""
+    the reason recorded; ON blocks the lane with it (fail closed). REALTIME_V3_OS_REFILL (Nov 19): OFF = as before;
+    RECORD = the record gains the refill; ON = v2's contract is the expression contract (and the refill policy joins
+    the v2 identity)."""
     policy = os_participation_policy()
+    refill_mode = os_refill_mode()
     reason = None
     signals, prints, vertical = {}, (), None
     try:
@@ -1845,11 +1851,12 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         lane, identity = lanes[detector]
         if lane.blocked_reason_codes:
             record = OSParticipationLaneRecord(detector.value, mode, policy, plan.cutoff, status="LANE_BLOCKED",
-                                               reasons=tuple(lane.blocked_reason_codes))
+                                               reasons=tuple(lane.blocked_reason_codes), refill_mode=refill_mode)
             result.append((replace(lane, record=record), identity))
             continue
         if reason is not None:
-            record = OSParticipationLaneRecord(detector.value, mode, policy, plan.cutoff, status=reason)
+            record = OSParticipationLaneRecord(detector.value, mode, policy, plan.cutoff, status=reason,
+                                               refill_mode=refill_mode)
             if mode is OSParticipationMode.ON:
                 result.append((AdvancedOptionsLaneInputs(blocked_reason_codes=(reason,), record=record),
                                {"blocked_reason_codes": (reason,)}))
@@ -1861,10 +1868,12 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
                 signal_view(signal, first_window), participation, cutoff=plan.cutoff, policy=policy,
                 packageable=lambda ticker: marked(ticker) is not None,
                 flow20=flow20.get(signal.underlyer),
+                refill=refill_mode,
             )
             for signal, first_window in signals.get(detector.value, ())
         )
-        record = OSParticipationLaneRecord(detector.value, mode, policy, plan.cutoff, outcomes=outcomes)
+        record = OSParticipationLaneRecord(detector.value, mode, policy, plan.cutoff, outcomes=outcomes,
+                                           refill_mode=refill_mode)
         if mode is not OSParticipationMode.ON:
             result.append((replace(lane, record=record), identity))
             continue
@@ -1900,6 +1909,9 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
              None if row.package is None else str(row.package.candidate_id), row.policy_sha256)
             for row in invocations
         )
+        if refill_mode is OSRefillMode.ON:
+            # The refill (ON) chose the v2 contracts, so its policy joins the v2 identity (OFF / RECORD: unchanged).
+            v2_identity = (*v2_identity, ("OS_REFILL", OS_REFILL_POLICY_SHA256))
         result.append((AdvancedOptionsLaneInputs(tuple(invocations), record=record), v2_identity))
     return result[0], result[1]
 

@@ -27,11 +27,13 @@ import json
 import re
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic as _monotonic
 from typing import Callable, Mapping, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -43,6 +45,17 @@ from .advanced_options_o3_inputs import (
     WatchedContract,
     o3_inputs_enabled,
     select_o3_candidates,
+)
+from .advanced_options_o3_refill import (
+    O3_REFILL_POLICY,
+    SAVEPOINT_NAME,
+    O3RefillMode,
+    O3RefillPolicy,
+    emit_refill_line,
+    o3_refill_mode_or_off,
+    refill_document,
+    refill_failed_document,
+    refill_walk,
 )
 from .contracts import canonical_sha256
 
@@ -360,6 +373,7 @@ class O3InputBuild:
     candidates_considered: int
     outcomes: tuple[O3UnderlyingOutcome, ...] = ()
     stock_instruments: tuple[tuple[str, int], ...] = ()
+    refill: dict | None = None  # G106 O3 refill: the O3_REFILL_RECORD document (None when OFF)
 
 
 def assemble_o3_inputs(
@@ -380,13 +394,21 @@ def assemble_o3_inputs(
     session_close: datetime,
     batch_id: UUID,
     policy: O3InputPolicy | None = None,
+    refill_mode: O3RefillMode = O3RefillMode.OFF,
+    refill_policy: O3RefillPolicy = O3_REFILL_POLICY,
+    refill_guard: Callable[[], object] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> O3InputBuild:
     """Design steps 1-5 without the database: every credit vertical that O3 accepts at this cutoff, or why not.
 
     `activity_sources` are the window's O1 `ActivitySource`s; a vertical needs one on a leg (the developer path's
     "dated activity source"), the one with the highest day volume / open interest. `stock_evidence(underlyer,
     required_window)` returns the canonical 30m trend evidence; `structural_levels(underlyer, stock)` returns the
-    developer path's levels dict and the security for `bind_direct_structural_levels`."""
+    developer path's levels dict and the security for `bind_direct_structural_levels`.
+
+    G106 O3 refill (`advanced_options_o3_refill`): OFF is today. RECORD runs today's pass unchanged, then the refill
+    walk inside `refill_guard()` (the caller's savepoint), never raising, and returns its document in `refill`. ON
+    takes the records from the walk."""
     from options.credit_detection import assess_o3_credit
     from options.detector_collection import bind_direct_structural_levels
     from options.dual_origin import assess_options_credit_canonical_trend
@@ -401,11 +423,25 @@ def assemble_o3_inputs(
     confirmed: Counter[str] = Counter()
     spots_only = {key: value[0] for key, value in spot_by_underlying.items()}
     candidates = []
-    for underlying in sorted({row.underlying for row in contracts}):
-        selection = select_o3_candidates(
+
+    def oversample(underlying):
+        """G106 O3 refill: the same ordered list, bounded at the oversample (its first picks are today's)."""
+        return select_o3_candidates(
             tuple(row for row in contracts if row.underlying == underlying), quotes, session_date=session_date,
-            cutoff=cutoff, spot_by_underlying=spots_only, policy=policy,
+            cutoff=cutoff, spot_by_underlying=spots_only, policy=replace(policy, maximum_candidates_per_underlying=max(
+                refill_policy.oversample_per_underlying, policy.maximum_candidates_per_underlying)),
         )
+
+    oversampled: dict[str, tuple[CreditVertical, ...]] = {}
+    for underlying in sorted({row.underlying for row in contracts}):
+        if refill_mode is O3RefillMode.ON:
+            selection = oversample(underlying)
+            oversampled[underlying] = selection.candidates
+        else:
+            selection = select_o3_candidates(
+                tuple(row for row in contracts if row.underlying == underlying), quotes, session_date=session_date,
+                cutoff=cutoff, spot_by_underlying=spots_only, policy=policy,
+            )
         by_underlying[underlying] = Counter(dict(selection.rejections))
         if underlying not in spots_only:
             by_underlying[underlying]["O3_SPOT_UNAVAILABLE"] += 1
@@ -422,7 +458,9 @@ def assemble_o3_inputs(
     stock_cache: dict[tuple[str, datetime | None], object | None] = {}
     levels_cache: dict[tuple[str, datetime | None], tuple[dict, object] | None] = {}
     records = []
-    for vertical in candidates:
+
+    def evaluate(vertical: CreditVertical) -> O3InputRecord | tuple[str, ...]:
+        """Every check of one vertical: its record, or the reason codes it is rejected with (today's codes)."""
         legs = (vertical.short, vertical.long)
         triggers = [
             source
@@ -431,8 +469,7 @@ def assemble_o3_inputs(
             if source.open_interest and source.day_volume is not None and source.market_time <= cutoff
         ]
         if not triggers:
-            reject(vertical.underlying, "O3_DATED_ACTIVITY_SOURCE_UNAVAILABLE")
-            continue
+            return ("O3_DATED_ACTIVITY_SOURCE_UNAVAILABLE",)
         # Developer rule: the leg source with the highest day volume / open interest; the latest event of that contract.
         activity = max(triggers, key=lambda row: (Decimal(row.day_volume) / Decimal(row.open_interest),
                                                     row.market_time, -int(row.contract_id)))
@@ -453,17 +490,14 @@ def assemble_o3_inputs(
                 break
             valuations[leg.instrument_id] = valued
         if failed is not None:
-            reject(vertical.underlying, failed)
-            continue
+            return (failed,)
         # O3's own clock rule (scheduled_cycle <= decision_at < valid_until), named here: the candidate is valid for
         # the policy's source age after its oldest leg mark, and never past the session close.
         oldest = min(marks[leg.instrument_id].market_time for leg in legs)
         if oldest + timedelta(seconds=maximum_source_age) <= decision_at:
-            reject(vertical.underlying, "O3_LEG_MARK_STALE")
-            continue
+            return ("O3_LEG_MARK_STALE",)
         if session_close <= decision_at:
-            reject(vertical.underlying, "O3_SESSION_CLOSED_AT_DECISION")
-            continue
+            return ("O3_SESSION_CLOSED_AT_DECISION",)
         required_window = latest_completed_30m_window(min(cutoff, activity.market_time))
         key = (vertical.underlying, required_window)
         if key not in stock_cache:
@@ -473,15 +507,13 @@ def assemble_o3_inputs(
             activity, stock, direction=vertical.direction, market_cutoff=cutoff, decision_at=decision_at,
         )
         if decision.disposition != "CONFIRMED":
-            for reason in decision.reasons or (f"O3_DECISION_{decision.disposition}",):
-                reject(vertical.underlying, f"O3_DECISION:{reason}")
-            continue
+            return tuple(f"O3_DECISION:{reason}"
+                         for reason in decision.reasons or (f"O3_DECISION_{decision.disposition}",))
         if key not in levels_cache:
             levels_cache[key] = structural_levels(vertical.underlying, stock)
         bound = levels_cache[key]
         if bound is None:
-            reject(vertical.underlying, "O3_STRUCTURAL_LEVELS_UNAVAILABLE")
-            continue
+            return ("O3_STRUCTURAL_LEVELS_UNAVAILABLE",)
         levels, security = bound
         try:
             parts = build_o3_parts(
@@ -499,20 +531,74 @@ def assemble_o3_inputs(
                 structural_invalidation=invalidation, scheduled_cycle=cutoff,
             )
         except (ValueError, TypeError, ArithmeticError, StopIteration) as error:
-            reject(vertical.underlying, f"O3_ASSESSMENT:{_error_reason(error)}")
-            continue
+            return (f"O3_ASSESSMENT:{_error_reason(error)}",)
         activity_leg = next(leg for leg in legs if leg.contract_id == int(activity.contract_id))
         invocation = AdvancedO3Invocation(
             event_id=parts.event_id, candidate=parts.candidate, decision=decision,
             activity_contract_id=int(activity.contract_id), snapshots=parts.snapshots,
             structural_invalidation=invalidation, scheduled_cycle=cutoff, package=parts.package,
         )
-        records.append(O3InputRecord(
+        return O3InputRecord(
             parts=parts, decision=decision, activity_contract_id=int(activity.contract_id),
             activity_instrument_id=activity_leg.instrument_id, activity_mark=marks[activity_leg.instrument_id],
             structural_invalidation=invalidation, document=advanced_o3_invocation_document(invocation),
-        ))
-        confirmed[vertical.underlying] += 1
+        )
+
+    today_outcomes: dict[str, O3InputRecord | tuple[str, ...]] = {}
+    if refill_mode is not O3RefillMode.ON:
+        for vertical in candidates:
+            outcome = evaluate(vertical)
+            if refill_mode is O3RefillMode.RECORD:
+                today_outcomes[vertical.identity_sha256] = outcome
+            if isinstance(outcome, tuple):
+                for reason in outcome:
+                    reject(vertical.underlying, reason)
+                continue
+            records.append(outcome)
+            confirmed[vertical.underlying] += 1
+    refill = None
+    candidates_considered = len(candidates)
+    if refill_mode is not O3RefillMode.OFF:
+        clock = clock or _monotonic
+        started = clock()
+        if refill_mode is O3RefillMode.RECORD:
+            # Nothing of this pass reaches today's records, counts or writes; any failure is the line's reason.
+            try:
+                oversampled = {underlying: oversample(underlying).candidates
+                               for underlying in sorted({row.underlying for row in contracts})}
+                with (refill_guard or nullcontext)():
+                    walk = refill_walk(oversampled, evaluate=evaluate, policy=refill_policy,
+                                       today_bound=policy.maximum_candidates_per_underlying, reuse=today_outcomes,
+                                       clock=clock)
+                refill = refill_document(walk, mode=refill_mode, policy=refill_policy, session_date=session_date,
+                                         cutoff=cutoff, seconds=clock() - started)
+            except Exception as error:  # noqa: BLE001 - RECORD never fails the producer
+                refill = refill_failed_document(error, mode=refill_mode, policy=refill_policy,
+                                                session_date=session_date, cutoff=cutoff, seconds=clock() - started)
+        else:
+            walk = refill_walk(oversampled, evaluate=evaluate, policy=refill_policy,
+                               today_bound=policy.maximum_candidates_per_underlying, clock=clock)
+            candidates_considered = 0
+            for entry in walk.underlyings:
+                for _position, vertical, reasons in entry.failed:
+                    for reason in reasons:
+                        reject(vertical.underlying, reason)
+                for _position, _vertical, record in entry.confirmed:
+                    records.append(record)
+                    confirmed[entry.underlying] += 1
+                considered[entry.underlying] = entry.tried
+                candidates_considered += entry.tried
+                # Not walked: bounded out once `keep` passed (today's code), or the refill budget was spent.
+                for reason, count in (("O3_CANDIDATE_BOUND", entry.unwalked_keep),
+                                      ("O3_REFILL_BUDGET", entry.unwalked_budget)):
+                    if count:
+                        by_underlying.setdefault(entry.underlying, Counter())[reason] += count
+            try:
+                refill = refill_document(walk, mode=refill_mode, policy=refill_policy, session_date=session_date,
+                                         cutoff=cutoff, seconds=clock() - started)
+            except Exception as error:  # noqa: BLE001 - the line never fails the records
+                refill = refill_failed_document(error, mode=refill_mode, policy=refill_policy,
+                                                session_date=session_date, cutoff=cutoff, seconds=0.0)
     for counts in by_underlying.values():
         rejections.update(counts)
     outcomes = tuple(
@@ -520,7 +606,8 @@ def assemble_o3_inputs(
                             tuple(sorted(by_underlying.get(underlying, Counter()).items())))
         for underlying in sorted(set(by_underlying) | set(considered))
     )
-    return O3InputBuild(tuple(records), tuple(sorted(rejections.items())), len(candidates), outcomes)
+    return O3InputBuild(tuple(records), tuple(sorted(rejections.items())), candidates_considered, outcomes,
+                        refill=refill)
 
 
 # --- database -------------------------------------------------------------------------------------------------------
@@ -829,7 +916,21 @@ class O3ProducerResult:
                           sort_keys=True)
 
 
-def build_o3_inputs_cursor(cursor, plan, *, decision_at: datetime) -> O3InputBuild:
+@contextmanager
+def refill_savepoint(cursor, name: str = SAVEPOINT_NAME):
+    """G106 O3 refill RECORD: the walk's reads run in a savepoint, so a failed read never aborts the transaction that
+    writes today's records (the error is then the RECORD line's reason)."""
+    cursor.execute(f"SAVEPOINT {name}")
+    try:
+        yield
+    except BaseException:
+        cursor.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        raise
+    cursor.execute(f"RELEASE SAVEPOINT {name}")
+
+
+def build_o3_inputs_cursor(cursor, plan, *, decision_at: datetime,
+                           refill_mode: O3RefillMode = O3RefillMode.OFF) -> O3InputBuild:
     """Read everything one window's O3 inputs need (read-only) and assemble them."""
     from equity.domain import BarSourceKind  # noqa: F401  (import check: bar conversion below needs equity)
     from equity.materialization import materialize_equity_evidence
@@ -901,6 +1002,8 @@ def build_o3_inputs_cursor(cursor, plan, *, decision_at: datetime) -> O3InputBui
         structural_levels=structural_levels, cohort_id=plan.control_plane.cohort_id,
         matrix_id=plan.rolling_state.state_id, session_date=session_date, cutoff=cutoff, decision_at=decision_at,
         session_close=session_close, batch_id=plan.source_flow.source_flow_id,
+        refill_mode=refill_mode,
+        refill_guard=(lambda: refill_savepoint(cursor)) if refill_mode is O3RefillMode.RECORD else None,
     )
     return replace(build, stock_instruments=stock_instruments)
 
@@ -916,14 +1019,21 @@ def produce_o3_inputs(provider, plan, *, role: str, write: bool = True) -> O3Pro
     import time as clock
 
     started = clock.monotonic()
+    refill_mode = o3_refill_mode_or_off()  # G106 O3 refill: OFF unless REALTIME_V3_O3_REFILL is RECORD or ON
+    refill_line = False
     try:
         decision_at = o3_decision_time(plan)
         with provider.transaction(role, read_only=not write, isolation_level="REPEATABLE READ") as unit:
             from psycopg2.extras import RealDictCursor
 
             with unit.connection.cursor(cursor_factory=RealDictCursor) as cursor:
-                build = build_o3_inputs_cursor(cursor, plan, decision_at=decision_at)
+                build = (build_o3_inputs_cursor(cursor, plan, decision_at=decision_at)
+                         if refill_mode is O3RefillMode.OFF
+                         else build_o3_inputs_cursor(cursor, plan, decision_at=decision_at, refill_mode=refill_mode))
                 built = clock.monotonic()
+                if getattr(build, "refill", None) is not None:
+                    emit_refill_line(build.refill)
+                    refill_line = True
                 written = existing = no_input = 0
                 if write:
                     detector_sha256 = ensure_o3_input_detector_version_cursor(cursor)
@@ -955,6 +1065,14 @@ def produce_o3_inputs(provider, plan, *, role: str, write: bool = True) -> O3Pro
                                   timings={"total_s": round(clock.monotonic() - started, 3)})
         print(json.dumps({"event": "advanced_options_o3_inputs_failed", "reason": reason,
                           "detail": str(error).splitlines()[-1][:200] if str(error) else ""}), file=sys.stderr, flush=True)
+        if refill_mode is not O3RefillMode.OFF and not refill_line:
+            # One refill line per run: the producer failed before the walk could run.
+            try:
+                emit_refill_line(refill_failed_document(
+                    reason, mode=refill_mode, policy=O3_REFILL_POLICY, session_date=None,
+                    cutoff=getattr(plan, "cutoff", None), seconds=clock.monotonic() - started))
+            except Exception:  # noqa: BLE001 - never raises
+                pass
     print(result.log_line(), file=sys.stderr, flush=True)
     return result
 

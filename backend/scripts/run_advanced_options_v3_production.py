@@ -462,10 +462,16 @@ def _docker_service_main(argv) -> int | None:
         o1_liquidity_floor_policy()
         o1_debit_vertical_policy()
         # G106 AL5: REALTIME_V3_OS_PARTICIPATION (OFF / RECORD / ON) and its record-only alternative thresholds.
-        from realtime.advanced_options_os_participation import os_participation_mode, os_participation_policy
+        from realtime.advanced_options_os_participation import (
+            os_participation_mode,
+            os_participation_policy,
+            os_refill_mode,
+        )
 
         os_participation_mode()
         os_participation_policy()
+        # G106 review (Nov 19): REALTIME_V3_OS_REFILL (OFF / RECORD / ON), the OS expression refill.
+        os_refill_mode()
         # G106 AL6 / AL7: REALTIME_V3_O1_ZERO_DTE and REALTIME_V3_O1_AGGRESSOR_SIDE (OFF / RECORD / ON) and their
         # thresholds (REALTIME_V3_O1_MIN_DTE, REALTIME_V3_O1_AGGRESSOR_MIN_DOMINANCE_PCT / _MIN_SIDE_PREMIUM).
         from realtime.advanced_options_o1_gates import (
@@ -511,6 +517,12 @@ def _docker_service_main(argv) -> int | None:
         prepare_vterm()
         os_debit_vertical_mode()
         # --- end Nov 18 night
+        # --- G106 O3 refill (Nov 19): REALTIME_V3_O3_REFILL (OFF / RECORD / ON): an invalid value stops the window
+        # service here (never silently OFF).
+        from realtime.advanced_options_o3_refill import o3_refill_mode
+
+        o3_refill_mode()
+        # --- end G106 O3 refill
     provider = None
     pool = None
     if args.state_source == POSTGRES_STATE_SOURCE:

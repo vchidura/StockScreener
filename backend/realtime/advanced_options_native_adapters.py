@@ -817,6 +817,9 @@ def _os_participation_evaluation(detector, invocation, cutoff):
                 "contract": outcome.confirmed_contract,
                 "first_window": outcome.signal.first_window,
                 "best": _plain(outcome.best),
+                # REALTIME_V3_OS_REFILL=ON only (Nov 19): the refill chose `contract`; OFF / RECORD: no key.
+                **({"refill": _plain(outcome.refill)}
+                   if (getattr(outcome, "refill", None) or {}).get("applied") else {}),
             },
             "source_event_id": None,
         },
