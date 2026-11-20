@@ -230,6 +230,40 @@ def fetch_underlying_breadth(
     after_request: Callable[..., None],
     maximum_pages: int = MAXIMUM_PAGES_PER_UNDERLYING,
 ) -> UnderlyingBreadth:
+    """Every page of one underlying's chain (see `_fetch_underlying_breadth`). G106 OP11 (Nov 20):
+    REALTIME_V3_BREADTH_STALE_DAY_VOLUME (OFF = no object: the capture as before, byte for byte); RECORD / ON: one
+    BREADTH_STALE_DAY_VOLUME_RECORD line per capture, ON also stores a stale row's day volume as 0
+    (`options_breadth_stale_day_volume`). An invalid value raises here (the scheduler refuses to start with one)."""
+    from .options_breadth_stale_day_volume import StaleDayVolume
+
+    stale = StaleDayVolume.for_capture(underlying, session_date)
+    try:
+        captured = _fetch_underlying_breadth(
+            transport, underlying=underlying, spot=spot, session_date=session_date, deadline=deadline, clock=clock,
+            before_request=before_request, after_request=after_request, maximum_pages=maximum_pages, stale=stale,
+        )
+    except Exception as error:
+        if stale is not None:
+            stale.log(status=f"RAISED:{type(error).__name__}", rows=0)
+        raise
+    if stale is not None:
+        stale.log(status=captured.state, rows=len(captured.rows))
+    return captured
+
+
+def _fetch_underlying_breadth(
+    transport,
+    *,
+    underlying: str,
+    spot: Decimal,
+    session_date: date,
+    deadline: datetime,
+    clock: Callable[[], datetime],
+    before_request: Callable[[int, str], object],
+    after_request: Callable[..., None],
+    maximum_pages: int = MAXIMUM_PAGES_PER_UNDERLYING,
+    stale=None,
+) -> UnderlyingBreadth:
     """Every page of one underlying's chain. `before_request(page, url)` reserves the request (and may raise to stop);
     `after_request(token, status=, response_bytes=, rows=, error=)` finishes it."""
     url, params = breadth_query(underlying, spot, session_date)
@@ -267,6 +301,8 @@ def fetch_underlying_breadth(
         try:
             document = json.loads(response.body)
             page_rows, page_skipped = parse_breadth_page(document, underlying=underlying)
+            if stale is not None:  # G106 OP11: RECORD keeps the rows as parsed; ON stores stale day volume as 0
+                page_rows = stale.apply(document, page_rows)
         except (ValueError, TypeError) as error:
             after_request(token, status=200, response_bytes=len(response.body), rows=None, error=error)
             raise BreadthPageError(f"unreadable page: {type(error).__name__}") from error

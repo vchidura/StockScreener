@@ -98,6 +98,11 @@ def parse_args(argv=None):
     # or RECORD; USCAN=ON is refused) stops the scheduler at start as well.
     uscan_mode()
     vskew_mode()
+    # G106 OP11 (Nov 20): an invalid REALTIME_V3_BREADTH_STALE_DAY_VOLUME (only OFF, RECORD or ON) stops the scheduler
+    # at start as well.
+    from realtime.options_breadth_stale_day_volume import stale_day_volume_mode
+
+    stale_day_volume_mode()
     return args
 
 
