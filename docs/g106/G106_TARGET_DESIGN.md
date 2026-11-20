@@ -57,6 +57,7 @@ Layer B  Stream (one connection, 1,000 quote slots)
 Layer D  Detectors (registry; each declares inputs A/B/C/H, objective, structures, cadence)
            -> candidates -> package builder (structures) -> evaluation ladder -> ranking + caps
            -> TRADABLE ALERTS (needs B evidence + package + direction/range context from C)
+              [Nov 19 QR9: replaced by the per-detector information-set contract, section 13.1]
 Layer H  History (new): daily close chain snapshot per contract; IV per name/tenor; OI day-over-day
            -> IV rank/percentile, OI change (opening confirmation), outcome research
 ```
@@ -66,6 +67,8 @@ any of the other contracts can never become a tradable alert. With promotion, La
 any name within one window and Layer B starts proving it from the next.
 
 ## 4. Capacity for 50 names (estimates; gates measured on a copy)
+
+HISTORICAL (Nov 12 estimates, kept for the record; QR9 Nov 19). The live universe and budgets are in the G102/G106 matrices and the effective-policy matrix (section 13.5), not in this table.
 
 | Item | 9 names today | 50 names (estimate) | Gate / mitigation |
 |---|---|---|---|
@@ -222,3 +225,94 @@ GEX, OI walls and the variance risk premium can be P1 observations for all 9 nam
 6. **Delivery**: portal only, or later phone/e-mail notifications for chosen detectors?
 7. **Archive disk**: where should the journal archive live (a second internal disk, external drive, NAS, cloud)?
 8. **Model Lab**: run detector backtests nightly on this machine after the close, or on demand?
+
+## 13. Detector quality review changes (QR9, Nov 19 EOD; `G106_DETECTOR_QUALITY_REVIEW_20261118.md`, matrix section 8)
+
+### 13.1 Per-detector information-set contract
+The rule "a tradable alert needs streamed (Layer B) evidence" is replaced. Each detector declares the information it needs to
+decide (required) and what only adds context. An alert carries an evidence identity for exactly that set. A missing required
+input is UNAVAILABLE for that lane, never a silent pass.
+
+| Detector | Required to decide | Context only | Evidence identity | Nov 19 note |
+|---|---|---|---|---|
+| O1 | Watched contract: day volume / prior OI (ratio), liquidity floor, 0DTE gate, recent aggressor side | Stock thesis (QR6), FLOW20 | The contract's stored prints | 130 alerts, 33 published; the stock thesis opposed 59 of 76 detected (QR6) |
+| OS1 / OS2 | Stock signal (5m bars) and an expression contract with a usable cutoff mark | Contract participation (vol/OI, FLOW20), bounded stock-arm pick | Its own evaluation (QR13): the signal plus one leg; prints only if stored | All 6 confirmations were one 0DTE put chosen by vol/OI; QR14 gates 0DTE |
+| O3 | Chain pair, dated activity per leg, leg marks, structural levels | OI walls, trend | The pair's legs and their marks | 0 structural passes; dated-activity source unavailable 585 times |
+| F0DTE | 0DTE contract volume threshold inside the entry time | Index trend | Today: a stored flow row (QR11 removes this prerequisite) | 0 triggers (618 below the volume threshold) |
+| REST enrichment (B4) | Not a detector: per-window classification of chain candidates | - | Its record lines | Coverage median 0.354 |
+
+### 13.2 B4 on-demand enrichment ahead of B3 promotion
+On-demand REST enrichment of chain candidates (B4) comes before promoting more contracts into the stream (B3). Nov 19 measured, as a RECORD side process:
+- 77 windows, 19,619 requests (median 236, max 560 per window), 0 rate-limit responses.
+- p95 latency at most 1.2 s; median close 55 s.
+- Classified coverage median 0.354 (0.10-0.76); 45.6% of verdicts UNKNOWN.
+
+B4 gives every chain candidate a side verdict without a stream slot. B3 promotion waits until B4 coverage says which contracts are worth a slot. Before B4 informs any decision it needs:
+- a coverage floor (seed: classified share >= 0.25 per window; Nov 19: 61 of 75 windows);
+- a close-time bound (seed: < 60 s; 11 windows exceeded it).
+
+### 13.3 AL11: a preregistered gate on usable expression coverage
+AL11 changes from "O1-ready legs" to the share of decided signals that have a usable expression:
+- a contract or package with a usable cutoff mark;
+- within the detector's role band (13.4);
+- not 0DTE unless the detector is F0DTE.
+
+AL11 is measured per lane from LANE_FUNNEL_RECORD (QR5) and the stock arm (QR7). Nov 19 baseline:
+
+| Lane | Usable expression |
+|---|---|
+| OS1 | 3 of 5 confirmed packageable, all on one 0DTE contract, so 0 under the gate |
+| OS2 | 1 of 1 |
+| OS stock arm | TOP 44 of 416 signal-windows (10.6%) |
+| O1 | 351 packaged of 788 past the aggressor stage |
+| O3 | 0 |
+| F0DTE | 0 |
+
+- **Preregistered seed:** a lane may go ON only with usable-expression coverage >= 50% of its decided signals over 3 consecutive sessions in RECORD.
+- **Scope:** this changes how AL11's go/no-go is scored from its next version on. AL11 v3 slot selection (scored GO on Nov 19, ON for Nov 20 by the live session) is not affected.
+- **Outcome scoring:** the package horizon (QR8).
+- These seeds are uncalibrated and are fixed before the data is seen.
+
+### 13.4 Role-specific delta bands
+AL9's single band (|delta| 0.25-0.70) is replaced by bands per leg role (seeds, |delta|):
+
+| Role | |delta| band | DTE |
+|---|---|---|
+| Long single (O1, OS expression) | 0.30-0.60 (QR7) | 1-45 |
+| Debit vertical, long leg | 0.40-0.65 | - |
+| Debit vertical, short leg | 0.20-0.40 | - |
+| Credit vertical, short leg (O3) | 0.15-0.35 | - |
+| Wings (condor CR3, butterfly BF1) | 0.05-0.20 | - |
+| F0DTE | its own policy | 0 only |
+
+### 13.5 Effective-policy / capability matrix generated from code
+- One generated table per window service start: every switch, its value, the policy version and hash, and which lanes it changes.
+- Generated from the code (switch readers and policy documents), not maintained by hand. It supersedes the hand-kept lists in this document and the handovers.
+- The generator follows QR5, whose LANE_FUNNEL_RECORD already names each lane's policies.
+
+### 13.6 Evidence from Nov 19 that changes the plan
+- **OS v2:**
+  - vol/OI on an expiring contract is high by construction, so v2 confirmed only a 0DTE deep-ITM put (QR14 gate, RECORD then ON).
+  - The bounded stock arm (QR7) found no eligible contract for any confirmation, because the window has no chain read. That makes B4 (13.2) the next dependency of OS, not more v2 thresholds.
+- **O3:** the refill cannot help while the decision and the dated-activity source reject every pair. The activity source availability comes first.
+- **O1:** most picks run against the stock thesis (QR6). QR10 (activity baselines by time, underlying, side, DTE and moneyness) replaces the universal vol/OI ranking after about 5 sessions of chain copies.
+
+### 13.7 O1 has no direction model (Nov 18-19 evidence; live session EOD analysis `evidence/eod-20261119/EOD_ANALYSIS.md`, `EOD_O1_F0DTE.md`)
+**Evidence:**
+- O1 takes its direction from the contract type that shows participation. On Nov 19 that meant 38 alerts, all bullish calls or call debit verticals, on a day when all 11 names fell about 3%.
+- 324 of the 327 packages were calls.
+- Close outcome -33.5% (6 of 35 positive). Nov 18: 16 bullish alerts, -18.2%.
+- The stock thesis agreed with 0 of the 38 (QR6). The flow-BULLISH alerts did worst (-66%, n = 5).
+- The STRICT aggressor rule (RECORD) would have kept 12 (-24.1%): fewer losers, still no direction.
+- Day volume / prior OI on calls into a falling market is dip-buying or closing activity as often as it is directional intent. The ratio cannot tell which.
+
+**Design change (O1 and QR12):**
+1. **Direction comes from a thesis independent of the contract type**: the stock thesis (QR6 O1_STOCK_CONFIRMED: trend / VWAP / momentum on the 5m bars) or a name-level flow verdict with coverage. Participation on a contract only says where the activity is.
+2. **Unconfirmed is not tradable:** an O1 event whose direction is not confirmed (UNKNOWN or CONFLICT) becomes an observation, not a tradable alert. Confirmed and opposed events are recorded with their outcome.
+   - Replay on Nov 19: 0 of 38 confirmed, so 0 tradable O1 alerts instead of 38 at -33.5%.
+   - Before any ON, the same replay on Nov 18 and every RECORD day after it.
+3. **Watched-set side balance (AL8)**, so that puts can participate at all. On Nov 19 the packages were 324 calls to 3 puts. Without balance, a direction rule can only remove alerts on down days, never express them.
+4. **QR12 reversal lane:** activity against the stock trend (calls bought into a selloff) is a reversal hypothesis. It is judged only after a confirmed reversal on the stock: a higher low and a reclaim of VWAP or an opening-range level. Until then it is never a trend-following O1 alert.
+
+**Preregistered measurements** (RECORD, from QR6 lines and the package horizon QR8): the outcome at the horizon by identity state (CONFIRMED / OPPOSED / UNKNOWN / CONFLICT) and by market direction of the day, over at least 5 sessions including up days.
+- **ON condition (seed):** CONFIRMED beats all-O1 at the horizon on both up and down days, with n >= 30 confirmed alerts.
