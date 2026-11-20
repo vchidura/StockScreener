@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from uuid import UUID
 
@@ -27,6 +27,7 @@ from .advanced_options_input import (
 )
 from .advanced_options_package_evidence import (
     AdvancedOptionsFlowPackageEvidenceBatch,
+    PackageEvidenceRejected,
     persist_advanced_options_cycle_with_evidence_cursor,
 )
 from .advanced_options_projection import (
@@ -139,6 +140,40 @@ class AdvancedOptionsRuntimeHandoff:
     ) -> AdvancedOptionsProjectionBatch | None:
         with self._lock:
             return self._projections.get(self._key(cohort_id, cutoff))
+
+
+# --- G106 r146 (Nov 19): a dropped evaluation leaves the cycle without running any detector a second time ---
+def _remembering(detector, executor: NativeDetectorExecutor, lanes: dict) -> NativeDetectorExecutor:
+    """The executor, unchanged, keeping its lane result in `lanes`."""
+
+    def run(context):
+        result = executor(context)
+        lanes[detector] = result
+        return result
+
+    return run
+
+
+def _without_evaluations(executors, lanes: Mapping, keys) -> dict:
+    """Executors that return each lane's remembered result without the evaluations named by (detector id, event id);
+    a lane that was never run keeps its executor (the cycle does not run it again either)."""
+    dropped = {(str(detector), str(event)) for detector, event in keys}
+
+    def replay(detector, result):
+        def run(_context):
+            kept = tuple(
+                row for row in result.evaluations
+                if (detector.value, str(row.event_id)) not in dropped
+            )
+            return replace(result, evaluations=kept)
+
+        return run
+
+    return {
+        detector: (replay(detector, lanes[detector]) if detector in lanes else executor)
+        for detector, executor in executors.items()
+    }
+# --- G106 r146 END
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,17 +366,37 @@ class AdvancedOptionsRuntimeBinding:
             raise ValueError(
                 "Advanced Options cycle receipt or executor membership changed"
             )
+        lanes: dict = {}  # r146: each executor's lane result, so a drop never runs a detector twice
         cycle = run_advanced_options_cycle(
             control_plane=data.control_plane,
             input_gate=data.input_gate,
             input_receipt=data.input_receipt,
-            executors=data.executors,
+            executors={
+                detector: _remembering(detector, executor, lanes)
+                for detector, executor in data.executors.items()
+            },
             cutoff=context.window.cutoff,
             reference_generation=data.reference_generation,
             reference_repository=data.reference_repository,
             build_id=self.build_id,
         )
-        evidence = data.evidence_builder(cycle)
+        try:
+            evidence = data.evidence_builder(cycle)
+        except PackageEvidenceRejected as rejected:
+            # r146 (Nov 19 E:15:05): evaluations whose evidence could not be built even unmarked (one ITEM_REJECTED
+            # fault each, emitted by the builder) leave the cycle; the cycle is rebuilt from the same lane results
+            # without them. A second failure fails the window as before.
+            cycle = run_advanced_options_cycle(
+                control_plane=data.control_plane,
+                input_gate=data.input_gate,
+                input_receipt=data.input_receipt,
+                executors=_without_evaluations(data.executors, lanes, rejected.keys),
+                cutoff=context.window.cutoff,
+                reference_generation=data.reference_generation,
+                reference_repository=data.reference_repository,
+                build_id=self.build_id,
+            )
+            evidence = data.evidence_builder(cycle)
         with context.transaction() as unit:
             self.cycle_writer(
                 unit.cursor,

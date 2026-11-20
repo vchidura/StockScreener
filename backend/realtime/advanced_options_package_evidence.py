@@ -750,6 +750,62 @@ def _is_f0dte_evaluation(evaluation) -> bool:
 # --- G106 D5 F0DTE END
 
 
+# --- G106 r146 OS v2 evidence BEGIN (Nov 19: E:15:05 FAILED on the first OS v2 ON package, "does not bind a flow event")
+OS_PARTICIPATION_EVALUATION_CONTRACT = "advanced-options-stock-first-evaluation-v2"
+
+
+def is_os_participation_evaluation(evaluation) -> bool:
+    """An OS policy v2 evaluation (REALTIME_V3_OS_PARTICIPATION=ON only; payload contract
+    `advanced-options-stock-first-evaluation-v2`). Its event is `os_participation_event_id(detector, signal, contract)`,
+    never a stored flow event."""
+    payload = getattr(evaluation, "payload", None)
+    return isinstance(payload, Mapping) and payload.get("contract") == OS_PARTICIPATION_EVALUATION_CONTRACT
+
+
+def os_participation_confirming_contract(evaluation) -> str | None:
+    """The contract v2 confirmed the signal with (`decision.contract`), else None."""
+    payload = getattr(evaluation, "payload", None)
+    decision = payload.get("decision") if isinstance(payload, Mapping) else None
+    contract = decision.get("contract") if isinstance(decision, Mapping) else None
+    return str(contract) if contract else None
+
+
+def os_participation_evidence_contracts(evaluation) -> tuple[str, ...]:
+    """The contracts whose stored prints an OS v2 evidence carries: the package's contract (`decision.contract`) and,
+    when REALTIME_V3_OS_REFILL=ON chose another contract, the one whose participation confirmed the signal
+    (`decision.refill.evidence_contract`)."""
+    payload = getattr(evaluation, "payload", None)
+    decision = payload.get("decision") if isinstance(payload, Mapping) else None
+    refill = decision.get("refill") if isinstance(decision, Mapping) else None
+    evidence_contract = refill.get("evidence_contract") if isinstance(refill, Mapping) else None
+    contracts = []
+    for value in (os_participation_confirming_contract(evaluation), evidence_contract):
+        if value and str(value) not in contracts:
+            contracts.append(str(value))
+    return tuple(contracts)
+
+
+def _os_participation_binds(evaluation, package) -> bool:
+    """An OS v2 package binds its own evaluation: the evaluation's event, one bought leg on the confirming contract."""
+    contract = os_participation_confirming_contract(evaluation)
+    return (
+        contract is not None
+        and package.event_id == evaluation.event_id
+        and len(package.legs) == 1
+        and package.legs[0].contract_ticker == contract
+    )
+
+
+class PackageEvidenceRejected(ValueError):
+    """The window could not build evidence for these evaluations, even unmarked. `keys` = (detector id, event id) of
+    each; the cycle step drops them (one ITEM_REJECTED fault each, already emitted) instead of failing the window."""
+
+    def __init__(self, keys: tuple[tuple[str, str], ...]):
+        self.keys = tuple(keys)
+        super().__init__(f"{len(self.keys)} evaluation(s) without buildable evidence")
+# --- G106 r146 OS v2 evidence END
+
+
 def build_flow_package_evidence(
     evaluation: AdvancedOptionsDetectorEvaluation,
     *,
@@ -768,7 +824,11 @@ def build_flow_package_evidence(
     if package is not None and package.event_id not in {
         row.event_id for row in flow_observations
     } and not _is_f0dte_evaluation(evaluation):  # G106 D5: an F0DTE alert binds its own event, never a flow event
-        raise ValueError("selected package does not bind a flow event")
+        # r146: an OS v2 package binds its own event and its confirming contract instead of a stored flow event.
+        if not is_os_participation_evaluation(evaluation):
+            raise ValueError("selected package does not bind a flow event")
+        if not _os_participation_binds(evaluation, package):
+            raise ValueError("OS v2 package does not bind its evaluation's confirming contract")
     leg_evidence: tuple[AdvancedOptionsPackageLegEvidence, ...] = ()
     equity_spot_sha256 = None
     if package is not None and package_mark is not None:

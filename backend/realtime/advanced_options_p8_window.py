@@ -48,9 +48,12 @@ from .advanced_options_cutoff_quotes import (
 from .advanced_options_package_evidence import (
     PACKAGE_MARK_UNAVAILABLE,
     AdvancedOptionsThresholdEvidence,
+    PackageEvidenceRejected,
     build_flow_observation,
     build_flow_package_evidence,
     build_flow_package_evidence_batch,
+    is_os_participation_evaluation,
+    os_participation_evidence_contracts,
 )
 from .advanced_options_native_loader import (
     AdvancedOptionsNativePreflightBlocked,
@@ -559,6 +562,19 @@ def _evidence_builder(
         if own is None and is_f0dte_payload(evaluation.payload):
             return tuple((observations_by_underlyer.get(str(evaluation.underlyer).upper()) or flow_observations)[-1:])
         # --- G106 D5 F0DTE END
+        # --- G106 r146 OS v2: an OS v2 evaluation (REALTIME_V3_OS_PARTICIPATION=ON) binds its own event, never a stored
+        # flow event. Its evidence carries the stored prints of its contract (and, under OS_REFILL ON, of the contract
+        # that confirmed the signal), else one stored print (its underlyer's newest, else the window's newest) as
+        # F0DTE does, never the underlyer's whole session (R35).
+        if own is None and is_os_participation_evaluation(evaluation):
+            confirming = sorted(  # the evidence's own order (its SHA is over the rows as given)
+                (row for contract in os_participation_evidence_contracts(evaluation)
+                 for row in observations_by_contract.get(contract, ())),
+                key=lambda row: (row.event_time, str(row.event_id)),
+            )
+            return tuple(confirming or (
+                observations_by_underlyer.get(str(evaluation.underlyer).upper()) or flow_observations)[-1:])
+        # --- G106 r146 OS v2 END
         rows = (
             observations_by_contract[own.contract_ticker]
             if own is not None
@@ -571,35 +587,70 @@ def _evidence_builder(
             rows = [*rows, observations_by_event[package.event_id]]
         return tuple(rows)
 
-    def build(cycle):
-        values = []
-        for evaluation in cycle.evaluations:
-            package_mark = (
-                None
-                if evaluation.package is None
-                else _package_mark(
-                    evaluation.package,
-                    marks,
-                    valuation_policy,
-                    cutoff,
-                )
+    reported: set[str] = set()  # r146: the cycle step may build twice (after a drop); each fault is reported once
+
+    def one(evaluation):
+        package_mark = (
+            None
+            if evaluation.package is None
+            else _package_mark(
+                evaluation.package,
+                marks,
+                valuation_policy,
+                cutoff,
             )
-            try:
-                values.append(evidence(evaluation, package_mark))
-            except (ValueError, StopIteration) as error:
-                if evaluation.package is None or package_mark is None:
-                    raise
-                # Nov 10: incomplete leg evidence for one selected package records it unmarked instead of failing
-                # every evaluation in the window.
+        )
+        try:
+            return evidence(evaluation, package_mark)
+        except (ValueError, StopIteration) as error:
+            if evaluation.package is None or package_mark is None:
+                raise
+            # Nov 10: incomplete leg evidence for one selected package records it unmarked instead of failing
+            # every evaluation in the window. r146: reported once the unmarked evidence is built (a package that
+            # fails unmarked too is reported only as EVALUATION_DROPPED); same lines as before otherwise.
+            unmarked = evidence(evaluation, None, "PACKAGE_EVIDENCE_INCOMPLETE")
+            if f"unmarked:{evaluation.evaluation_id}" not in reported:
+                reported.add(f"unmarked:{evaluation.evaluation_id}")
                 _LOGGER.warning(
                     "Options package %s evidence incomplete at %s (%s); recorded without a mark",
                     evaluation.package.candidate_id, cutoff.isoformat(), error,
                 )
-                emit_fault(kind="ITEM_REJECTED", severity="RECOVERED", recoverable=True, action="RECORDED_UNMARKED",
-                           service="options-window", key="package-evidence-incomplete",
+                emit_fault(kind="ITEM_REJECTED", severity="RECOVERED", recoverable=True,
+                           action="RECORDED_UNMARKED", service="options-window", key="package-evidence-incomplete",
                            message=f"package {evaluation.package.candidate_id} evidence incomplete: {error}",
                            context={"cutoff": cutoff.isoformat()})
-                values.append(evidence(evaluation, None, "PACKAGE_EVIDENCE_INCOMPLETE"))
+            return unmarked
+
+    def build(cycle):
+        values = []
+        rejected = []
+        for evaluation in cycle.evaluations:
+            try:
+                values.append(one(evaluation))
+            except Exception as error:  # noqa: BLE001 - r146 (Nov 19 E:15:05): one item never fails the window
+                # Evidence could not be built even unmarked: this evaluation is dropped from the cycle (the cycle
+                # step runs the cycle again from the same lane results without it), never the whole window.
+                rejected.append((evaluation.detector.value, str(evaluation.event_id)))
+                first = error.__context__  # the marked attempt's error when the unmarked one failed too
+                if first is not None and str(first) != str(error):
+                    error_text = f"{type(error).__name__}: {error} (marked: {type(first).__name__}: {first})"
+                else:
+                    error_text = f"{type(error).__name__}: {error}"
+                _LOGGER.warning(
+                    "Options evaluation %s (%s %s) evidence failed at %s (%s); dropped from the window",
+                    evaluation.evaluation_id, evaluation.detector.value, evaluation.underlyer, cutoff.isoformat(),
+                    error_text, exc_info=True,
+                )
+                emit_fault(kind="ITEM_REJECTED", severity="DEGRADED", recoverable=True, action="EVALUATION_DROPPED",
+                           service="options-window", key="evaluation-evidence-failed",
+                           message=(f"{evaluation.detector.value} {evaluation.underlyer} evaluation "
+                                    f"{evaluation.evaluation_id} ({evaluation.selection_status}) dropped: "
+                                    f"{error_text}"),
+                           context={"cutoff": cutoff.isoformat(), "event_id": str(evaluation.event_id),
+                                    "candidate_id": (None if evaluation.package is None
+                                                     else str(evaluation.package.candidate_id))})
+        if rejected:
+            raise PackageEvidenceRejected(tuple(rejected))
         return build_flow_package_evidence_batch(cycle, tuple(values))
 
     def evidence(evaluation, package_mark, *extra_reasons):
