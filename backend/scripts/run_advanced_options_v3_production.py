@@ -547,6 +547,12 @@ def _docker_service_main(argv) -> int | None:
 
         checkpoint_ahead_mode()
         # --- end G102 R102
+    if kind in (AdvancedOptionsProcessKind.MARKET_STATE, AdvancedOptionsProcessKind.FLOW):
+        # G102 R102 follow-up (Nov 19 night): REALTIME_V3_RESIDENT_HOLD_RECORD (OFF / RECORD) on the market-state and
+        # flow roles: an invalid value stops the role service here (never silently OFF).
+        from realtime.advanced_options_hold_record import resident_hold_record_mode
+
+        resident_hold_record_mode()
     provider = None
     pool = None
     if args.state_source == POSTGRES_STATE_SOURCE:

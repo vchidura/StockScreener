@@ -91,6 +91,7 @@ from .advanced_options_checkpoint_ahead import (  # G102 R102
     checkpoint_ahead_ends_window,
 )
 from .fault_journal import emit_fault  # G102 R102
+from .advanced_options_hold_record import ResidentHoldRecorder  # G102 R102 follow-up (Nov 19 night)
 from .advanced_options_rolling_state import (
     AdvancedOptionsWindowRetryDiverged,
 )
@@ -723,6 +724,13 @@ def _checkpoint_flow_at_hold(consumer, hold, *, checked_at) -> None:
         and consumer.checkpointed_offset < consumer.fed_offset
     ):
         consumer.flush(reason="HOLD_BARRIER", full=True)
+
+
+def _resident_hold_recorder(role, hold_controller):
+    """G102 R102 follow-up: REALTIME_V3_RESIDENT_HOLD_RECORD=RECORD gives the role a hold recorder; OFF (default) or no
+    hold gives None, and nothing runs. An invalid value raises here, so the role refuses to start."""
+    recorder = ResidentHoldRecorder(role)
+    return recorder if recorder.active and hold_controller is not None else None
 
 
 class _ResidentConsumerHoldController:
@@ -1697,6 +1705,7 @@ def _run_market_state(
         == STAGE_CATALOG_VERSION_V5
         else None
     )
+    hold_recorder = _resident_hold_recorder("MARKET_STATE", hold_controller)  # G102 R102 follow-up
     selection_plan = _selection_plan(session_state)
     layout = _shard_layout(binding, selection_plan)
     leases = AdvancedOptionsPostgresLeasePort(provider)
@@ -1920,7 +1929,9 @@ def _run_market_state(
             if current is not None:
                 source.registration = current
             if hold_controller is not None:
-                hold_controller.apply(source)
+                resident_hold = hold_controller.apply(source)
+                if hold_recorder is not None:  # G102 R102 follow-up (RECORD only)
+                    hold_recorder.observe(resident_hold)
             now = datetime.now(UTC)
             monotonic_now = time.monotonic()
             made_progress = False
@@ -2112,6 +2123,8 @@ def _run_market_state(
                         time.monotonic() + 1.0
                     )
             completed_offset = min(committed_offsets.values())
+            if hold_recorder is not None:  # G102 R102 follow-up (RECORD only): a consumer past the limit it applies
+                hold_recorder.check_consumer(resident_hold, normalized_offset=max(committed_offsets.values()))
             # V3: the barrier snapshot when the offset moved, else once a second (a window can become ready later).
             if (
                 not v3_loop
@@ -2881,6 +2894,7 @@ def _run_flow(
         == STAGE_CATALOG_VERSION_V5
         else None
     )
+    hold_recorder = _resident_hold_recorder("FLOW", hold_controller)  # G102 R102 follow-up
     plan = PostgresOrchestrationRepository(provider).load_plan(
         control.plan_id
     )
@@ -2940,6 +2954,8 @@ def _run_flow(
             if hold_controller is None
             else hold_controller.apply(source)
         )
+        if hold_recorder is not None:  # G102 R102 follow-up (RECORD only)
+            hold_recorder.observe(hold)
         outcome = runner(context)
         if outcome.state != "COMPLETE":
             raise RuntimeError(
@@ -2963,6 +2979,8 @@ def _run_flow(
                 hold,
                 checked_at=datetime.now(UTC),
             )
+            if hold_recorder is not None:  # G102 R102 follow-up (RECORD only): fed past the limit it applies
+                hold_recorder.check_consumer(hold, raw_offset=session.consumer.fed_offset)
         flow_snapshot_key = (
             None if session is None
             else (session.consumer.fed_offset, session.consumer.checkpointed_offset)

@@ -65,10 +65,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 from enum import Enum
 from functools import lru_cache
@@ -146,6 +148,30 @@ OS_REFILL_POLICY_DOCUMENT = {
 }
 OS_REFILL_POLICY_SHA256 = canonical_sha256(OS_REFILL_POLICY_DOCUMENT)
 
+# 0DTE gate (G106 QR14, Nov 19 EOD verdict): REALTIME_V3_OS_ZERO_DTE_GATE, own document and hash. On Nov 19 every v2
+# confirmation was one 0DTE deep-ITM QQQ put whose day volume / prior-day OI was 158.7: on its expiry day a contract's
+# volume dwarfs the prior day's OI by construction, so the ratio says nothing about participation there, and a 0DTE
+# package outlives its contract late in the session. OFF = v2 exactly as before; RECORD = v2 unchanged plus a
+# `zero_dte_gate` block (what the gate would drop and confirm); ON = v2 judges the candidates without those expiring on
+# the cutoff's exchange date (ratio evidence, FLOW20 pick, alternative and refill order alike), and this document joins
+# the v2 policy (so its hash, which every v2 invocation carries). Anything else: the window service refuses to start.
+OS_ZERO_DTE_GATE_SETTING = "REALTIME_V3_OS_ZERO_DTE_GATE"
+OS_ZERO_DTE_GATE_POLICY_VERSION = "os_zero_dte_gate_v1"
+REASON_ZERO_DTE_GATED = "OSP_CONFIRMING_CONTRACT_ZERO_DTE"
+EXCHANGE_TIME_ZONE = ZoneInfo("America/New_York")
+_OCC_SUFFIX = re.compile(r"(\d{6})[CP]\d{8}$")
+OS_ZERO_DTE_GATE_LISTED = 10
+OS_ZERO_DTE_GATE_DOCUMENT = {
+    "version": OS_ZERO_DTE_GATE_POLICY_VERSION,
+    "dropped": "CANDIDATES_EXPIRING_ON_OR_BEFORE_THE_CUTOFF_EXCHANGE_DATE",
+    "exchange_time_zone": "America/New_York",
+    "expiry": "YYMMDD_OF_THE_OCC_TICKER",
+    "unparsed_ticker": "KEPT",
+    "scope": "V2_CANDIDATES_BEFORE_RATIO_FLOW20_ALTERNATIVE_AND_REFILL",
+    "on": "V2_JUDGES_THE_REMAINING_CANDIDATES_FIRST_REASON_OSP_CONFIRMING_CONTRACT_ZERO_DTE_WHEN_IT_REMOVED_THE_CONFIRMATION",
+}
+OS_ZERO_DTE_GATE_SHA256 = canonical_sha256(OS_ZERO_DTE_GATE_DOCUMENT)
+
 
 class OSParticipationMode(str, Enum):
     OFF = "OFF"
@@ -179,6 +205,41 @@ def os_refill_mode(environ: Mapping[str, str] | None = None) -> OSRefillMode:
         raise ValueError(f"{OS_REFILL_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
 
 
+class OSZeroDteGateMode(str, Enum):
+    OFF = "OFF"
+    RECORD = "RECORD"
+    ON = "ON"
+
+
+def os_zero_dte_gate_mode(environ: Mapping[str, str] | None = None) -> OSZeroDteGateMode:
+    """`REALTIME_V3_OS_ZERO_DTE_GATE`; unset or blank is OFF. Anything but OFF, RECORD or ON raises (the window service
+    reads the v2 policy at start, so it refuses to start)."""
+    raw = (os.environ if environ is None else environ).get(OS_ZERO_DTE_GATE_SETTING)
+    value = (raw or "").strip().upper() or OSZeroDteGateMode.OFF.value
+    try:
+        return OSZeroDteGateMode(value)
+    except ValueError:
+        raise ValueError(f"{OS_ZERO_DTE_GATE_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+
+
+def contract_expiration(ticker: str) -> date | None:
+    """The expiration in an OCC ticker (`O:QQQ261119P00672000` -> 2026-11-19), or None when it does not parse."""
+    match = _OCC_SUFFIX.search(str(ticker))
+    if match is None:
+        return None
+    text = match.group(1)
+    try:
+        return date(2000 + int(text[:2]), int(text[2:4]), int(text[4:6]))
+    except ValueError:
+        return None
+
+
+def expires_by_cutoff_date(ticker: str, cutoff: datetime) -> bool:
+    """True when the contract expires on (or before) the cutoff's exchange date: what the 0DTE gate drops."""
+    expiration = contract_expiration(ticker)
+    return expiration is not None and expiration <= cutoff.astimezone(EXCHANGE_TIME_ZONE).date()
+
+
 @dataclass(frozen=True, slots=True)
 class OSParticipationPolicy:
     minimum_prior_open_interest: int
@@ -196,6 +257,7 @@ class OSParticipationPolicy:
     flow20_minimum_classified_premium: int = 0
     flow20_document: Mapping[str, object] | None = field(default=None, compare=False)
     flow20_sha256: str = ""
+    zero_dte_gate: str = "OFF"  # QR14 (Nov 19): REALTIME_V3_OS_ZERO_DTE_GATE; only ON enters the document
 
     @property
     def floor(self):
@@ -265,6 +327,10 @@ def os_participation_policy_from(environ: Mapping[str, str], floor_policy=None) 
         from .advanced_options_os_stock_arm import stock_only_confirmation_document
 
         document["confirmation"] = stock_only_confirmation_document()
+    zero_dte_gate = os_zero_dte_gate_mode(environ)
+    if zero_dte_gate is OSZeroDteGateMode.ON:
+        # QR14: the gate decides which contracts v2 judges, so it is part of the v2 policy (OFF / RECORD: unchanged).
+        document["zero_dte_gate"] = {**OS_ZERO_DTE_GATE_DOCUMENT, "sha256": OS_ZERO_DTE_GATE_SHA256}
     return OSParticipationPolicy(
         minimum_prior_open_interest=floor_policy.minimum_prior_open_interest,
         minimum_day_volume=floor_policy.minimum_day_volume, floor_policy_sha256=floor_policy.sha256,
@@ -272,7 +338,7 @@ def os_participation_policy_from(environ: Mapping[str, str], floor_policy=None) 
         confirmation=confirmation, flow20_minimum_net_premium=flow20["minimum_net_premium"],
         flow20_minimum_imbalance_pct=flow20["minimum_imbalance_pct"],
         flow20_minimum_classified_premium=flow20["minimum_classified_premium"],
-        flow20_document=flow20_document, flow20_sha256=flow20_sha256)
+        flow20_document=flow20_document, flow20_sha256=flow20_sha256, zero_dte_gate=zero_dte_gate.value)
 
 
 @lru_cache(maxsize=1)
@@ -498,13 +564,73 @@ class OSParticipationOutcome:
     flow20: Mapping[str, object] | None = None  # the flow20 measure (recorded; the confirmation only with FLOW20)
     # The expression refill (REALTIME_V3_OS_REFILL RECORD/ON; None when OFF): what it tried and found. Record only.
     refill: Mapping[str, object] | None = field(default=None, compare=False)
+    # The 0DTE gate (REALTIME_V3_OS_ZERO_DTE_GATE RECORD/ON; None when OFF): what it dropped and changed. Record only.
+    zero_dte_gate: Mapping[str, object] | None = field(default=None, compare=False)
 
     @property
     def confirmed(self) -> bool:
         return self.confirmed_contract is not None
 
 
+def _signal_candidates(signal: OSSignalView, participation: Mapping[str, ContractParticipation],
+                       cutoff: datetime) -> list[ContractParticipation]:
+    """The signal's underlying and type, latest print within the recency before the cutoff."""
+    want = "C" if signal.direction == 1 else "P"
+    return [
+        row for row in participation.values()
+        if row.underlyer == signal.underlyer and row.call_put == want
+        and cutoff - timedelta(seconds=PRINT_RECENCY_SECONDS) < row.latest_print_at <= cutoff
+    ]
+
+
 def evaluate_os_participation(
+    signal: OSSignalView,
+    participation: Mapping[str, ContractParticipation],
+    *,
+    cutoff: datetime,
+    policy: OSParticipationPolicy,
+    packageable: Callable[[str], bool] = lambda ticker: False,
+    flow20: Flow20Tally | None = None,
+    refill: OSRefillMode = OSRefillMode.OFF,
+) -> OSParticipationOutcome:
+    """v2 for one live signal at one cutoff (pure); see `_evaluate_v2`. The 0DTE gate (`policy.zero_dte_gate`, QR14):
+    OFF = `_evaluate_v2` exactly; RECORD = the same outcome plus a `zero_dte_gate` block (the candidates it would drop and
+    what v2 would confirm without them); ON = v2 on the candidates without them (the outcome keeps the full candidate
+    count; the first reason is OSP_CONFIRMING_CONTRACT_ZERO_DTE when the gate removed the confirmation or every
+    candidate)."""
+    kwargs = {"cutoff": cutoff, "policy": policy, "packageable": packageable, "flow20": flow20, "refill": refill}
+    gate = OSZeroDteGateMode(getattr(policy, "zero_dte_gate", "OFF"))
+    if gate is OSZeroDteGateMode.OFF:
+        return _evaluate_v2(signal, participation, **kwargs)
+    today = _evaluate_v2(signal, participation, **kwargs)
+    dropped = sorted(row.contract_ticker for row in _signal_candidates(signal, participation, cutoff)
+                     if expires_by_cutoff_date(row.contract_ticker, cutoff))
+    gated = today
+    if dropped:
+        removed = set(dropped)
+        gated = _evaluate_v2(signal, {ticker: row for ticker, row in participation.items() if ticker not in removed},
+                             **kwargs)
+    applied = gate is OSZeroDteGateMode.ON
+    block = {
+        "mode": gate.value, "applied": applied, "policy": OS_ZERO_DTE_GATE_POLICY_VERSION,
+        "policy_sha256": OS_ZERO_DTE_GATE_SHA256,
+        "session_date": cutoff.astimezone(EXCHANGE_TIME_ZONE).date().isoformat(),
+        "dropped": len(dropped), "dropped_contracts": dropped[:OS_ZERO_DTE_GATE_LISTED],
+        "today_contract": today.confirmed_contract, "gated_contract": gated.confirmed_contract,
+        "gated_packageable": gated.packageable, "gated_reasons": list(gated.reasons),
+        "gated_candidates": gated.candidates,
+        "changed": today.confirmed_contract != gated.confirmed_contract,
+        "removed_confirmation": today.confirmed and not gated.confirmed,
+    }
+    if not applied:
+        return replace(today, zero_dte_gate=block)
+    reasons = gated.reasons
+    if not gated.confirmed and dropped and (today.confirmed or not gated.candidates):
+        reasons = (REASON_ZERO_DTE_GATED, *(reason for reason in gated.reasons if reason != REASON_NO_RECENT_PRINT))
+    return replace(gated, candidates=today.candidates, reasons=reasons, zero_dte_gate=block)
+
+
+def _evaluate_v2(
     signal: OSSignalView,
     participation: Mapping[str, ContractParticipation],
     *,
@@ -518,13 +644,8 @@ def evaluate_os_participation(
     recency before the cutoff. Confirms: ratio >= 3 and the liquidity floor; the best confirming contract is the highest
     ratio. Alternative (recorded only): floor + ask-side premium + ask share of classified volume. `refill` (Nov 19):
     OFF = exactly today; RECORD = today plus `refill`; ON = the expression contract (see `_refilled_outcome`)."""
-    want = "C" if signal.direction == 1 else "P"
     floor = policy.floor
-    candidates = [
-        row for row in participation.values()
-        if row.underlyer == signal.underlyer and row.call_put == want
-        and cutoff - timedelta(seconds=PRINT_RECENCY_SECONDS) < row.latest_print_at <= cutoff
-    ]
+    candidates = _signal_candidates(signal, participation, cutoff)
     rated = [row for row in candidates if row.ratio is not None]
     confirming = [row for row in rated if row.ratio >= MINIMUM_VOLUME_OI_RATIO
                   and not activity_liquidity_floor_reasons(row.open_interest, row.day_volume, floor)]
@@ -760,6 +881,7 @@ def os_participation_documents(record: OSParticipationLaneRecord, v1: Mapping[st
     flow20_strict = Counter(bull=0, bear=0)
     refill = Counter()
     refill_statuses, refill_alternative_statuses = Counter(), Counter()
+    gate = Counter()
     for outcome in record.outcomes:
         signal = outcome.signal
         v1_item = v1.get(signal.signal_id)
@@ -807,6 +929,12 @@ def os_participation_documents(record: OSParticipationLaneRecord, v1: Mapping[st
         })
         if outcome.refill is not None:
             lines[-1]["refill"] = outcome.refill
+        if outcome.zero_dte_gate is not None:
+            lines[-1]["zero_dte_gate"] = outcome.zero_dte_gate
+            gate["signals_with_dropped"] += bool(outcome.zero_dte_gate["dropped"])
+            gate["dropped_contracts"] += outcome.zero_dte_gate["dropped"]
+            gate["changed"] += bool(outcome.zero_dte_gate["changed"])
+            gate["removed_confirmation"] += bool(outcome.zero_dte_gate["removed_confirmation"])
     window = {
         "contract": "os-participation-window-v1", "mode": record.mode.value, "detector": record.detector,
         "status": record.status, "lane_reasons": list(record.reasons),
@@ -843,6 +971,14 @@ def os_participation_documents(record: OSParticipationLaneRecord, v1: Mapping[st
             "statuses": dict(sorted(refill_statuses.items())),
             "alternative_statuses": dict(sorted(refill_alternative_statuses.items())),
         }
+    gate_mode = "OFF" if policy is None else getattr(policy, "zero_dte_gate", "OFF")
+    if gate_mode != "OFF":  # QR14: OFF adds nothing to the window line
+        window["zero_dte_gate"] = {
+            "mode": gate_mode, "applied": gate_mode == "ON", "policy": OS_ZERO_DTE_GATE_POLICY_VERSION,
+            "policy_sha256": OS_ZERO_DTE_GATE_SHA256,
+            **{key: gate[key] for key in ("signals_with_dropped", "dropped_contracts", "changed",
+                                          "removed_confirmation")},
+        }
     return lines, window
 
 
@@ -876,6 +1012,9 @@ __all__ = [
     "FLOW20_STRICT_DOCUMENT", "FLOW20_STRICT_SEEDS", "FLOW20_STRICT_SHA256", "flow20_strict_record",
     "OS_REFILL_MAX_TRIES", "OS_REFILL_POLICY_DOCUMENT", "OS_REFILL_POLICY_SHA256", "OS_REFILL_POLICY_VERSION",
     "OS_REFILL_SETTING", "OSRefillMode", "os_refill_mode",
+    "OS_ZERO_DTE_GATE_DOCUMENT", "OS_ZERO_DTE_GATE_POLICY_VERSION", "OS_ZERO_DTE_GATE_SETTING", "OS_ZERO_DTE_GATE_SHA256",
+    "OSZeroDteGateMode", "REASON_ZERO_DTE_GATED", "contract_expiration", "expires_by_cutoff_date",
+    "os_zero_dte_gate_mode",
     "OSParticipationLaneRecord", "OSParticipationMode", "OSParticipationOutcome",
     "OSParticipationPolicy", "OSParticipationPrint", "OSSignalView", "OS_PARTICIPATION_RECORD_EVENT",
     "OS_PARTICIPATION_SETTING", "OS_PARTICIPATION_WINDOW_EVENT", "contract_participation",
