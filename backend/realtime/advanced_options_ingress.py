@@ -317,6 +317,14 @@ class AdvancedOptionsJournalSource:
         self._maximum_raw_offset = raw_offset
         self._maximum_event_offset = event_offset
 
+    def _read_bound(self, name: str, value: int | None) -> dict[str, int]:
+        """G102 R103: with REALTIME_V3_JOURNAL_FAST_READ=ON the reader applies the hold limit in its query, so a
+        consumer held at a window barrier stops reading (and dropping) rows past it. OFF, or a reader without the
+        switch (test doubles), reads unbounded and the filter below keeps the same prefix."""
+        if value is None or getattr(self._reader, "fast_read", False) is not True:
+            return {}
+        return {name: value}
+
     def registered_session_id(self, stream_session_id: UUID) -> UUID:
         """rt.stream_sessions holds the one bound session; the journal names each attempt."""
         if stream_session_id not in _journal_session_ids(
@@ -354,6 +362,7 @@ class AdvancedOptionsJournalSource:
             for record in self._reader.read_after(
                 raw_offset,
                 limit=limit,
+                **self._read_bound("maximum_raw_offset", self._maximum_raw_offset),
             )
             if (
                 self._maximum_raw_offset is None
@@ -394,6 +403,7 @@ class AdvancedOptionsJournalSource:
             for record in self._reader.read_normalized_after(
                 event_offset,
                 limit=limit,
+                **self._read_bound("maximum_event_offset", self._maximum_event_offset),
             )
             if (
                 self._maximum_event_offset is None

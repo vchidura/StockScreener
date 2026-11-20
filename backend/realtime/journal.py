@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
@@ -22,6 +23,22 @@ if TYPE_CHECKING:
 JOURNAL_SCHEMA_VERSION = 1
 JOURNAL_CODEC = "sqlite-wal-raw-v1"
 
+# G102 R103: journal read cost on heavy days. OFF (default) = the reads as before. ON = a reader built from now on
+# (a) takes the consumer's read limit into the SQL, so a consumer held at a window barrier no longer reads, converts
+# and drops up to `limit` rows past it on every pass, and (b) converts normalized rows from plain tuples with small
+# caches for repeated values. Same records, same order, same errors either way.
+JOURNAL_FAST_READ_ENV = "REALTIME_V3_JOURNAL_FAST_READ"
+_JOURNAL_FAST_READ_MODES = frozenset({"OFF", "ON"})
+
+
+def journal_fast_read_mode(environ=None) -> str:
+    """OFF or ON from REALTIME_V3_JOURNAL_FAST_READ (unset or blank = OFF); any other value raises."""
+    value = str((os.environ if environ is None else environ).get(JOURNAL_FAST_READ_ENV, "")).strip().upper()
+    value = value or "OFF"
+    if value not in _JOURNAL_FAST_READ_MODES:
+        raise ValueError(f"{JOURNAL_FAST_READ_ENV} must be OFF or ON")
+    return value
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -37,6 +54,34 @@ def _parse_stamp(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(
         timezone.utc
     )
+
+
+def _check_read_bound(value: int | None, name: str) -> None:
+    if value is not None and (type(value) is not int or value < 0):
+        raise ValueError(f"{name} must be a nonnegative integer")
+
+
+# G102 R103 fast normalized read: the columns of NormalizedJournalRecord in field order.
+_FAST_NORMALIZED_SQL = (
+    "SELECT n.event_offset, n.raw_offset, n.event_index, n.normalizer_version, r.journal_generation, "
+    "r.stream_session_id, n.instrument_id, n.provider_symbol, n.underlying, n.asset_class, n.shard_id, "
+    "n.event_kind, n.source_session, n.source_sequence, n.source_timestamp, n.source_timestamp_unit, n.event_at, "
+    "n.price_text, n.size_text, n.bid_text, n.ask_text, n.bid_size, n.ask_size, n.exchange, n.conditions_json, "
+    "n.quality, n.reason_codes_json, n.details_json, n.payload_sha256, r.received_at, n.committed_at "
+    "FROM normalized_events AS n JOIN raw_messages AS r ON r.raw_offset = n.raw_offset "
+)
+_FAST_CACHE_LIMIT = 4096
+_ASSET_CLASS_BY_VALUE = {member.value: member for member in AssetClass}
+_CHANNEL_BY_VALUE = {member.value: member for member in MarketChannel}
+_IMMUTABLE_JSON_ITEMS = (int, float, str, bool, type(None))
+
+
+def _json_tuple(text: str, cache: dict) -> tuple:
+    """tuple(json.loads(text)) as the row path builds it; kept for reuse only when every item is immutable."""
+    value = tuple(json.loads(text))
+    if all(type(item) in _IMMUTABLE_JSON_ITEMS for item in value):
+        cache[text] = value
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -736,11 +781,20 @@ _EVENT_CREDIBLE_AT_OFFSET_SQL = (
 
 
 class RawJournalReader:
-    def __init__(self, path: str | Path, *, timeout_seconds: float = 5.0) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        timeout_seconds: float = 5.0,
+        fast_read: bool | None = None,
+    ) -> None:
         self.path = Path(path)
         if not self.path.is_file():
             raise FileNotFoundError(self.path)
         self.timeout_seconds = timeout_seconds
+        # G102 R103: None = REALTIME_V3_JOURNAL_FAST_READ, read once here (a switch change needs a recreate anyway).
+        self.fast_read = journal_fast_read_mode() == "ON" if fast_read is None else bool(fast_read)
+        self._fast_cache: dict[str, dict] = {"uuid": {}, "date": {}, "json": {}}
 
     def _reader_connection(self):
         """A read-only connection for one read, closed after it."""
@@ -752,20 +806,41 @@ class RawJournalReader:
             )
         )
 
-    def read_after(self, raw_offset: int, *, limit: int = 1000) -> tuple[RawJournalRecord, ...]:
+    def read_after(
+        self,
+        raw_offset: int,
+        *,
+        limit: int = 1000,
+        maximum_raw_offset: int | None = None,
+    ) -> tuple[RawJournalRecord, ...]:
+        """Up to `limit` raw messages after `raw_offset`, in offset order. With `maximum_raw_offset` (G102 R103) only
+        messages at or below it: the same prefix the caller would keep after filtering the unbounded read."""
         if type(raw_offset) is not int or raw_offset < 0:
             raise ValueError("raw_offset must be a nonnegative integer")
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise ValueError("limit must be in [1, 10000]")
+        _check_read_bound(maximum_raw_offset, "maximum_raw_offset")
+        if maximum_raw_offset is not None and maximum_raw_offset <= raw_offset:
+            return ()
         with self._reader_connection() as connection:
-            rows = connection.execute(
-                "SELECT raw_offset, journal_generation, stream_session_id, "
-                "message_number, feed, received_at, received_monotonic_ns, payload, "
-                "payload_sha256, schema_version, committed_at "
-                "FROM raw_messages WHERE raw_offset > ? "
-                "ORDER BY raw_offset LIMIT ?",
-                (raw_offset, limit),
-            ).fetchall()
+            if maximum_raw_offset is None:
+                rows = connection.execute(
+                    "SELECT raw_offset, journal_generation, stream_session_id, "
+                    "message_number, feed, received_at, received_monotonic_ns, payload, "
+                    "payload_sha256, schema_version, committed_at "
+                    "FROM raw_messages WHERE raw_offset > ? "
+                    "ORDER BY raw_offset LIMIT ?",
+                    (raw_offset, limit),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT raw_offset, journal_generation, stream_session_id, "
+                    "message_number, feed, received_at, received_monotonic_ns, payload, "
+                    "payload_sha256, schema_version, committed_at "
+                    "FROM raw_messages WHERE raw_offset > ? AND raw_offset <= ? "
+                    "ORDER BY raw_offset LIMIT ?",
+                    (raw_offset, maximum_raw_offset, limit),
+                ).fetchall()
         records = tuple(
             RawJournalRecord(
                 raw_offset=row["raw_offset"],
@@ -861,12 +936,23 @@ class RawJournalReader:
         )
 
     def read_normalized_after(
-        self, event_offset: int, *, limit: int = 1000
+        self,
+        event_offset: int,
+        *,
+        limit: int = 1000,
+        maximum_event_offset: int | None = None,
     ) -> tuple[NormalizedJournalRecord, ...]:
+        """Up to `limit` normalized events after `event_offset`, in offset order. With `maximum_event_offset` (G102
+        R103) only events at or below it: the same prefix the caller would keep after filtering the unbounded read."""
         if type(event_offset) is not int or event_offset < 0:
             raise ValueError("event_offset must be a nonnegative integer")
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise ValueError("limit must be in [1, 10000]")
+        _check_read_bound(maximum_event_offset, "maximum_event_offset")
+        if maximum_event_offset is not None and maximum_event_offset <= event_offset:
+            return ()
+        if self.fast_read or maximum_event_offset is not None:
+            return self._read_normalized_fast(event_offset, limit, maximum_event_offset)
         with self._reader_connection() as connection:
             rows = connection.execute(
                 "SELECT normalized_events.*, "
@@ -913,6 +999,92 @@ class RawJournalReader:
             )
             for row in rows
         )
+
+    def _read_normalized_fast(
+        self,
+        event_offset: int,
+        limit: int,
+        maximum_event_offset: int | None,
+    ) -> tuple[NormalizedJournalRecord, ...]:
+        """G102 R103: the rows of read_normalized_after as plain tuples (sqlite3.Row lookups by name were most of the
+        conversion time) and repeated values (ids, sessions, condition lists, commit stamps) parsed once. Every
+        value is built by the same function as the row path, so the records are equal field for field."""
+        with self._reader_connection() as connection:
+            cursor = connection.cursor()
+            cursor.row_factory = None
+            try:
+                if maximum_event_offset is None:
+                    rows = cursor.execute(
+                        _FAST_NORMALIZED_SQL + "WHERE n.event_offset > ? ORDER BY n.event_offset LIMIT ?",
+                        (event_offset, limit),
+                    ).fetchall()
+                else:
+                    rows = cursor.execute(
+                        _FAST_NORMALIZED_SQL
+                        + "WHERE n.event_offset > ? AND n.event_offset <= ? ORDER BY n.event_offset LIMIT ?",
+                        (event_offset, maximum_event_offset, limit),
+                    ).fetchall()
+            finally:
+                cursor.close()
+        caches = self._fast_cache
+        for cache in caches.values():
+            if len(cache) > _FAST_CACHE_LIMIT:
+                cache.clear()
+        uuids, dates, lists = caches["uuid"], caches["date"], caches["json"]
+        asset_classes, channels = _ASSET_CLASS_BY_VALUE, _CHANNEL_BY_VALUE
+        record = NormalizedJournalRecord
+        records = []
+        append = records.append
+        last_event_text = last_received_text = last_committed_text = None
+        event_at = received_at = committed_at = None
+        for (
+            offset, raw_offset, event_index, normalizer_version, generation_text, session_text, instrument_id,
+            provider_symbol, underlying, asset_class_text, shard_id, event_kind_text, session_date_text,
+            source_sequence, source_timestamp, source_timestamp_unit, event_text, price_text, size_text, bid_text,
+            ask_text, bid_size, ask_size, exchange, conditions_text, quality, reasons_text, details_json,
+            payload_sha256, received_text, committed_text,
+        ) in rows:
+            generation = uuids.get(generation_text)
+            if generation is None:
+                generation = uuids[generation_text] = UUID(generation_text)
+            session = uuids.get(session_text)
+            if session is None:
+                session = uuids[session_text] = UUID(session_text)
+            asset_class = asset_classes.get(asset_class_text)
+            if asset_class is None:
+                asset_class = AssetClass(asset_class_text)
+            event_kind = channels.get(event_kind_text)
+            if event_kind is None:
+                event_kind = MarketChannel(event_kind_text)
+            source_session = dates.get(session_date_text)
+            if source_session is None:
+                source_session = dates[session_date_text] = date.fromisoformat(session_date_text)
+            if event_text != last_event_text:
+                event_at, last_event_text = _parse_stamp(event_text), event_text
+            if received_text != last_received_text:
+                received_at, last_received_text = _parse_stamp(received_text), received_text
+            if committed_text != last_committed_text:
+                committed_at, last_committed_text = _parse_stamp(committed_text), committed_text
+            conditions = lists.get(conditions_text)
+            if conditions is None:
+                conditions = _json_tuple(conditions_text, lists)
+            reason_codes = lists.get(reasons_text)
+            if reason_codes is None:
+                reason_codes = _json_tuple(reasons_text, lists)
+            append(
+                record(
+                    offset, raw_offset, event_index, normalizer_version, generation, session, instrument_id,
+                    provider_symbol, underlying, asset_class, shard_id, event_kind, source_session, source_sequence,
+                    source_timestamp, source_timestamp_unit, event_at,
+                    Decimal(price_text) if price_text else None,
+                    Decimal(size_text) if size_text else None,
+                    Decimal(bid_text) if bid_text else None,
+                    Decimal(ask_text) if ask_text else None,
+                    bid_size, ask_size, exchange, conditions, quality, reason_codes, details_json, payload_sha256,
+                    received_at, committed_at,
+                )
+            )
+        return tuple(records)
 
     def offsets_at(self, cutoff: datetime) -> tuple[int, int]:
         """Where a window cut at this time ends: the last event before the frame
@@ -1031,8 +1203,14 @@ class PersistentRawJournalReader(RawJournalReader):
     connection is dropped and the next read opens a new one. Used only by the V3 market-state loop
     (REALTIME_V3_MARKET_STATE_LOOP=V3); every other reader keeps a connection per read."""
 
-    def __init__(self, path: str | Path, *, timeout_seconds: float = 5.0) -> None:
-        super().__init__(path, timeout_seconds=timeout_seconds)
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        timeout_seconds: float = 5.0,
+        fast_read: bool | None = None,
+    ) -> None:
+        super().__init__(path, timeout_seconds=timeout_seconds, fast_read=fast_read)
         self._connection: sqlite3.Connection | None = None
 
     @contextmanager
