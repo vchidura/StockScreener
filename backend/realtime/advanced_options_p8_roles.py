@@ -86,6 +86,11 @@ from .advanced_options_mark_producer import (
 from .advanced_options_rolling_producer import (
     AdvancedOptionsRollingPreflightBlocked,
 )
+from .advanced_options_checkpoint_ahead import (  # G102 R102
+    CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW,
+    checkpoint_ahead_ends_window,
+)
+from .fault_journal import emit_fault  # G102 R102
 from .advanced_options_rolling_state import (
     AdvancedOptionsWindowRetryDiverged,
 )
@@ -3272,20 +3277,47 @@ def _run_window(
                     AdvancedOptionsMarkPreflightBlocked,
                     AdvancedOptionsNativePreflightBlocked,
                 ) as error:
-                    results[window_key] = {
-                        "status": "DEFERRED",
-                        "reason_codes": list(
-                            error.result.reason_codes
-                        ),
-                    }
-                    _log_window_attempt(
-                        attempt_outcomes,
-                        window_key,
-                        results[window_key],
-                        time.monotonic() - attempt_started,
+                    # G102 R102 (REALTIME_V3_CHECKPOINT_AHEAD=ON only): a consumer already past this window's offset
+                    # never comes back, so the window ends now (FAILED) and the hold moves to the next one.
+                    if not checkpoint_ahead_ends_window(error):
+                        results[window_key] = {
+                            "status": "DEFERRED",
+                            "reason_codes": list(
+                                error.result.reason_codes
+                            ),
+                        }
+                        _log_window_attempt(
+                            attempt_outcomes,
+                            window_key,
+                            results[window_key],
+                            time.monotonic() - attempt_started,
+                        )
+                        blocked = True
+                        continue
+                    result = fail_v3_window_attempt(
+                        provider=provider,
+                        window_id=window_binding.window_id,
+                        reason=str(error),
+                        checked_at=datetime.now(UTC),
+                        reason_codes=(CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW,),
                     )
-                    blocked = True
-                    continue
+                    emit_fault(
+                        kind="WINDOW_ENDED",
+                        severity="DEGRADED",
+                        recoverable=True,
+                        action="WINDOW_FAILED_HOLD_RELEASED",
+                        service="options-window",
+                        key="consumer-checkpoint-ahead",
+                        message=(
+                            f"window {window_key} ended: a resident consumer is past its offset "
+                            f"({','.join(error.result.reason_codes)}); result {result.get('status')}/"
+                            f"{result.get('window_state')}"
+                        )[:300],
+                        context={
+                            "window_id": window_key,
+                            "reason_codes": list(error.result.reason_codes),
+                        },
+                    )
                 except AdvancedOptionsWindowRetryDiverged as error:
                     result = fail_v3_window_attempt(
                         provider=provider,

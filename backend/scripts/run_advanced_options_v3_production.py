@@ -541,6 +541,12 @@ def _docker_service_main(argv) -> int | None:
 
         o3_refill_mode()
         # --- end G106 O3 refill
+        # --- G102 R102 (Nov 19): REALTIME_V3_CHECKPOINT_AHEAD (OFF / RECORD / ON): an invalid value stops the window
+        # service here (never silently OFF).
+        from realtime.advanced_options_checkpoint_ahead import checkpoint_ahead_mode
+
+        checkpoint_ahead_mode()
+        # --- end G102 R102
     provider = None
     pool = None
     if args.state_source == POSTGRES_STATE_SOURCE:

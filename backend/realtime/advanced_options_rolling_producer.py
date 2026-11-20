@@ -62,6 +62,7 @@ from .option_source_flow import (
     OptionSourceFlowIdentity,
 )
 from .advanced_options_window_snapshot import snapshot_then_write, window_input_snapshot_enabled  # G102 R93
+from .advanced_options_checkpoint_ahead import CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW, checkpoint_ahead_mode  # G102 R102
 
 
 ROLLING_PRODUCER_VERSION = "advanced-options-rolling-producer-v1"
@@ -1330,6 +1331,14 @@ def _checkpoints(
                 )
             ):
                 reasons.append("CONSUMER_CHECKPOINT_OFFSET_MISMATCH")
+                # G102 R102: a consumer past the window's offset never comes back (RECORD names it, ON also ends the
+                # window); OFF adds nothing.
+                if int(row["committed_offset"]) > (
+                    plan.market_state_committed_offset
+                    if owner == CANONICAL_MARKET_STATE_OWNER
+                    else plan.flow_committed_offset
+                ) and checkpoint_ahead_mode() != "OFF":
+                    reasons.append(CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW)
             # committed_at is the wall clock of the write, always past a cutoff
             # for the slice that reaches it; it says nothing about market time.
             if row["committed_at"] < plan.control_plane.slot_set.effective_at:

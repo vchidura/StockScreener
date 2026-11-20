@@ -688,9 +688,11 @@ def fail_v3_window_attempt(
     window_id: UUID,
     reason: str,
     checked_at: datetime,
+    reason_codes: tuple[str, ...] = ("WINDOW_RETRY_DIVERGED",),
 ) -> dict[str, object]:
     """End a window whose retry cannot reproduce what an earlier attempt made
-    durable, as any failed attempt ends, so the hold lifts and the next cycle runs."""
+    durable, as any failed attempt ends, so the hold lifts and the next cycle runs.
+    G102 R102: also a window whose consumer is past its offset (`reason_codes` names it)."""
     repository = PostgresOrchestrationRepository(provider)
     claim = repository.claim_window(
         window_id,
@@ -710,7 +712,7 @@ def fail_v3_window_attempt(
     return {
         "status": "FINISHED",
         "window_state": "FAILED",
-        "reason_codes": ["WINDOW_RETRY_DIVERGED"],
+        "reason_codes": list(reason_codes),
     }
 
 
