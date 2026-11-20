@@ -48,6 +48,14 @@ from realtime.advanced_options_slot_rotation import (  # noqa: E402
     slot_rotation_mode,
     start_slot_rotation,
 )
+from realtime.advanced_options_uscan import (  # noqa: E402
+    start_uscan,
+    uscan_mode,
+)
+from realtime.advanced_options_vskew import (  # noqa: E402
+    start_vskew,
+    vskew_mode,
+)
 from realtime.migrations import validate_target_database_v2  # noqa: E402
 from realtime.option_breadth_daily import (  # noqa: E402
     ClosedSessionSnapshotter,
@@ -86,6 +94,10 @@ def parse_args(argv=None):
     regime_mode()
     # G106 H1: an invalid REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT (only OFF or ON) stops the scheduler at start too.
     breadth_daily_snapshot_mode()
+    # G106 D17 U-SCAN / D12 V-SKEW (W1-D): an invalid REALTIME_V3_OPTIONS_USCAN or REALTIME_V3_OPTIONS_VSKEW (only OFF
+    # or RECORD; USCAN=ON is refused) stops the scheduler at start as well.
+    uscan_mode()
+    vskew_mode()
     return args
 
 
@@ -116,6 +128,14 @@ def main(argv=None):
     levels = start_options_levels(options_levels_mode(), **levels_extras)
     # G106 D8 / G102 R51 matched OI change: None when OFF (no line, nothing runs).
     oi_change = start_oi_change(oi_change_mode())
+    # G106 D17 U-SCAN and D12 V-SKEW (W1-D): None when OFF (no line, nothing runs) and then not passed at all, so the
+    # cycle call is the same as before.
+    observations = {
+        key: value for key, value in (
+            ("uscan", start_uscan(uscan_mode())),
+            ("vskew", start_vskew(vskew_mode())),
+        ) if value is not None
+    }
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
@@ -142,7 +162,7 @@ def main(argv=None):
                 result = run_continuous_options_schedule_cycle(
                     provider, session_date=lifecycle.processing_session_date,
                     api_key=api_key, skipped_receipts=frozenset(skipped),
-                    slot_rotation=slot_rotation, levels=levels, oi_change=oi_change,
+                    slot_rotation=slot_rotation, levels=levels, oi_change=oi_change, **observations,
                 )
             except Exception as error:  # noqa: BLE001 - reported, retried, bounded
                 failures += 1

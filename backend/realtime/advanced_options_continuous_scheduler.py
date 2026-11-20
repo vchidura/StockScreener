@@ -260,12 +260,16 @@ def run_continuous_options_schedule_cycle(
     slot_rotation=None,
     levels=None,
     oi_change=None,
+    uscan=None,
+    vskew=None,
 ):
     """`skipped_receipts`: Equity INPUT_READY receipt ids this process already skipped as stale (G74); the cycle
     waits for the next Equity window instead of replaying them. `slot_rotation`: the G106 AL10 recorder
     (`advanced_options_slot_rotation.start_slot_rotation`), None when the switch is OFF. `levels`: the G106 levels
     recorder (`advanced_options_levels.start_options_levels`), None when the switch is OFF. `oi_change`: the G106 D8
-    matched open interest change recorder (`advanced_options_oi_change.start_oi_change`), None when the switch is OFF."""
+    matched open interest change recorder (`advanced_options_oi_change.start_oi_change`), None when the switch is OFF.
+    `uscan` / `vskew`: the G106 D17 U-SCAN and D12 V-SKEW observation recorders (`advanced_options_uscan.start_uscan`,
+    `advanced_options_vskew.start_vskew`), None when their switch is OFF."""
     with provider.transaction(APP_ROLE) as unit:
         unit.cursor.execute(
             "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))",
@@ -277,7 +281,7 @@ def run_continuous_options_schedule_cycle(
             provider, session_date=session_date, api_key=api_key,
             clock=clock, transport_factory=transport_factory,
             skipped_receipts=frozenset(skipped_receipts), slot_rotation=slot_rotation, levels=levels,
-            oi_change=oi_change,
+            oi_change=oi_change, uscan=uscan, vskew=vskew,
         )
 
 
@@ -290,7 +294,7 @@ def _stale_skip(receipt, reason):
 
 def _run_schedule_cycle(
     provider, *, session_date, api_key, clock, transport_factory, skipped_receipts=frozenset(), slot_rotation=None,
-    levels=None, oi_change=None,
+    levels=None, oi_change=None, uscan=None, vskew=None,
 ):
     from scripts.run_advanced_options_v3_production import _authorize_window
 
@@ -450,6 +454,20 @@ def _run_schedule_cycle(
         )
         if changed is not None:
             result["oi_change"] = changed
+    if uscan is not None:
+        observed = _record_uscan(
+            uscan, provider, acquisition=acquisition, equity_cutoff=receipt[1], window_id=target_window_id,
+            breadth=breadth,
+        )
+        if observed is not None:
+            result["uscan"] = observed
+    if vskew is not None:
+        skewed = _record_vskew(
+            vskew, provider, acquisition=acquisition, equity_cutoff=receipt[1], window_id=target_window_id,
+            breadth=breadth,
+        )
+        if skewed is not None:
+            result["vskew"] = skewed
     return result
 
 
@@ -487,6 +505,32 @@ def _record_oi_change(recorder, provider, *, acquisition, equity_cutoff, window_
         return recorder.record_window(
             provider, session_date=acquisition.authority.session_date, equity_cutoff=equity_cutoff,
             window_id=str(window_id), watched=acquisition.contract_tickers, breadth=breadth,
+        )
+    except Exception as error:  # noqa: BLE001 - the recorder never raises; this only guards the call itself
+        return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
+
+
+def _record_uscan(recorder, provider, *, acquisition, equity_cutoff, window_id, breadth):
+    """G106 D17 U-SCAN (RECORD only): after the chain capture and the other lanes, the unusual-activity observations of
+    the whole captured chain (one short read-only transaction), logged with the watched flag and a would-promote flag
+    that nothing acts on. It never changes the window and never fails the cycle."""
+    try:
+        return recorder.record_window(
+            provider, session_date=acquisition.authority.session_date, equity_cutoff=equity_cutoff,
+            window_id=str(window_id), watched=acquisition.contract_tickers, breadth=breadth,
+        )
+    except Exception as error:  # noqa: BLE001 - the recorder never raises; this only guards the call itself
+        return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
+
+
+def _record_vskew(recorder, provider, *, acquisition, equity_cutoff, window_id, breadth):
+    """G106 D12 V-SKEW (RECORD only): the 7 / 30 day 25-delta put-call skew per name from the capture just stored,
+    against the name's daily history (one short read-only transaction; the session's first window also reads the
+    history), logged. It never changes the window and never fails the cycle."""
+    try:
+        return recorder.record_window(
+            provider, session_date=acquisition.authority.session_date, equity_cutoff=equity_cutoff,
+            window_id=str(window_id), breadth=breadth,
         )
     except Exception as error:  # noqa: BLE001 - the recorder never raises; this only guards the call itself
         return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
