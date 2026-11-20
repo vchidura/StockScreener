@@ -1,13 +1,49 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Mapping
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from .contracts import canonical_sha256
+from .contracts import canonical_json, canonical_sha256
 from .detector_evidence import RealtimeDetectorEvent
 from .preflight import ProviderTier
+
+# A -0.0 number token in canonical JSON (separators "," and ":"); a string that happens to contain one only costs a walk.
+_NEGATIVE_ZERO = re.compile(r"(?<=[\[:,])-0\.0(?=[,\]}])")
+
+
+def _without_negative_zero(value):
+    if isinstance(value, float):
+        return value + 0.0
+    if isinstance(value, dict):
+        return {key: _without_negative_zero(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_without_negative_zero(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_without_negative_zero(item) for item in value)
+    if isinstance(value, Mapping):
+        return {key: _without_negative_zero(item) for key, item in value.items()}
+    return value
+
+
+def _jsonb_stable(value):
+    """G102 R39b (Nov 20): jsonb has no negative zero, so a -0.0 (``round()`` of a tiny negative number) is stored as
+    0.0 and the stored body no longer matches the checksum taken before the write; the reader then refuses it (Nov 19:
+    the TSLA close publication, ``multi.confluence_zones[0].distance_pct``; Nov 18-19 SPY / AMZN windows; R39 fixed only
+    the Dashboard). Returns the body as jsonb will store it and its canonical SHA-256. Without a -0.0 the body is
+    returned unchanged and the hash equals ``canonical_sha256(value)``, so no other identity changes."""
+    text = canonical_json(value)
+    if _NEGATIVE_ZERO.search(text) is not None:
+        value = _without_negative_zero(value)
+        text = canonical_json(value)
+        if _NEGATIVE_ZERO.search(text) is not None:  # a -0.0 the walk does not reach (dataclass, set...)
+            value = _without_negative_zero(json.loads(text))
+            text = canonical_json(value)
+    return value, hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 def _utc(value: datetime, name: str) -> datetime:
@@ -130,8 +166,8 @@ def build_portal_snapshot(
     expiry = _utc(valid_until, "valid_until") if valid_until is not None else None
     if expiry is not None and expiry <= generated:
         raise ValueError("portal snapshot validity must follow generation")
-    manifest_sha256 = canonical_sha256(source_manifest)
-    payload_sha256 = canonical_sha256(payload)
+    source_manifest, manifest_sha256 = _jsonb_stable(source_manifest)
+    payload, payload_sha256 = _jsonb_stable(payload)
     snapshot_id = uuid5(
         NAMESPACE_URL,
         ":".join((
