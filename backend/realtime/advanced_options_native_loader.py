@@ -1974,6 +1974,13 @@ def assemble_advanced_options_native_inputs_cursor(
     from .advanced_options_o1_print_quality import attach_o1_print_quality_inputs
 
     o1 = attach_o1_print_quality_inputs(cursor, plan, o1)
+    # G106 13.7 direction gate (Nov 20): REALTIME_V3_O1_DIRECTION_GATE (OFF = the lane and its identity as they are,
+    # nothing read). RECORD / ON: the QR6 stock inputs, read here only if the identity switch did not attach them; ON:
+    # the gate policy and its inputs join the O1 input identity. An invalid value raises (the window fails loudly).
+    from .advanced_options_o1_direction_gate import attach_o1_direction_gate_inputs, o1_direction_gate_identity
+
+    o1 = attach_o1_direction_gate_inputs(cursor, plan, o1)
+    o1_identity = o1_direction_gate_identity(o1, o1_identity)
     # G106 AL5: REALTIME_V3_OS_PARTICIPATION (OFF = today: nothing captured, nothing read). Invalid value: raises.
     os_mode = os_participation_mode()
     os_captured = (

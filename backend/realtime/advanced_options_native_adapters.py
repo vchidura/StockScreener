@@ -642,6 +642,16 @@ def build_advanced_o1_executor(
         if episodes is not None:
             evaluations = episodes.apply(evaluations, context.cutoff)
         # --- end G106 O1 episodes ---
+        # --- G106 13.7 direction gate (Nov 20): REALTIME_V3_O1_DIRECTION_GATE (OFF = no object: today's path, byte for
+        # byte). RECORD: one O1_DIRECTION_GATE_RECORD line, evaluations unchanged; ON: a SELECTED event whose direction
+        # the stock thesis does not confirm becomes an OBSERVATION without a package (fail closed). Never raises; an
+        # invalid value raises here (the window service refuses to start with one). ---
+        from .advanced_options_o1_direction_gate import O1DirectionGateRun
+
+        direction_gate = O1DirectionGateRun.for_window(inputs)
+        if direction_gate is not None:
+            evaluations = direction_gate.apply(evaluations, context.cutoff)
+        # --- end G106 13.7 direction gate ---
         # --- G106 FU1 (Nov 19): REALTIME_V3_LANE_FUNNEL (OFF = returns at once). RECORD: the O1 LANE_FUNNEL_RECORD
         # line from what this window computed above (after the episode rule; F0DTE has its own); never raises. ---
         record_o1_lane_funnel(context.cutoff, inputs, evaluations, floor_mode=floor_mode, floor_policy=floor_policy,
