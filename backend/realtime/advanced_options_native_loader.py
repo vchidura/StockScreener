@@ -1969,6 +1969,11 @@ def assemble_advanced_options_native_inputs_cursor(
     from .advanced_options_o1_identity import attach_o1_identity_inputs
 
     o1 = attach_o1_identity_inputs(cursor, plan, o1)
+    # G106 OP3 (Nov 20): REALTIME_V3_O1_PRINT_QUALITY (OFF = the lane as it is, nothing read); RECORD = one guarded read
+    # of the window's O1 events' multi-leg flags attached to the lane (never in an identity). Never raises.
+    from .advanced_options_o1_print_quality import attach_o1_print_quality_inputs
+
+    o1 = attach_o1_print_quality_inputs(cursor, plan, o1)
     # G106 AL5: REALTIME_V3_OS_PARTICIPATION (OFF = today: nothing captured, nothing read). Invalid value: raises.
     os_mode = os_participation_mode()
     os_captured = (

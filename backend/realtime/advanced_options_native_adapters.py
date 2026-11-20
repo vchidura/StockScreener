@@ -117,6 +117,10 @@ class AdvancedOptionsLaneInputs:
     # (`advanced_options_o1_episodes.O1EpisodeInputs`) for the O1 executor's rule. In the O1 input identity only under ON;
     # never compared; None when the switch is OFF.
     o1_episodes: object | None = field(default=None, compare=False)
+    # G106 OP3 (REALTIME_V3_O1_PRINT_QUALITY RECORD, Nov 20): the stored multi-leg flags of the window's O1 events
+    # (`advanced_options_o1_print_quality.O1PrintQualityInputs`) for the print-quality record. Never compared, never in
+    # an identity; None when OFF.
+    o1_print_quality: object | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         reasons = tuple(
@@ -655,6 +659,12 @@ def build_advanced_o1_executor(
 
         record_o1_identity(context.cutoff, evaluations, inputs)
         # --- end G106 O1 identity ---
+        # --- G106 OP3 (Nov 20): REALTIME_V3_O1_PRINT_QUALITY (OFF = nothing); RECORD = one O1_PRINT_QUALITY_RECORD line
+        # naming the detected events and the alerts whose triggering print is multi-leg. Changes nothing; never raises. ---
+        from .advanced_options_o1_print_quality import record_o1_print_quality
+
+        record_o1_print_quality(context.cutoff, evaluations, inputs)
+        # --- end G106 OP3 ---
         # --- G106 D5 F0DTE BEGIN (REALTIME_V3_F0DTE=ON): this window's 0DTE alerts ride the O1 lane (the cycle's
         # detector set is fixed by the control plane). OFF / RECORD: nothing is added. An UNAVAILABLE O1 lane cannot
         # carry evaluations, so F0DTE adds none then. Never raises.

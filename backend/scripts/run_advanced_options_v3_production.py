@@ -499,6 +499,10 @@ def _docker_service_main(argv) -> int | None:
         from realtime.advanced_options_o1_identity import o1_identity_mode
 
         o1_identity_mode()
+        # G106 OP3 (Nov 20): REALTIME_V3_O1_PRINT_QUALITY (OFF / RECORD; ON is not built and refused).
+        from realtime.advanced_options_o1_print_quality import o1_print_quality_mode
+
+        o1_print_quality_mode()
         # G106 O1 tuning (Nov 18): REALTIME_V3_O1_AGGRESSOR_POLICY (STRICT / CONTRADICTION_ONLY) is read by
         # o1_aggressor_side_policy() above; REALTIME_V3_OPTIONS_ALERT_CONTEXT (OFF / RECORD), RECORD loads the page's
         # exposure modules here.
