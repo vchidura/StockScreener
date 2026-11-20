@@ -316,3 +316,39 @@ AL9's single band (|delta| 0.25-0.70) is replaced by bands per leg role (seeds, 
 
 **Preregistered measurements** (RECORD, from QR6 lines and the package horizon QR8): the outcome at the horizon by identity state (CONFIRMED / OPPOSED / UNKNOWN / CONFLICT) and by market direction of the day, over at least 5 sessions including up days.
 - **ON condition (seed):** CONFIRMED beats all-O1 at the horizon on both up and down days, with n >= 30 confirmed alerts.
+
+## 14. Published research basis and the consolidated plan (Nov 20 2026; `G106_FLOW_STUDY_REVIEW_20261120.md`, matrix section 10)
+
+User, Nov 20: choose the strategies from the flow policy and published option research, not from assumption. Eleven
+studies were checked at abstract level. They measure stock returns over days to weeks; none proves an intraday option
+package on our names, so every item below is replayed and recorded before it can alert.
+
+### 14.1 What the research supports
+
+| Supported | Not supported |
+|---|---|
+| Signed option volume per underlying, calls against puts, from buyer-initiated opening trades (Pan and Poteshman 2006; Ge, Lin and Pearson 2016) | One contract's day volume against its open interest as a direction |
+| The same score from the first 30 minutes, for the rest of the day (Bergsma, Fodor, Singal and Tayal 2020) | A per-contract alert in the first minute from that ratio |
+| Chain-only measures at a horizon of days: call-put implied-volatility gap, smirk, option-to-stock volume (Cremers and Weinbaum 2010; Xing, Zhang and Zhao 2010; Johnson and So 2012) | Small prints as institutional evidence: trades of up to 10 contracts are a retail measure, and retail loses on average (Bryzgalova, Pavlova and Sikorskaya 2023) |
+| Abnormal volume in short-dated out-of-the-money calls before events (Augustin, Brenner and Subrahmanyam 2019) | Reading the side of every trade from quotes: the quote rule is right about 80% of the time at best (Savickas and Wilson 2003) |
+
+Limits that follow: we have no opening / closing flag (volume above prior open interest is a proxy and fails on 0DTE);
+about 31% of stored premium has a usable side.
+
+### 14.2 Institutional evidence (a label, not a trade signal)
+
+A print or cluster carries the label when it is single-leg; is at least 100 contracts or meets the flow policy's Block
+or Ultra-short floor for its tier, or belongs to a FINAL Sweep or Accumulation cluster; has its side at HIGH or MEDIUM
+confidence at or through the ask or bid; and states its opening proxy (never on 0DTE).
+
+### 14.3 One plan: the study candidates folded into the existing rows
+
+The study adds no separate track. Each candidate sharpens rows that already exist.
+
+| Candidate | What it is | Existing rows it belongs to |
+|---|---|---|
+| S1 opening flow score | Signed premium per name in the first 30 minutes; the contract is chosen separately | Direction model 13.7 and QR6 (O1), QR3 / FLOW20 (OS), B4 enrichment for unstreamed contracts, OP2 for where the volume is |
+| S2 institutional label | 14.2 on O1 and chain-scan records | OP3 (multi-leg), OP4 and D3 / D4 (clusters), D17 U-SCAN |
+| S3-S5 chain measures | Implied-volatility gap, smirk, option-to-stock volume, daily | D12 V-SKEW, H1 history; the parity deviation leaves "Parked" in section 5 and becomes an observation |
+| S6 pre-event activity | Abnormal volume in short-dated OTM calls, observation | D17 U-SCAN, OP2, D13 E-EARN (calendar) |
+| Drop | Contract volume / OI as direction; small-print profile rows as institutional; ratio alerts on 0DTE | 13.7 and QR10 (direction and baselines), S2, AL6 and QR14 (0DTE gates, already ON) |
