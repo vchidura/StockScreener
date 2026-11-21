@@ -233,6 +233,15 @@ The rule "a tradable alert needs streamed (Layer B) evidence" is replaced. Each 
 decide (required) and what only adds context. An alert carries an evidence identity for exactly that set. A missing required
 input is UNAVAILABLE for that lane, never a silent pass.
 
+**Implementation distinction, Nov 21:** this table describes the information-set design and Nov 19 observations,
+not a complete list of active gates. OS RATIO still requires qualifying watched-contract participation; the stock-only
+arm is RECORD in the latest mode table. O3 currently uses watched pairs, accepts dated activity from either leg, and
+requires its trend assessment. F0DTE also checks side confidence, delta, spread and other policy constraints. O1's
+aggressor gate is mode-dependent; its independently confirming direction gate is now implemented but remains RECORD
+under section 12 of the matrix. See the [resumed review](G106_DETECTOR_QUALITY_REVIEW_20261121.md) and matrix DQ1–DQ6
+for current-cutoff setup validity, broader expression selection and outcome requirements. These follow-ups do not
+change the current policies or their hashes.
+
 | Detector | Required to decide | Context only | Evidence identity | Nov 19 note |
 |---|---|---|---|---|
 | O1 | Watched contract: day volume / prior OI (ratio), liquidity floor, 0DTE gate, recent aggressor side | Stock thesis (QR6), FLOW20 | The contract's stored prints | 130 alerts, 33 published; the stock thesis opposed 59 of 76 detected (QR6) |
