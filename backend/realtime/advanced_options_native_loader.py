@@ -1839,11 +1839,14 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
     # invalid setup gets no expression). An invalid value raises (the window start already refused it).
     from .advanced_options_os_setup_revalidation import (
         OS_SETUP_IDENTITY_KEY, OS_SETUP_REVALIDATION_POLICY_SHA256, OSSetupRevalidationMode, check_signals,
-        os_setup_revalidation_mode, setup_invalid_outcome, with_setup,
+        os_setup_revalidation_mode, setup_invalid_outcome, spot_times_from_rolling_state, with_setup,
     )
 
     setup_mode = os_setup_revalidation_mode()
     setup_on = setup_mode is OSSetupRevalidationMode.ON
+    # G106 DQ1b: the spot's market time from the window's own rolling state (no read); OFF computes nothing.
+    spot_times = ({} if setup_mode is OSSetupRevalidationMode.OFF
+                  else spot_times_from_rolling_state(getattr(plan, "rolling_state", None)))
     reason = None
     signals, prints, vertical = {}, (), None
     setup_bars = {}
@@ -1904,6 +1907,8 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         checks = check_signals(
             live, setup_bars, spots=dict(getattr(vertical, "spots", None) or {}), mode=setup_mode,
             equity_cutoff=getattr(getattr(plan, "equity_input_receipt", None), "cutoff", None) or plan.cutoff,
+            spot_times=spot_times, options_cutoff=plan.cutoff,
+            session_date=getattr(getattr(plan, "control_plane", None), "session_date", None),
         )
         invalid = {key for key, check in checks.items() if not check.valid} if setup_on else set()
         outcomes = tuple(

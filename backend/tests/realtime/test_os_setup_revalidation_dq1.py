@@ -5,6 +5,9 @@ OS1/OS2 signal is checked against the final 5m bars after its own bar (up to the
 the options cutoff: a touched stop, a reached target, or a spot through either level invalidates it; nothing observed
 after the signal leaves it unverified (invalid). OFF changes nothing; RECORD adds a setup block to the lines; ON gives an
 invalid setup no expression and leaves a valid one exactly as OFF.
+
+DQ1b (Nov 21, policy v2): incomplete bars without a fresh spot are OSP_SETUP_INSUFFICIENT_HISTORY (v1's UNVERIFIED case is
+one of them); the first breach of a signal id persists for the session (`test_os_setup_revalidation_dq1b.py`).
 """
 import json
 from dataclasses import replace
@@ -31,6 +34,7 @@ from realtime.advanced_options_os_participation import (
     signal_view,
 )
 from realtime.advanced_options_os_setup_revalidation import (
+    FIRST_INVALID_MEMO,
     FLAG_BARS_MISSING,
     FLAG_BARS_STALE,
     FLAG_SPOT_UNAVAILABLE,
@@ -41,11 +45,11 @@ from realtime.advanced_options_os_setup_revalidation import (
     OS_SETUP_REVALIDATION_SETTING,
     OS_SETUP_REVALIDATION_SETTING_EVENT,
     REASON_CHECK_FAILED,
+    REASON_INSUFFICIENT_HISTORY,
     REASON_STOP_THROUGH_AT_CUTOFF,
     REASON_STOP_TOUCHED,
     REASON_TARGET_REACHED,
     REASON_TARGET_THROUGH_AT_CUTOFF,
-    REASON_UNVERIFIED,
     OSSetupRevalidationMode,
     check_signals,
     os_setup_revalidation_mode,
@@ -54,7 +58,7 @@ from realtime.advanced_options_os_setup_revalidation import (
 from realtime.preflight import DetectorFamily
 
 UTC = timezone.utc
-POLICY_SHA256 = "5e7f5711c5bd89aecc032aeb460392978d1628c2bb1b8b9d688cf12f6cace352"
+POLICY_SHA256 = "352560464ad7583e036c5808da4133f7c4bc070bc909446c7134aec9c03d1aec"  # v1 was 5e7f5711c5bd89aecc032aeb460392978d1628c2bb1b8b9d688cf12f6cace352
 SESSION = date(2026, 11, 16)
 T0 = datetime(2026, 11, 16, 14, 40, tzinfo=UTC)  # the signal bar's end
 CONFIRMATION = "REALTIME_V3_OS_PARTICIPATION_CONFIRMATION"
@@ -67,8 +71,10 @@ def _process_start(monkeypatch):
                 "REALTIME_V3_OS_REFILL", "REALTIME_V3_OS_ZERO_DTE_GATE"):
         monkeypatch.delenv(key, raising=False)
     os_participation_policy.cache_clear()
+    FIRST_INVALID_MEMO.clear()  # DQ1b: the per-process first-invalid memory never leaks between tests
     yield
     os_participation_policy.cache_clear()
+    FIRST_INVALID_MEMO.clear()
 
 
 def _signal(direction=1, *, stop="100", target="102.2", market_time=T0, sid="sig-a", underlyer="NVDA"):
@@ -81,9 +87,12 @@ def _bar(minutes_after, low, high, close, *, session=SESSION, interval="5m", bas
                            low_price=Decimal(str(low)), high_price=Decimal(str(high)), close_price=Decimal(str(close)))
 
 
-def _check(signal, bars, *, cutoff_minutes, spot=None, mode=OSSetupRevalidationMode.RECORD):
-    return revalidate_setup(signal, [(bar, None) for bar in bars], equity_cutoff=T0 + timedelta(minutes=cutoff_minutes),
-                            spot=spot, mode=mode)
+def _check(signal, bars, *, cutoff_minutes, spot=None, mode=OSSetupRevalidationMode.RECORD, spot_age=30):
+    """A fresh spot by default (30 s before the cutoff); `spot_age=None` = a spot without a market time."""
+    cutoff = T0 + timedelta(minutes=cutoff_minutes)
+    return revalidate_setup(signal, [(bar, None) for bar in bars], equity_cutoff=cutoff, spot=spot, mode=mode,
+                            spot_time=None if spot_age is None else cutoff - timedelta(seconds=spot_age),
+                            options_cutoff=cutoff)
 
 
 # --- switch, policy, start ------------------------------------------------------------------------------------------
@@ -102,7 +111,9 @@ def test_switch_values_and_loud_failure():
 def test_policy_is_pinned_and_names_every_rule():
     assert OS_SETUP_REVALIDATION_POLICY_SHA256 == POLICY_SHA256
     document = OS_SETUP_REVALIDATION_POLICY_DOCUMENT
-    assert document["version"] == "os_setup_revalidation_v1"
+    assert document["version"] == "os_setup_revalidation_v2"
+    assert document["first_invalidation"]["memory"].startswith("PER_PROCESS")
+    assert document["insufficient_history"]["valid"] is False
     assert document["stop"]["rule"] == "TOUCH" and document["stop"]["permanent"] is True
     assert document["applies_to"] == ["RATIO", "FLOW20", "STOCK_ONLY"] and document["re_entry"] == "a new signal_id only"
 
@@ -127,8 +138,10 @@ def test_window_service_refuses_an_invalid_value_and_logs_the_setting(monkeypatc
                  if line.startswith(OS_SETUP_REVALIDATION_SETTING_EVENT + " ")]
         assert len(lines) == 1
         setting = json.loads(lines[0].split(" ", 1)[1])
-        assert setting == {"mode": good, "policy": "os_setup_revalidation_v1", "policy_sha256": POLICY_SHA256,
+        memo = setting.pop("memo")
+        assert setting == {"mode": good, "policy": "os_setup_revalidation_v2", "policy_sha256": POLICY_SHA256,
                            "setting": OS_SETUP_REVALIDATION_SETTING}
+        assert memo["scope"] == "PER_PROCESS" and memo["bound"] == 5000 and memo["process_started_at"]
 
 
 # --- the rule ---------------------------------------------------------------------------------------------------------
@@ -209,10 +222,10 @@ def test_missing_and_stale_bars_are_flags_unless_nothing_at_all_was_observed():
     no_bars_spot_ok = _check(signal, [], cutoff_minutes=15, spot="101")
     assert no_bars_spot_ok.valid and no_bars_spot_ok.flags == (FLAG_BARS_MISSING, FLAG_BARS_STALE)
     nothing = _check(signal, [], cutoff_minutes=15, spot=None)
-    assert not nothing.valid and nothing.reasons == (REASON_UNVERIFIED,)
+    assert not nothing.valid and nothing.reasons == (REASON_INSUFFICIENT_HISTORY,)  # v2 (v1: UNVERIFIED)
     assert nothing.flags == (FLAG_BARS_MISSING, FLAG_BARS_STALE, FLAG_SPOT_UNAVAILABLE)
     for bad_spot in ("0", "-1", "nan", "abc"):  # an unusable price is no observation
-        assert _check(signal, [], cutoff_minutes=15, spot=bad_spot).reasons == (REASON_UNVERIFIED,)
+        assert _check(signal, [], cutoff_minutes=15, spot=bad_spot).reasons == (REASON_INSUFFICIENT_HISTORY,)
     # Found at the Equity cutoff itself: no later interval yet, nothing to verify, and a missing spot is only a flag.
     fresh = _check(signal, [], cutoff_minutes=0, spot=None)
     assert fresh.valid and fresh.flags == (FLAG_SPOT_UNAVAILABLE,) and fresh.document["expected_bars"] == 0
@@ -220,7 +233,7 @@ def test_missing_and_stale_bars_are_flags_unless_nothing_at_all_was_observed():
     other = _check(signal, [_bar(5, "90", "90", "90", session=date(2026, 11, 13)), _bar(5, "90", "90", "90",
                                                                                          interval="15m")],
                    cutoff_minutes=5, spot=None)
-    assert other.reasons == (REASON_UNVERIFIED,)
+    assert other.reasons == (REASON_INSUFFICIENT_HISTORY,)
 
 
 def test_re_entry_needs_a_new_signal_identity():
@@ -467,7 +480,8 @@ def test_three_value_inputs_still_work_and_leave_the_setup_unverifiable(monkeypa
     plan = SimpleNamespace(**vars(_plan()), equity_input_receipt=SimpleNamespace(cutoff=FIX_CUTOFF))
     (os1, _), _ = loader._apply_os_participation(_Cursor(), plan, OSParticipationMode.RECORD, lanes, {})
     setup = os1.record.outcomes[0].setup
-    assert setup["reasons"] == [REASON_UNVERIFIED] and setup["later_bars"] == 0 and setup["expected_bars"] == 2
+    assert setup["reasons"] == [REASON_INSUFFICIENT_HISTORY] and setup["later_bars"] == 0
+    assert setup["expected_bars"] == 2
 
 
 @pytest.mark.parametrize("mode", ["OFF", "RECORD", "ON"])
