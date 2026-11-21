@@ -306,6 +306,7 @@ class OptionAlert:
     hit_count: int | None = None
     candidate_id: str | None = None
     t0_basis: str = T0_LATER_OF_TRIGGER_AND_PACKAGE
+    signal: Mapping | None = None  # G106 DQ6b: {kind, id, at} with --signal-ids; None = not requested
 
     @property
     def t0(self) -> datetime:
@@ -415,6 +416,38 @@ def alert_from_projection(*, alert_id: str, event_id: str | None, lifecycle: str
         hit_count=None if hits in (None, "") else int(hits),
         candidate_id=p.get("candidate_id"),
     )
+
+
+# G106 DQ6b: the signal / episode an alert came from, so that paired comparisons (two arms or detectors judged on one
+# signal) pair per signal, not per (session, detector, underlying, direction) cluster. Read from the alert's
+# observation: OS1 / OS2 the stock signal's `signal_id`; O1 the activity finding's `episode_id`; O3 its
+# `activity_episode_id`; F0DTE (no id of its own) its contract and window start.
+SIGNAL_KINDS = ("OS_SIGNAL", "O1_ACTIVITY_EPISODE", "O3_ACTIVITY_EPISODE", "F0DTE_WINDOW", "UNIDENTIFIED")
+
+
+def signal_ids_from_observation(observation: Mapping | None) -> dict:
+    """The id fields of an alert projection's `observation` (the same fields ALERTS_SIGNAL_IDS_SQL extracts)."""
+    observation = observation if isinstance(observation, Mapping) else {}
+    signal = observation.get("signal") if isinstance(observation.get("signal"), Mapping) else {}
+    return {"signal_id": signal.get("signal_id"), "signal_market_time": signal.get("market_time"),
+            "episode_id": observation.get("episode_id"), "activity_episode_id": observation.get("activity_episode_id"),
+            "contract_ticker": observation.get("contract_ticker"), "window_start": observation.get("window_start")}
+
+
+def signal_identity(detector: str, ids: Mapping | None) -> dict:
+    """{kind, id, at}: the signal / episode of one alert; kind UNIDENTIFIED (id None) when its fields are absent."""
+    values = {key: str(value) for key, value in (ids or {}).items() if value not in (None, "")}
+    if detector in ("OS1", "OS2") and values.get("signal_id"):
+        return {"kind": "OS_SIGNAL", "id": values["signal_id"], "at": values.get("signal_market_time")}
+    if detector == "O1" and values.get("episode_id"):
+        return {"kind": "O1_ACTIVITY_EPISODE", "id": values["episode_id"], "at": None}
+    if detector == "O3" and (values.get("activity_episode_id") or values.get("episode_id")):
+        return {"kind": "O3_ACTIVITY_EPISODE", "id": values.get("activity_episode_id") or values["episode_id"],
+                "at": None}
+    if detector == "F0DTE" and values.get("contract_ticker") and values.get("window_start"):
+        return {"kind": "F0DTE_WINDOW", "id": f"{values['contract_ticker'].upper()}@{values['window_start']}",
+                "at": values["window_start"]}
+    return {"kind": "UNIDENTIFIED", "id": None, "at": None}
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -843,7 +876,7 @@ def outcome_record(alert: OptionAlert, book: QuoteBook, clock: SessionClock, pol
     excursion = _excursion(alert, book, policy, sources, path_end,
                            list(horizons.values()) + [exit_result, close_result])
     entry = alert.entry_net
-    return {
+    record = {
         "schema": SCHEMA,
         "policy_sha256": policy.sha256,
         "session_date": alert.session_date.isoformat(),
@@ -884,6 +917,9 @@ def outcome_record(alert: OptionAlert, book: QuoteBook, clock: SessionClock, pol
         "close": close_result,
         "excursion": excursion,
     }
+    if alert.signal is not None:  # G106 DQ6b (--signal-ids only: without it the record is as it was)
+        record["signal"] = dict(alert.signal)
+    return record
 
 
 def compute_outcomes(alerts: Iterable[OptionAlert], book: QuoteBook, clock: SessionClock,
@@ -917,9 +953,12 @@ def _rows(path: Path) -> Iterable[dict]:
 def alerts_from_rows(rows: Iterable[Mapping], *, session_date: date | None = None,
                      detectors: Sequence[str] | None = None,
                      ticker_by_contract: Mapping[int, str] | None = None,
-                     exit_by_candidate: Mapping[str, datetime] | None = None) -> list[OptionAlert]:
+                     exit_by_candidate: Mapping[str, datetime] | None = None,
+                     signal_ids: bool = False) -> list[OptionAlert]:
     """Alerts from rt.alert_current rows: dicts with alert_id, event_id, lifecycle and the projection (a dict, or JSON
-    text under 'projection' or 'proj' as in the EOD exports). Filtered to the session and detectors when given."""
+    text under 'projection' or 'proj' as in the EOD exports). Filtered to the session and detectors when given.
+    `signal_ids` (G106 DQ6b): each alert carries its signal / episode identity, from the row's `signal_ids` (what
+    ALERTS_SIGNAL_IDS_SQL extracts) or else the projection's `observation`."""
     out = []
     for row in rows:
         if row.get("alert_kind") not in (None, "", "OPTION"):
@@ -933,10 +972,18 @@ def alerts_from_rows(rows: Iterable[Mapping], *, session_date: date | None = Non
         if detectors and detector not in detectors:
             continue
         candidate = projection.get("candidate_id")
-        out.append(alert_from_projection(
+        alert = alert_from_projection(
             alert_id=row["alert_id"], event_id=row.get("event_id"), lifecycle=row.get("lifecycle"),
             projection=projection, ticker_by_contract=ticker_by_contract,
-            package_exit_deadline=(exit_by_candidate or {}).get(str(candidate)) if candidate else None))
+            package_exit_deadline=(exit_by_candidate or {}).get(str(candidate)) if candidate else None)
+        if signal_ids:
+            ids = row.get("signal_ids")
+            if isinstance(ids, str):
+                ids = json.loads(ids)
+            if not ids:
+                ids = signal_ids_from_observation(projection.get("observation"))
+            alert = replace(alert, signal=signal_identity(alert.detector, ids))
+        out.append(alert)
     return out
 
 
@@ -1031,6 +1078,22 @@ FROM rt.alert_current
 WHERE alert_kind = 'OPTION' AND projection->>'session_date' = %(session)s
 ORDER BY projection->>'triggered_at', alert_id
 """
+# G106 DQ6b: the same rows plus the signal / episode id fields of the observation (only these paths, never the whole
+# observation, which ALERTS_SQL leaves out for size).
+ALERTS_SIGNAL_IDS_SQL = """
+SELECT alert_id::text AS alert_id, event_id::text AS event_id, alert_kind, lifecycle,
+       projection - 'observation' AS projection,
+       jsonb_build_object(
+           'signal_id', projection #>> '{observation,signal,signal_id}',
+           'signal_market_time', projection #>> '{observation,signal,market_time}',
+           'episode_id', projection #>> '{observation,episode_id}',
+           'activity_episode_id', projection #>> '{observation,activity_episode_id}',
+           'contract_ticker', projection #>> '{observation,contract_ticker}',
+           'window_start', projection #>> '{observation,window_start}') AS signal_ids
+FROM rt.alert_current
+WHERE alert_kind = 'OPTION' AND projection->>'session_date' = %(session)s
+ORDER BY projection->>'triggered_at', alert_id
+"""
 CONTRACTS_SQL = """
 SELECT c.contract_id, c.contract_ticker, i.instrument_id
 FROM ref.option_contracts AS c
@@ -1065,10 +1128,12 @@ def _fetch(cursor, sql: str, params: Mapping) -> list[dict]:
 
 def read_session_from_cursor(cursor, session_date: date, clock: SessionClock, *,
                              detectors: Sequence[str] | None = None, read_marks: bool = True,
-                             read_breadth: bool = True) -> tuple[list[OptionAlert], list[Quote], dict]:
+                             read_breadth: bool = True,
+                             signal_ids: bool = False) -> tuple[list[OptionAlert], list[Quote], dict]:
     """The session's OPTION alerts and their legs' MARK / CHAIN quotes, with SELECTs only. The caller owns the
-    read-only transaction (and checks it). Returns (alerts, quotes, read counts)."""
-    rows = _fetch(cursor, ALERTS_SQL, {"session": session_date.isoformat()})
+    read-only transaction (and checks it). Returns (alerts, quotes, read counts). `signal_ids` (G106 DQ6b): the
+    alerts carry their signal / episode identity (ALERTS_SIGNAL_IDS_SQL)."""
+    rows = _fetch(cursor, ALERTS_SIGNAL_IDS_SQL if signal_ids else ALERTS_SQL, {"session": session_date.isoformat()})
     projections = [r["projection"] if not isinstance(r["projection"], str) else json.loads(r["projection"])
                    for r in rows]
     contract_ids = sorted({int(leg["contract_id"]) for p in projections
@@ -1081,7 +1146,7 @@ def read_session_from_cursor(cursor, session_date: date, clock: SessionClock, *,
     exit_by_candidate = {r["candidate_id"]: parse_ts(r["exit_deadline"]) for r in packages if r["exit_deadline"]}
     alerts = alerts_from_rows([{**r, "projection": p} for r, p in zip(rows, projections)], session_date=session_date,
                               detectors=detectors, ticker_by_contract=ticker_by_contract,
-                              exit_by_candidate=exit_by_candidate)
+                              exit_by_candidate=exit_by_candidate, **({"signal_ids": True} if signal_ids else {}))
     wanted = alert_tickers(alerts)
     quotes: list[Quote] = []
     counts = {"alert_rows": len(rows), "alerts": len(alerts), "contracts": len(contracts), "packages": len(packages)}

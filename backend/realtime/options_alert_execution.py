@@ -240,6 +240,50 @@ def setup_key(record: Mapping) -> tuple:
     return (record["session_date"], record["detector"], record["underlyer"], record["direction"])
 
 
+def signal_key(record: Mapping) -> tuple | None:
+    """G106 DQ6b: (session, signal kind, signal id) of a record with `signal` (--signal-ids); None without an id."""
+    signal = record.get("signal") or {}
+    if not signal.get("id"):
+        return None
+    return (record["session_date"], signal["kind"], signal["id"])
+
+
+def _first_alert_point(members: Sequence[Mapping], point: str, field: str):
+    return members[0]["execution"]["points"][point][field]
+
+
+def pair_by_signal(a: Sequence[Mapping], b: Sequence[Mapping], *, point: str = "exit",
+                   field: str = "return_on_risk_pct") -> dict:
+    """G106 DQ6b: two outcome sets judged on the same signals (two expression arms, or two detectors' readings of one
+    episode) paired per signal: each signal's first alert (by t0) on each side, `point` / `field` of its execution
+    block; unpaired signals are counted, never mixed in. Records without a signal id are left out (counted)."""
+    def firsts(records):
+        out, unidentified = {}, 0
+        for record in sorted(records, key=lambda r: r["t0"]):
+            key = signal_key(record)
+            if key is None:
+                unidentified += 1
+                continue
+            out.setdefault(key, record)
+        return out, unidentified
+
+    left, left_missing = firsts(a)
+    right, right_missing = firsts(b)
+    common = sorted(set(left) & set(right))
+    rows, diffs = [], []
+    for key in common:
+        va = left[key]["execution"]["points"][point][field]
+        vb = right[key]["execution"]["points"][point][field]
+        diff = None if va is None or vb is None else round(vb - va, 4)
+        diffs.append(diff)
+        rows.append({"session_date": key[0], "kind": key[1], "signal_id": key[2], "a": va, "b": vb, "b_minus_a": diff,
+                     "a_detector": left[key]["detector"], "b_detector": right[key]["detector"]})
+    return {"point": point, "field": field, "pairs": len(common), "a_only": len(set(left) - set(right)),
+            "b_only": len(set(right) - set(left)), "a_unidentified": left_missing, "b_unidentified": right_missing,
+            "a": _stats(row["a"] for row in rows), "b": _stats(row["b"] for row in rows),
+            "b_minus_a": _stats(diffs), "rows": rows}
+
+
 def execution_summary(records: Sequence[dict], outcome_policy: oao.OutcomePolicy) -> dict:
     names = [f"+{m}" for m in outcome_policy.horizons_min] + ["exit", "close"]
     coverage = {}
@@ -283,6 +327,11 @@ def execution_summary(records: Sequence[dict], outcome_policy: oao.OutcomePolicy
                           "alerts": len(members),
                           "first_alert_return_on_risk_pct": {n: first[n]["return_on_risk_pct"] for n in names},
                           "mean_return_on_risk_pct": means})
+    with_signals = any("signal" in record for record in records)  # G106 DQ6b: --signal-ids
+    if with_signals:
+        for row, members in zip(per_setup, setups.values()):
+            row["signals"] = len({signal_key(m) for m in members} - {None})
+            row["unidentified_alerts"] = sum(signal_key(m) is None for m in members)
     by_detector_setups = {}
     for detector in sorted({s["detector"] for s in per_setup}):
         members = [s for s in per_setup if s["detector"] == detector]
@@ -291,7 +340,9 @@ def execution_summary(records: Sequence[dict], outcome_policy: oao.OutcomePolicy
             **{name: {"first_alert": _stats(s["first_alert_return_on_risk_pct"][name] for s in members),
                       "setup_mean": _stats(s["mean_return_on_risk_pct"][name] for s in members)} for name in names},
         }
+    extra = _signal_summary(records, names) if with_signals else {}
     return {
+        **extra,
         "policy": EXECUTION_POLICY_VERSION,
         "entry": {"alerts": len(entries), "valued": sum(e["status"] == "OK" for e in entries),
                   "missing": dict(Counter(e["reason"] for e in entries if e["status"] != "OK")),
@@ -302,6 +353,43 @@ def execution_summary(records: Sequence[dict], outcome_policy: oao.OutcomePolicy
         "coverage": coverage, "by_detector": by_detector, "by_detector_setups": by_detector_setups,
         "setups": per_setup,
     }
+
+
+def _signal_summary(records: Sequence[dict], names: Sequence[str]) -> dict:
+    """G106 DQ6b: one sample per signal / episode (its first alert, and the mean over its alerts), beside the setup
+    clusters; alerts without an id are counted per detector, never merged."""
+    signals: dict[tuple, list[dict]] = defaultdict(list)
+    unidentified: Counter = Counter()
+    for record in sorted(records, key=lambda r: r["t0"]):
+        key = signal_key(record)
+        if key is None:
+            unidentified[record["detector"]] += 1
+            continue
+        signals[(record["detector"], *key)].append(record)
+    per_signal = []
+    for (detector, session, kind, signal_id), members in signals.items():
+        means = {}
+        for name in names:
+            values = [m["execution"]["points"][name]["return_on_risk_pct"] for m in members]
+            values = [v for v in values if v is not None]
+            means[name] = round(statistics.fmean(values), 4) if values else None
+        first = members[0]
+        per_signal.append({"session_date": session, "detector": detector, "kind": kind, "signal_id": signal_id,
+                           "underlyer": first["underlyer"], "direction": first["direction"], "alerts": len(members),
+                           "first_alert_return_on_risk_pct": {n: _first_alert_point(members, n, "return_on_risk_pct")
+                                                              for n in names},
+                           "mean_return_on_risk_pct": means})
+    by_detector = {}
+    for detector in sorted({s["detector"] for s in per_signal} | set(unidentified)):
+        members = [s for s in per_signal if s["detector"] == detector]
+        by_detector[detector] = {
+            "signals": len(members), "alerts": sum(s["alerts"] for s in members),
+            "unidentified_alerts": unidentified.get(detector, 0),
+            "setups": len({(s["session_date"], s["underlyer"], s["direction"]) for s in members}),
+            **{name: {"first_alert": _stats(s["first_alert_return_on_risk_pct"][name] for s in members),
+                      "signal_mean": _stats(s["mean_return_on_risk_pct"][name] for s in members)} for name in names},
+        }
+    return {"by_detector_signals": by_detector, "signals": per_signal}
 
 
 def _model(record: Mapping, name: str, field: str):
@@ -355,12 +443,24 @@ def render_execution_markdown(records: Sequence[dict], outcome_policy: oao.Outco
         for name in names:
             lines.append(f"| {detector} | {row['setups']} | {row['alerts']} | {name} | "
                          f"{_cell(row[name]['first_alert'])} | {_cell(row[name]['setup_mean'])} |")
+    if "by_detector_signals" in summary:  # G106 DQ6b
+        lines += ["", "### By detector: one sample per signal (signal / episode id)", "",
+                  "- OS1 / OS2: the stock signal id; O1: the activity episode; O3: its activity episode; F0DTE: contract "
+                  "and window. Paired comparisons pair on these ids (`pair_by_signal`); the setup clusters above stay "
+                  "beside them.", "",
+                  "| detector | signals | setups | alerts (unidentified) | outcome | first alert, return on risk | "
+                  "signal mean, return on risk |", "|---|---|---|---|---|---|---|"]
+        for detector, row in summary["by_detector_signals"].items():
+            for name in names:
+                lines.append(f"| {detector} | {row['signals']} | {row['setups']} | {row['alerts']} "
+                             f"({row['unidentified_alerts']}) | {name} | {_cell(row[name]['first_alert'])} | "
+                             f"{_cell(row[name]['signal_mean'])} |")
     lines.append("")
     return "\n".join(lines)
 
 
 __all__ = [
     "EXECUTION_POLICY_VERSION", "ExecutionPolicy", "MULTI_EXPIRY", "NO_EXECUTABLE_ENTRY", "QUOTE_NOT_IN_BOOK",
-    "UNBOUNDED", "add_execution", "capital_at_risk", "execution_block", "execution_summary",
-    "render_execution_markdown", "setup_key",
+    "UNBOUNDED", "add_execution", "capital_at_risk", "execution_block", "execution_summary", "pair_by_signal",
+    "render_execution_markdown", "setup_key", "signal_key",
 ]

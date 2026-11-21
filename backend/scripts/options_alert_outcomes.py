@@ -95,6 +95,9 @@ def parse_args(argv=None):
                         help="DQ6: USD per option contract per fill (default 0.65)")
     parser.add_argument("--slippage-spread-fraction", type=float, default=0.0,
                         help="DQ6: slippage beyond the touch per fill, x each leg's quoted spread (default 0)")
+    parser.add_argument("--signal-ids", action="store_true",
+                        help="G106 DQ6b: each record carries its signal / episode id; the execution summary adds one "
+                             "sample per signal beside the setup clusters")
     args = parser.parse_args(argv)
     if args.dsn_file is None and args.alerts_file is None:
         parser.error("one of --dsn-file or --alerts-file is required")
@@ -170,12 +173,12 @@ def load_inputs(args, clock: oao.SessionClock):
         with read_only_cursor(args.dsn_file, args.role_prefix) as cursor:
             alerts, db_quotes, counts = oao.read_session_from_cursor(
                 cursor, args.session_date, clock, detectors=detectors, read_marks=not args.no_db_marks,
-                read_breadth=not args.no_db_breadth)
+                read_breadth=not args.no_db_breadth, **({"signal_ids": True} if args.signal_ids else {}))
         quotes += db_quotes
         inputs["database"] = {"read_only": True, **counts}
     else:
         alerts = oao.alerts_from_rows(oao.read_rows(args.alerts_file), session_date=args.session_date,
-                                      detectors=detectors)
+                                      detectors=detectors, **({"signal_ids": True} if args.signal_ids else {}))
         inputs["alerts_file"] = {"path": str(args.alerts_file), "sha256": _sha256(args.alerts_file),
                                  "alerts": len(alerts)}
     wanted = oao.alert_tickers(alerts)
@@ -243,6 +246,9 @@ def main(argv=None) -> int:
     if execution is not None:
         meta["execution_policy"] = execution.identity()
         meta["execution_policy_sha256"] = execution.sha256
+    if args.signal_ids:  # G106 DQ6b
+        meta["signal_ids"] = {"alerts": len(alerts), "identified": sum(
+            1 for alert in alerts if alert.signal and alert.signal.get("id"))}
     args.out_dir.mkdir(parents=True, exist_ok=True)
     _write(args.out_dir / "outcomes.jsonl",
            "".join(json.dumps(r, sort_keys=True, allow_nan=False) + "\n" for r in records))
