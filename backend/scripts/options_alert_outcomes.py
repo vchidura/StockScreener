@@ -15,6 +15,10 @@ Inputs (any combination; quotes from every input are pooled per source):
 Outputs in --out-dir: outcomes.jsonl (one record per alert), summary.md, summary.json and run.json (inputs with
 sha256, policy, counts). Nothing is written to any database.
 
+G106 DQ6 (Nov 21): --execution adds executable labels beside the model-mark series (realtime/options_alert_execution.py:
+ask-in / bid-out at t0 and every point, fees per contract per fill, slippage as a fraction of the spread, return on
+capital at risk, quote age and coverage, one sample per setup). Without it every output is unchanged.
+
   python scripts/options_alert_outcomes.py --session-date 2026-11-19 --dsn-file /run/secrets/realtime_v2_app_dsn \
       --chain-dir /evidence/rest-enrich-20261119/chains --out-dir /out/2026-11-19
 """
@@ -85,6 +89,12 @@ def parse_args(argv=None):
     parser.add_argument("--close", type=oao.parse_ts, help="override the session close (ISO, timezone-aware)")
     parser.add_argument("--no-calendar", action="store_true",
                         help="09:30-16:00 New York instead of the exchange calendar")
+    parser.add_argument("--execution", action="store_true",
+                        help="G106 DQ6: add the executable entry / exit labels (records, summaries)")
+    parser.add_argument("--fee-per-contract", type=float, default=0.65,
+                        help="DQ6: USD per option contract per fill (default 0.65)")
+    parser.add_argument("--slippage-spread-fraction", type=float, default=0.0,
+                        help="DQ6: slippage beyond the touch per fill, x each leg's quoted spread (default 0)")
     args = parser.parse_args(argv)
     if args.dsn_file is None and args.alerts_file is None:
         parser.error("one of --dsn-file or --alerts-file is required")
@@ -215,6 +225,13 @@ def main(argv=None) -> int:
     alerts, quotes, inputs = load_inputs(args, clock)
     book = oao.QuoteBook(quotes)
     records = oao.compute_outcomes(alerts, book, clock, policy)
+    execution = None
+    if args.execution:  # G106 DQ6: executable labels beside the model-mark series
+        from realtime import options_alert_execution as oae
+
+        execution = oae.ExecutionPolicy(fee_per_contract=args.fee_per_contract,
+                                        slippage_spread_fraction=args.slippage_spread_fraction)
+        records = oae.add_execution(records, alerts, book, clock, policy, execution)
     meta = {
         "schema": oao.SCHEMA, "session_date": args.session_date.isoformat(),
         "generated_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
@@ -223,12 +240,19 @@ def main(argv=None) -> int:
         "detectors": None if args.all_detectors else list(args.detectors),
         "inputs": inputs, "quote_counts": book.counts(), "alerts": len(records),
     }
+    if execution is not None:
+        meta["execution_policy"] = execution.identity()
+        meta["execution_policy_sha256"] = execution.sha256
     args.out_dir.mkdir(parents=True, exist_ok=True)
     _write(args.out_dir / "outcomes.jsonl",
            "".join(json.dumps(r, sort_keys=True, allow_nan=False) + "\n" for r in records))
-    _write(args.out_dir / "summary.md", oao.render_markdown(records, policy, meta))
-    _write(args.out_dir / "summary.json",
-           json.dumps({**meta, **oao.summary_tables(records, policy)}, indent=1, sort_keys=True, allow_nan=False))
+    markdown = oao.render_markdown(records, policy, meta)
+    summary = {**meta, **oao.summary_tables(records, policy)}
+    if execution is not None:
+        markdown += oae.render_execution_markdown(records, policy, execution)
+        summary["execution"] = oae.execution_summary(records, policy)
+    _write(args.out_dir / "summary.md", markdown)
+    _write(args.out_dir / "summary.json", json.dumps(summary, indent=1, sort_keys=True, allow_nan=False))
     meta["seconds"] = round(time.perf_counter() - started, 2)
     _write(args.out_dir / "run.json", json.dumps(meta, indent=1, sort_keys=True))
     close = [r["close"]["return_mid_pct"] for r in records if r["close"]["return_mid_pct"] is not None]
