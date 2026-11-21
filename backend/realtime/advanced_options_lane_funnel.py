@@ -455,8 +455,11 @@ def o1_funnel_document(cutoff, invocations, findings, evaluations, *, floor_mode
     passed_gates = {str(row[0]) for row in vertical_entries}
     zero_value = _value(gates.zero_dte_mode) if gates is not None else "OFF"
     aggressor_value = _value(gates.aggressor_mode) if gates is not None else "OFF"
+    # G106 OP3 ON (Nov 21): the print-quality gate, after the 0DTE gate (its stage exists only when it is ON).
+    print_quality_on = getattr(gates, "print_quality", None) is not None
     # A gate that raised leaves the event out only when a gate is ON (fail closed); counted at the first ON gate.
-    failed_at = "zero_dte" if zero_value == "ON" else "aggressor" if aggressor_value == "ON" else None
+    failed_at = ("zero_dte" if zero_value == "ON" else "print_quality" if print_quality_on
+                 else "aggressor" if aggressor_value == "ON" else None)
 
     def gate_failed(event_id, stage):
         return failed_at == stage and event_id not in passed_gates
@@ -473,6 +476,17 @@ def o1_funnel_document(cutoff, invocations, findings, evaluations, *, floor_mode
                                  detail={"failures": dict(sorted(gates.failures.items()))}
                                  if gates is not None and gates.failures else None)
     stages.append(stage)
+    if print_quality_on:
+        def print_judge(event_id):
+            if gate_failed(event_id, "print_quality"):
+                return UNAVAILABLE, "O1GATE_FAILED"
+            entry = gate_by_id.get(event_id)
+            if entry is not None and entry.print_quality_drop:
+                return REJECTED, "O1PQ_MULTI_LEG_TRIGGER"
+            return None
+
+        stage, current = _gate_stage("print_quality", current, "ON", print_judge)
+        stages.append(stage)
     side_policy = getattr(gates, "aggressor_side", None)
     by_class: Counter = Counter()
     for event_id in current:
@@ -613,6 +627,9 @@ def _o1_policies(floor_value, floor_policy, gates, zero_value, aggressor_value, 
         "aggressor": {"mode": aggressor_value, "sha256": _sha(getattr(gates, "aggressor_side", None))},
         "episodes": {"mode": episodes},
         "package_selection": "ENABLED" if selection_enabled else "DISABLED",
+        # G106 OP3 ON only (the key is absent otherwise, so the line is as before)
+        **({"print_quality": {"mode": "ON", "sha256": _sha(gates.print_quality)}}
+           if getattr(gates, "print_quality", None) is not None else {}),
     }
 
 

@@ -119,7 +119,8 @@ class AdvancedOptionsLaneInputs:
     o1_episodes: object | None = field(default=None, compare=False)
     # G106 OP3 (REALTIME_V3_O1_PRINT_QUALITY RECORD, Nov 20): the stored multi-leg flags of the window's O1 events
     # (`advanced_options_o1_print_quality.O1PrintQualityInputs`) for the print-quality record. Never compared, never in
-    # an identity; None when OFF.
+    # an identity; None when OFF. ON (Nov 21): also the print-quality gate's input, and then (only then) in the O1 input
+    # identity (`o1_print_quality_identity`, the loader).
     o1_print_quality: object | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
@@ -562,7 +563,9 @@ def build_advanced_o1_executor(
         floor_failures: dict[str, int] = {}
         # G106 AL6 / AL7: REALTIME_V3_O1_ZERO_DTE and REALTIME_V3_O1_AGGRESSOR_SIDE (both OFF = no object: today's path,
         # byte for byte). Applied after the floor: floor, then the 0DTE gate, then the aggressor side. Invalid: raises.
-        gates = O1GateRun.for_window()
+        # G106 OP3 ON (Nov 21): REALTIME_V3_O1_PRINT_QUALITY=ON adds the print-quality gate after the 0DTE gate (the
+        # lane's multi-leg flags); OFF / RECORD: as before (no gate, the flags are not passed on).
+        gates = O1GateRun.for_window(getattr(inputs, "o1_print_quality", None))
         for invocation in inputs.invocations:
             below_floor = None  # G106 AL6/AL7 record: whether the floor (RECORD or ON) takes this event out
             result = run_o1_adapter(
@@ -874,6 +877,9 @@ def _os_participation_evaluation(detector, invocation, cutoff):
                 # REALTIME_V3_OS_REFILL=ON only (Nov 19): the refill chose `contract`; OFF / RECORD: no key.
                 **({"refill": _plain(outcome.refill)}
                    if (getattr(outcome, "refill", None) or {}).get("applied") else {}),
+                # G106 DQ1: REALTIME_V3_OS_SETUP_REVALIDATION=ON only: the setup check behind this decision.
+                **({"setup": _plain(outcome.setup)}
+                   if (getattr(outcome, "setup", None) or {}).get("applied") else {}),
             },
             "source_event_id": None,
         },

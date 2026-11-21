@@ -566,6 +566,8 @@ class OSParticipationOutcome:
     refill: Mapping[str, object] | None = field(default=None, compare=False)
     # The 0DTE gate (REALTIME_V3_OS_ZERO_DTE_GATE RECORD/ON; None when OFF): what it dropped and changed. Record only.
     zero_dte_gate: Mapping[str, object] | None = field(default=None, compare=False)
+    # G106 DQ1: the setup check at this cutoff (REALTIME_V3_OS_SETUP_REVALIDATION RECORD/ON; None when OFF). Record only.
+    setup: Mapping[str, object] | None = field(default=None, compare=False)
 
     @property
     def confirmed(self) -> bool:
@@ -845,6 +847,8 @@ class OSParticipationLaneRecord:
     refill_mode: OSRefillMode = OSRefillMode.OFF  # REALTIME_V3_OS_REFILL (Nov 19); OFF adds nothing to the lines
     # G106 FU3: REALTIME_V3_OS_STOCK_ARM=RECORD only (`advanced_options_os_stock_arm.StockArmLane`); None adds nothing.
     stock_arm: object | None = field(default=None, compare=False)
+    # G106 DQ1: REALTIME_V3_OS_SETUP_REVALIDATION (OFF adds nothing to the lines).
+    setup_mode: str = "OFF"
 
 
 def v1_signal_outcomes(evaluations) -> dict[str, dict]:
@@ -929,6 +933,8 @@ def os_participation_documents(record: OSParticipationLaneRecord, v1: Mapping[st
         })
         if outcome.refill is not None:
             lines[-1]["refill"] = outcome.refill
+        if outcome.setup is not None:  # G106 DQ1 (RECORD / ON)
+            lines[-1]["setup"] = outcome.setup
         if outcome.zero_dte_gate is not None:
             lines[-1]["zero_dte_gate"] = outcome.zero_dte_gate
             gate["signals_with_dropped"] += bool(outcome.zero_dte_gate["dropped"])
@@ -971,6 +977,10 @@ def os_participation_documents(record: OSParticipationLaneRecord, v1: Mapping[st
             "statuses": dict(sorted(refill_statuses.items())),
             "alternative_statuses": dict(sorted(refill_alternative_statuses.items())),
         }
+    if record.setup_mode != "OFF":  # G106 DQ1: OFF adds nothing to the window line
+        from .advanced_options_os_setup_revalidation import setup_window_counts
+
+        window["setup"] = setup_window_counts(record.outcomes, record.setup_mode)
     gate_mode = "OFF" if policy is None else getattr(policy, "zero_dte_gate", "OFF")
     if gate_mode != "OFF":  # QR14: OFF adds nothing to the window line
         window["zero_dte_gate"] = {

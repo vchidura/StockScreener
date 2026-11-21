@@ -1,4 +1,5 @@
-"""G106 OP3 (Nov 20): REALTIME_V3_O1_PRINT_QUALITY on the Options window (OFF / RECORD; ON not built, refused).
+"""G106 OP3 (Nov 20): REALTIME_V3_O1_PRINT_QUALITY on the Options window (OFF / RECORD; ON since Nov 21, r158: its
+tests are in test_o1_print_quality_on_op3.py).
 
 Nov 19 (review stockscreener-20, RESULTS 3): 5 of the 38 O1 alerts were triggered by a multi-leg print (Nov 18: 1 of 16).
 RECORD reads the stored multi-leg flags of the window's O1 events (one guarded read) and logs what the rule "a multi-leg
@@ -105,7 +106,8 @@ def test_switch_values_and_loud_failure():
     assert o1_print_quality_mode({O1_PRINT_QUALITY_SETTING: "  "}) is O1PrintQualityMode.OFF
     assert o1_print_quality_mode({O1_PRINT_QUALITY_SETTING: "off"}) is O1PrintQualityMode.OFF
     assert o1_print_quality_mode({O1_PRINT_QUALITY_SETTING: " Record "}) is O1PrintQualityMode.RECORD
-    for bad in ("ON", "YES", "1", "TRUE", "RECORDED"):  # ON (dropping the event) is not built: refused
+    assert o1_print_quality_mode({O1_PRINT_QUALITY_SETTING: " on "}) is O1PrintQualityMode.ON  # r158 (Nov 21)
+    for bad in ("YES", "1", "TRUE", "RECORDED", "ENFORCE"):
         with pytest.raises(ValueError, match=O1_PRINT_QUALITY_SETTING):
             o1_print_quality_mode({O1_PRINT_QUALITY_SETTING: bad})
 
@@ -119,7 +121,7 @@ def test_window_service_refuses_to_start_with_an_invalid_value(monkeypatch):
 
     monkeypatch.setattr(cli, "_provider", no_database)
     kind = AdvancedOptionsProcessKind.WINDOW.value
-    monkeypatch.setenv(O1_PRINT_QUALITY_SETTING, "ON")
+    monkeypatch.setenv(O1_PRINT_QUALITY_SETTING, "YES")
     with pytest.raises(ValueError, match=O1_PRINT_QUALITY_SETTING):
         cli._docker_service_main(["--docker-service-kind", kind, "--continuous"])
     monkeypatch.setenv(O1_PRINT_QUALITY_SETTING, "RECORD")
@@ -272,9 +274,10 @@ def test_record_never_raises(monkeypatch, capsys):
     record_o1_print_quality(CUTOFF, [object()], SimpleNamespace(invocations=(), o1_print_quality=None))
     err = capsys.readouterr().err
     assert _lines(err, O1_PRINT_QUALITY_RECORD_FAILED_EVENT)[0]["status"] == "RECORD_FAILED"
-    monkeypatch.setenv(O1_PRINT_QUALITY_SETTING, "ON")  # an invalid value at a window: one failed line, no raise
+    monkeypatch.setenv(O1_PRINT_QUALITY_SETTING, "YES")  # an invalid value at a window: one failed line, no raise
     record_o1_print_quality(CUTOFF, [], SimpleNamespace(invocations=()))
-    assert "must be OFF or RECORD" in _lines(capsys.readouterr().err, O1_PRINT_QUALITY_RECORD_FAILED_EVENT)[0]["reason"]
+    assert "must be OFF, RECORD or ON" in _lines(capsys.readouterr().err,
+                                                 O1_PRINT_QUALITY_RECORD_FAILED_EVENT)[0]["reason"]
 
 
 def test_a_busy_window_line_stays_under_the_docker_limit():

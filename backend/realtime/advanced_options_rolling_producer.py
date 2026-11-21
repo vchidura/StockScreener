@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Callable, Mapping
@@ -37,6 +37,7 @@ from .advanced_options_rolling_state import (
     AdvancedOptionsRollingProducerBinding,
     AdvancedOptionsRollingState,
     AdvancedOptionsUnderlyingTick,
+    ExcludedByUnderlying,
     OPTION_CONTRACTS_EXCLUDED,
     OPTION_CONTRACTS_EXCLUDED_ABOVE_LIMIT,
     RollingAvailability,
@@ -385,6 +386,9 @@ class AdvancedOptionsRollingProducerPreflight:
     preflight_sha256: str
     evidence: tuple[AdvancedOptionsRollingProducerEvidence, ...]
     state: AdvancedOptionsRollingState | None
+    # G102 R104 / R106 (Nov 21): the heads' left-out contracts per underlying, for the window's log lines only. Never
+    # compared, never hashed (`preflight_sha256` is built from the fields above); None when the heads were not judged.
+    excluded_by_underlying: ExcludedByUnderlying | None = field(default=None, compare=False, repr=False)
 
     @property
     def reason_codes(self) -> tuple[str, ...]:
@@ -843,6 +847,7 @@ def _result(
     plan: AdvancedOptionsRollingProducerPlan,
     evidence: list[AdvancedOptionsRollingProducerEvidence],
     state: AdvancedOptionsRollingState | None,
+    excluded_by_underlying: ExcludedByUnderlying | None = None,
 ) -> AdvancedOptionsRollingProducerPreflight:
     status = (
         RollingProducerStatus.READY
@@ -868,6 +873,7 @@ def _result(
         preflight_sha256=canonical_sha256(identity),
         evidence=tuple(evidence),
         state=state,
+        excluded_by_underlying=excluded_by_underlying,
     )
 
 
@@ -1502,12 +1508,50 @@ def _equity_live_head_source(
     ))
 
 
+def _excluded_by_underlying(
+    contracts_by_underlying: Mapping[str, set[int]],
+    excluded: Mapping[int, set[str]],
+    equities,
+    heads_reasons: tuple[str, ...],
+    *,
+    ticks_judged: bool,
+) -> ExcludedByUnderlying:
+    """G102 R104 / R106: the left-out contracts per underlying, named by the underlying's ticker (its security id when
+    the scope has no ticker for it). Reads nothing; the same limit as `_market_state`."""
+    ticker_by_security = {
+        str(row["security_id"]): str(row["ticker"])
+        for row in equities
+    }
+    names = []
+    over_limit = []
+    for security_id, members in contracts_by_underlying.items():
+        out = members.intersection(excluded)
+        if not out:
+            continue
+        name = ticker_by_security.get(security_id, security_id)
+        reason_counts: dict[str, int] = {}
+        for instrument_id in out:
+            for reason in excluded[instrument_id]:
+                reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        names.append((name, len(out), len(members), tuple(sorted(reason_counts.items()))))
+        if excluded_contract_share_exceeded(len(out), len(members)):
+            over_limit.append(name)
+    return ExcludedByUnderlying(
+        names=tuple(sorted(names)),
+        over_limit=tuple(sorted(over_limit)),
+        heads_reasons=tuple(sorted(set(heads_reasons))),
+        ticks_judged=ticks_judged,
+    )
+
+
 def _market_state(
     cursor,
     plan: AdvancedOptionsRollingProducerPlan,
     contracts,
     equities,
     evidence: list[AdvancedOptionsRollingProducerEvidence],
+    *,
+    diagnostics: list | None = None,
 ) -> tuple[
     tuple[AdvancedOptionsUnderlyingTick | UnderlyingSnapshotTick, ...],
     str,
@@ -1674,6 +1718,7 @@ def _market_state(
             valid_until=plan.valid_until,
             reasons=(OPTION_CONTRACTS_EXCLUDED, *sorted(contract_reasons)),
         ))
+    heads_reasons = tuple(reasons)  # G102 R104 / R106: the heads' reasons that are no single name's
     for members in contracts_by_underlying.values():
         out = members.intersection(excluded)
         if excluded_contract_share_exceeded(len(out), len(members)):
@@ -1683,6 +1728,14 @@ def _market_state(
                 for instrument_id in sorted(out)
                 for reason in sorted(excluded[instrument_id])
             )
+    if diagnostics is not None:
+        diagnostics.append(_excluded_by_underlying(
+            contracts_by_underlying,
+            excluded,
+            equities,
+            heads_reasons,
+            ticks_judged=not reasons,
+        ))
     digest = (
         canonical_sha256({
             "option_heads": tuple(
@@ -2159,13 +2212,16 @@ def assemble_advanced_options_rolling_state_cursor(
     unresolved_gaps_sha256 = _gaps(cursor, plan, evidence)
     checkpoint_hashes = _checkpoints(cursor, plan, evidence)
     _equity_live_head_source(cursor, plan, evidence)
+    diagnostics: list[ExcludedByUnderlying] = []  # G102 R104 / R106: the window's log lines only, never hashed
     market_state = _market_state(
         cursor,
         plan,
         contracts,
         equities,
         evidence,
+        diagnostics=diagnostics,
     )
+    excluded_by_underlying = diagnostics[0] if diagnostics else None
     volumes = _volumes(cursor, plan, contracts, evidence)
     order_windows = _order_windows(cursor, plan, evidence)
     if (
@@ -2180,7 +2236,7 @@ def assemble_advanced_options_rolling_state_cursor(
         or volumes is None
         or order_windows is None
     ):
-        return _result(plan, evidence, None)
+        return _result(plan, evidence, None, excluded_by_underlying)
     market_checkpoint_sha256, flow_checkpoint_sha256 = checkpoint_hashes
     ticks, market_state_heads_sha256 = market_state
     contract_volumes, volume_checkpoint_sha256 = volumes
@@ -2234,7 +2290,7 @@ def assemble_advanced_options_rolling_state_cursor(
         known_at=plan.known_at,
         valid_until=plan.valid_until,
     ))
-    return _result(plan, evidence, state)
+    return _result(plan, evidence, state, excluded_by_underlying)
 
 
 class PostgresAdvancedOptionsRollingProducer:

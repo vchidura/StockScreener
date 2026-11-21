@@ -36,8 +36,8 @@ def test_snapshot_is_allowed_from_the_exchange_close_plus_twenty_minutes():
 
 def test_migration_055_and_the_registry_entry():
     migrations = load_realtime_migrations(V2_MIGRATIONS_DIR)
-    last = migrations[-1]
-    assert last.version == "055_g106_option_breadth_daily" and last.sequence == 55
+    last = next(item for item in migrations if item.sequence == 55)
+    assert last.version == "055_g106_option_breadth_daily"
     assert "CREATE TABLE rt.option_breadth_daily" in last.sql
     # Grants come from the registry and the hardening routine, never from the migration.
     assert not [line for line in last.sql.splitlines() if line.strip().upper().startswith(("GRANT", "REVOKE"))]
@@ -155,7 +155,7 @@ def test_live_plan_from_054_has_exactly_055_pending():
     migrations = load_realtime_migrations(V2_MIGRATIONS_DIR)
     applied = {item.version: item.checksum_sha256 for item in migrations if item.sequence <= 54}
     plan = plan_realtime_migrations(EXPECTED_V2_DATABASE_NAME, applied, migrations)
-    assert [item.version for item in plan.pending] == ["055_g106_option_breadth_daily"]
+    assert [item.version for item in plan.pending][:1] == ["055_g106_option_breadth_daily"]
 
 
 # ---- r138 (Nov 18): the switch refuses an invalid value, like the scheduler's other switches ---------------------------

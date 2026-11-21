@@ -7,6 +7,7 @@ import { optionsDataTierLabel, queryEligibleChain, type EligibleChainRow, type E
 import { Modal } from './ScreenLibrary'
 import { builtinScreenRuleLabels, chainFilterRanges, serverScreenOverrides, columnsForView, independentScreenQuery, makeOptionsScreen, optionColumnPresets, optionContractDetailSections, optionRuleLabels, optionTemplates, OPTIONS_LIBRARY_KEY, serverScreenFor, readOptionsLibrary, screenQuery, visibleOptionsColumns, writeOptionsLibrary, type OptionsLibrary, type OptionsScreen, type OptionsView } from './optionsScreenLibrary'
 import { optionAlertMoney, optionAlertPercent, optionAlertTime, optionFlowPath } from './optionsAlertPresentation'
+import { SinceOpenLabel } from './optionsSinceOpen'
 import './StockScreeningPage.css'
 
 type ControlsProps = { catalog?: OptionDiscoveryCatalog; params: URLSearchParams; setParams: SetURLSearchParams }
@@ -343,6 +344,7 @@ export function OptionsChainResults({ catalog, params, setParams, sessionDate, r
     <section className="screener-table-panel os-package-panel os-chain-panel">
       <header><div><h2>Eligible retained chain</h2><span>{invalid ? 0 : data?.total ?? 0} matched / {rows.length} shown</span></div><button type="button" title="Export displayed chain" aria-label="Export displayed chain" disabled={!rows.length} onClick={() => download(JSON.stringify({ source: 'ELIGIBLE_RETAINED_CHAIN', policy: query.data?.policy_sha256, request, coverage: data?.coverage, rows }, null, 2), 'eligible-option-chain.json', 'application/json')}><Download size={16} /></button></header>
       {query.isLoading && <p role="status">Loading eligible contracts...</p>}{query.isError && <p role="alert">Eligible-chain data unavailable.</p>}
+      {!invalid && <SinceOpenLabel read={query.data} />}
       {data && <details className="os-chain-coverage"><summary>Source coverage: {data.coverage.length} / {data.requested_underlyers?.length ?? 0} underlyings</summary>
         {!!data.missing_underlyers?.length && <p>Missing active-policy matrix: {data.missing_underlyers.join(', ')}</p>}
         <div className="os-coverage-grid">{data.coverage.map(row => <div key={row.underlying}><strong>{row.underlying}</strong><span>{timestamp(row.market_time)} ET</span><span>{row.eligible} eligible / {row.retained} retained / {row.received} received</span></div>)}</div>

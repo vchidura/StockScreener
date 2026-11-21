@@ -42,6 +42,29 @@ def excluded_contract_share_exceeded(excluded: int, total: int) -> bool:
     return excluded > MAXIMUM_EXCLUDED_CONTRACT_SHARE * total
 
 
+@dataclass(frozen=True, slots=True)
+class ExcludedByUnderlying:
+    """G102 R104 / R106 (Nov 21): the contracts a window check left out, per underlying, for the window's log lines.
+    Diagnostics only: built from what the check already read (the rolling producer's market-state heads, or the mark
+    producer's unmarked contracts); never compared, never in a `preflight_sha256`, an evidence row or a state.
+
+    `names`: (ticker, contracts left out, contracts, ((reason, contracts), ...)) for each underlying with one or more
+    left out; `over_limit`: the tickers above the excluded share (each blocks the window on its own); `heads_reasons`:
+    the heads' window-level reasons that are no single name's (equity heads, a head past the checkpoint; rolling only);
+    `ticks_judged`: whether the check went past the per-name limit (the rolling check judges no underlying tick once
+    the heads block)."""
+
+    names: tuple[tuple[str, int, int, tuple[tuple[str, int], ...]], ...] = ()
+    over_limit: tuple[str, ...] = ()
+    heads_reasons: tuple[str, ...] = ()
+    ticks_judged: bool = False
+
+    def over_limit_counts(self) -> dict[str, str]:
+        """{"AMZN": "24/24"}: each underlying above the limit, contracts left out / contracts."""
+        over = set(self.over_limit)
+        return {name: f"{out}/{total}" for name, out, total, _reasons in self.names if name in over}
+
+
 class AdvancedOptionsWindowRetryDiverged(ValueError):
     """A retry cannot reproduce what an earlier attempt of its window made durable.
     The window ends as a failed attempt so that the next cycle runs."""

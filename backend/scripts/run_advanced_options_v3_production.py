@@ -476,6 +476,14 @@ def _docker_service_main(argv) -> int | None:
         from realtime.advanced_options_os_stock_arm import os_stock_arm_mode
 
         os_stock_arm_mode()
+        # G106 DQ1 (Nov 21): REALTIME_V3_OS_SETUP_REVALIDATION (OFF / RECORD / ON): an invalid value stops the window
+        # service here (never silently OFF); one OS_SETUP_REVALIDATION_SETTING line names the mode and policy.
+        from realtime.advanced_options_os_setup_revalidation import (
+            log_os_setup_revalidation_setting,
+            os_setup_revalidation_mode,
+        )
+
+        log_os_setup_revalidation_setting(os_setup_revalidation_mode())
         # G106 AL6 / AL7: REALTIME_V3_O1_ZERO_DTE and REALTIME_V3_O1_AGGRESSOR_SIDE (OFF / RECORD / ON) and their
         # thresholds (REALTIME_V3_O1_MIN_DTE, REALTIME_V3_O1_AGGRESSOR_MIN_DOMINANCE_PCT / _MIN_SIDE_PREMIUM).
         from realtime.advanced_options_o1_gates import (
@@ -499,7 +507,7 @@ def _docker_service_main(argv) -> int | None:
         from realtime.advanced_options_o1_identity import o1_identity_mode
 
         o1_identity_mode()
-        # G106 OP3 (Nov 20): REALTIME_V3_O1_PRINT_QUALITY (OFF / RECORD; ON is not built and refused).
+        # G106 OP3 (Nov 20): REALTIME_V3_O1_PRINT_QUALITY (OFF / RECORD / ON; ON since Nov 21, image r158).
         from realtime.advanced_options_o1_print_quality import o1_print_quality_mode
 
         o1_print_quality_mode()
@@ -555,12 +563,61 @@ def _docker_service_main(argv) -> int | None:
 
         checkpoint_ahead_mode()
         # --- end G102 R102
+        # --- G102 R110 (Nov 20): REALTIME_V3_EVIDENCE_OBSERVATION_CAP (OFF / ON) and its _COUNT: an invalid value
+        # stops the window service here (never silently OFF).
+        from realtime.advanced_options_p8_window import evidence_observation_cap
+
+        evidence_observation_cap()
+        # --- end G102 R110
+        # --- G102 R109 (Nov 21): REALTIME_V3_SLIM_REJECTED_EVIDENCE (OFF / ON): an invalid value stops the window
+        # service here (never silently OFF).
+        from realtime.advanced_options_slim_evidence import slim_rejected_evidence_enabled
+
+        slim_rejected_evidence_enabled()
+        # --- end G102 R109
+        # --- G102 R112 (Nov 20): REALTIME_V3_EQUITY_HISTORY_BY_INSTRUMENT (OFF / ON): an invalid value stops the window
+        # service here (never silently OFF).
+        from realtime.equity_history import equity_history_by_instrument
+
+        equity_history_by_instrument()
+        # --- end G102 R112
+        # --- G102 R105 / R106 (Nov 21): REALTIME_V3_EXCLUDED_AT_BARRIER (OFF / RECORD / ON) and
+        # REALTIME_V3_ONE_NAME_BLOCK_RECORD (OFF / RECORD): an invalid value stops the window service here (never
+        # silently OFF).
+        from realtime.advanced_options_excluded_at_barrier import excluded_at_barrier_mode
+        from realtime.advanced_options_one_name_block import one_name_block_record_mode
+
+        excluded_at_barrier_mode()
+        one_name_block_record_mode()
+        # --- end G102 R105 / R106
     if kind in (AdvancedOptionsProcessKind.MARKET_STATE, AdvancedOptionsProcessKind.FLOW):
         # G102 R102 follow-up (Nov 19 night): REALTIME_V3_RESIDENT_HOLD_RECORD (OFF / RECORD) on the market-state and
         # flow roles: an invalid value stops the role service here (never silently OFF).
         from realtime.advanced_options_hold_record import resident_hold_record_mode
 
         resident_hold_record_mode()
+        # --- G102 R67 follow-up (Nov 21, OP5 companion): REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME (OFF / ON) on the
+        # market-state and flow roles: an invalid value stops the role service here (never silently OFF); the service
+        # writes one CONSUMER_START_FROM_FIRST_FRAME_SETTING line with the mode (not the health check).
+        from realtime.options_late_start import (
+            consumer_start_from_first_frame_mode,
+            log_consumer_start_from_first_frame_setting,
+        )
+
+        first_frame_mode = consumer_start_from_first_frame_mode()
+        if service_mode:
+            log_consumer_start_from_first_frame_setting(first_frame_mode, kind.value)
+        # --- end G102 R67 follow-up
+    # --- G102 R102 (Nov 21): REALTIME_V3_JOURNAL_BARRIER_SNAPSHOT (OFF / ON), read by every journal reader the role
+    # builds (offsets_at: one read snapshot, final barriers kept): an invalid value stops the role service here (never
+    # silently OFF); a set key logs one JOURNAL_BARRIER_SNAPSHOT_SETTING line when the service starts.
+    from realtime.journal import announce_journal_barrier_snapshot, journal_barrier_snapshot_mode
+
+    if service_mode:
+        announce_journal_barrier_snapshot(kind.value)
+    else:
+        journal_barrier_snapshot_mode()
+    # --- end G102 R102
     provider = None
     pool = None
     if args.state_source == POSTGRES_STATE_SOURCE:

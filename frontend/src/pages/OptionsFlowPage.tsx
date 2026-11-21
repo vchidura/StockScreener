@@ -20,6 +20,7 @@ import {
   type OptionFlowSummary,
 } from '../services/api'
 import { msUntilWindowRead, OPTIONS_FIRST_CHECK_MS, windowTimeMs } from '../utils/refreshTiming'
+import { SinceOpenLabel } from './optionsSinceOpen'
 import './OptionsFlowPage.css'
 
 /** The window the Flow read shows: its release cutoff, or the chain capture's time when that is older. */
@@ -317,6 +318,7 @@ export default function OptionsFlowPage() {
   return (
     <div className="options-flow-page">
       <OptionSessionNotice session={data.session_date} />
+      <SinceOpenLabel read={flow.data} />
       <section className="flow-command" aria-label="Options flow filters">
         <label>Underlying<select value={data.selected} onChange={event => setSearchParams(current => {
           const next = new URLSearchParams(current)

@@ -1,6 +1,7 @@
 """Bounded reads of immutable Equity history and its explicit source binding."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
@@ -306,6 +307,32 @@ def resolve_equity_history_scopes_cursor(
     return target_tier, tuple(histories)
 
 
+# --- G102 R112 (Nov 20): REALTIME_V3_EQUITY_HISTORY_BY_INSTRUMENT (unset / blank / OFF = the statement below, byte for
+# byte). The statement names the security and ticker but no instrument, so PostgreSQL drove it from every RTH head of
+# the interval and basis in the whole Equity universe (Nov 20: 14,972 daily heads of 51 instruments, each probing 15
+# bar_revisions partitions; 0.6-2.0 s for 31 rows; the Options window ran it 16 times per reference state, 3 times per
+# window). ON adds the security's instruments as a head predicate, so the head index is entered by instrument (20-66 ms
+# for the same rows: a revision's instrument belongs to its security). Read per call; only the Options window sets it.
+# Any other value raises.
+EQUITY_HISTORY_BY_INSTRUMENT_SETTING = "REALTIME_V3_EQUITY_HISTORY_BY_INSTRUMENT"
+_BY_INSTRUMENT_SQL = (
+    "AND current.instrument_id IN (SELECT history_instrument.instrument_id "
+    "FROM rt.instruments AS history_instrument WHERE history_instrument.security_id=%s) "
+)
+
+
+def equity_history_by_instrument(environ: Mapping[str, str] | None = None) -> bool:
+    """True when REALTIME_V3_EQUITY_HISTORY_BY_INSTRUMENT is ON; False when unset, blank or OFF; raises otherwise."""
+    raw = (os.environ if environ is None else environ).get(EQUITY_HISTORY_BY_INSTRUMENT_SETTING, "")
+    value = str(raw or "").strip().upper()
+    if value in ("", "OFF"):
+        return False
+    if value == "ON":
+        return True
+    raise ValueError(f"{EQUITY_HISTORY_BY_INSTRUMENT_SETTING} must be OFF or ON, not {raw!r}")
+# --- end G102 R112
+
+
 def load_equity_history_cursor(
     cursor,
     *,
@@ -348,6 +375,7 @@ def load_equity_history_cursor(
         if source_kind is None else "AND revision.source_kind=%s "
     )
     parameters.extend((checked_at, checked_at) if source_kind is None else (source_kind,))
+    by_instrument = equity_history_by_instrument()  # G102 R112 (OFF: nothing added below)
     weekly_revalidation = (
         "EXISTS (SELECT 1 FROM rt.realtime_equity_preparation_chunks AS chunk "
         "JOIN rt.realtime_desired_revisions AS desired USING(revision_id) "
@@ -393,6 +421,7 @@ def load_equity_history_cursor(
         "AND revision.bar_end=current.bar_end "
         "WHERE TRUE " + revision_sql
         + "AND revision.security_id=%s AND revision.ticker=%s "
+        + (_BY_INSTRUMENT_SQL if by_instrument else "") +
         "AND revision.interval=%s AND revision.session_scope='RTH' "
         "AND revision.adjustment_basis=%s "
         "AND revision.session_date=ANY(%s) AND revision.is_final "
@@ -411,7 +440,7 @@ def load_equity_history_cursor(
             checked_at,
             *((checked_at,) if interval == "1wk" and adjusted else ()),
             adjustments_through or sessions[-1], checked_at, *parameters,
-            str(security_id), ticker, interval,
+            str(security_id), ticker, *((str(security_id),) if by_instrument else ()), interval,
             "ADJUSTED" if adjusted else "RAW_UNADJUSTED",
             list(sessions), checked_at, checked_at, checked_at,
             checked_at, checked_at,

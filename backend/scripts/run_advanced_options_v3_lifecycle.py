@@ -31,7 +31,16 @@ from realtime.advanced_realtime_v3_runtime import (  # noqa: E402
 from realtime.advanced_options_lifecycle import (  # noqa: E402
     OPTIONS_REFRESH_OPEN_FLOOR_SECONDS,
     reconcile_advanced_options_lifecycle_cursor,
+    run_advanced_options_fast_preparation_cycle,
     run_advanced_options_preparation_cycle,
+)
+from realtime.advanced_options_fast_preparation import (  # noqa: E402
+    FAST_PREPARATION_BATCH_CLAIMS,
+    FAST_PREPARATION_BATCH_STAGES,
+    FAST_PREPARATION_WORKERS,
+    FastPreparationMode,
+    fast_preparation_mode,
+    log_fast_preparation_setting,
 )
 from realtime.advanced_options_automatic_preparation import (  # noqa: E402
     PostgresAutomaticOptionsPreparationExecutor,
@@ -176,7 +185,7 @@ def parse_args(argv=None):
     return args
 
 
-def _provider():
+def _provider(maximum_connections: int = 2):
     config = RealtimeV2PipelineConfig.from_mapping({
         **{
             key: value
@@ -191,7 +200,7 @@ def _provider():
     )
     pool = ThreadedConnectionPool(
         1,
-        2,
+        maximum_connections,
         dsn=config.app_dsn,
         options="-c timezone=UTC",
     )
@@ -323,13 +332,20 @@ def _capture_after_open_seconds(environment) -> int | None:
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    provider, pool = _provider()
     file_environment = {
         key: value
         for key, value in dotenv_values(BACKEND_DIR / ".env").items()
         if value is not None
     }
     environment = {**file_environment, **os.environ}
+    # G106 OP5: REALTIME_V3_OPTIONS_FAST_PREPARATION (OFF / ON, unset = OFF); an invalid value raises here and the
+    # service does not start. OFF: the pool, the cycle and the poll sleep are as they were. ON: the fast cycle, no
+    # sleep after a cycle that completed work, and one more pool connection per read worker.
+    fast_preparation = fast_preparation_mode(environment)
+    fast = fast_preparation is FastPreparationMode.ON
+    provider, pool = (
+        _provider(2 + FAST_PREPARATION_WORKERS) if fast else _provider()
+    )
     # G106 AL8: REALTIME_V3_OPTIONS_SLOT_SIDE_BALANCE (OFF / RECORD / ON, unset = OFF); an invalid value raises here
     # and the service does not start.
     slot_side_balance = slot_side_balance_mode(environment)
@@ -430,6 +446,7 @@ def main(argv=None) -> int:
     log_slot_selection_setting(slot_selection, selection_policy)
     log_stock_same_day_setting(stock_same_day)
     log_same_day_admission_setting(same_day_admission)
+    log_fast_preparation_setting(fast_preparation)
     owner_id = uuid4()
     treasury = TreasuryRefreshOwner(provider, owner_id=owner_id)
     planner = AdvancedEquityLifecyclePlanner()
@@ -451,12 +468,23 @@ def main(argv=None) -> int:
                 target_session_date=lifecycle.preparation_session_date,
                 wait=stop.wait,
             )
-            cycle = run_advanced_options_preparation_cycle(
-                provider,
-                executor,
-                owner_id=owner_id,
-                checked_at=datetime.now(UTC),
-            )
+            if fast:
+                cycle = run_advanced_options_fast_preparation_cycle(
+                    provider,
+                    executor,
+                    owner_id=owner_id,
+                    checked_at=datetime.now(UTC),
+                    batch_stages=FAST_PREPARATION_BATCH_STAGES,
+                    batch_claims=FAST_PREPARATION_BATCH_CLAIMS,
+                    workers=FAST_PREPARATION_WORKERS,
+                )
+            else:
+                cycle = run_advanced_options_preparation_cycle(
+                    provider,
+                    executor,
+                    owner_id=owner_id,
+                    checked_at=datetime.now(UTC),
+                )
             status = _reconcile_with_retry(
                 provider,
                 target_session_date=lifecycle.preparation_session_date,
@@ -476,7 +504,10 @@ def main(argv=None) -> int:
                 ),
                 flush=True,
             )
-            stop.wait(args.poll_seconds)
+            # G106 OP5: with the switch ON the next cycle follows at once while work is being completed; any other
+            # outcome (IDLE, RETRY, WAITING_BUDGET, REFRESH_REQUIRED, FAILED) waits the poll interval as before.
+            if not (fast and cycle.get("status") == "COMPLETE"):
+                stop.wait(args.poll_seconds)
         return 0
     finally:
         pool.closeall()

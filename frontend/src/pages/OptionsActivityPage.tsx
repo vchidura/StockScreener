@@ -6,6 +6,7 @@ import { useSessionDate } from '../layout/sessionDate'
 import { getOptionFlow, optionsDataTierLabel } from '../services/api'
 import { flowWindowMs, OptionSessionNotice, optionFlowUnavailableReason, TickerBoard } from './OptionsFlowPage'
 import { msUntilWindowRead, OPTIONS_FIRST_CHECK_MS } from '../utils/refreshTiming'
+import { SinceOpenLabel } from './optionsSinceOpen'
 import './OptionsFlowPage.css'
 
 export default function OptionsActivityPage() {
@@ -34,6 +35,7 @@ export default function OptionsActivityPage() {
 
   return <div className="options-flow-page">
     <OptionSessionNotice session={data.session_date} />
+    <SinceOpenLabel read={activity.data} />
     <TickerBoard rows={data.underlyers} selected="" onSelect={underlyer => {
       const next = new URLSearchParams(searchParams)
       next.set('underlyer', underlyer)

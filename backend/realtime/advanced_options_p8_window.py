@@ -55,6 +55,11 @@ from .advanced_options_package_evidence import (
     is_os_participation_evaluation,
     os_participation_evidence_contracts,
 )
+from .advanced_options_slim_evidence import (  # G102 R109 (Nov 21)
+    build_slim_flow_package_evidence,
+    slim_rejected_evidence_enabled,
+    takes_slim_evidence,
+)
 from .advanced_options_native_loader import (
     AdvancedOptionsNativePreflightBlocked,
     NativeInputPlanStatus,
@@ -142,6 +147,53 @@ def window_safe_stop_enabled(environ: Mapping[str, str] | None = None) -> bool:
     if value not in ("OFF", "ON"):
         raise ValueError(f"{WINDOW_SAFE_STOP_SETTING} must be OFF or ON, not {raw!r}")
     return value == "ON"
+
+
+# --- G102 R110 (Nov 20): REALTIME_V3_EVIDENCE_OBSERVATION_CAP on the window service (OFF default = r151, unchanged).
+# Since R35 each evaluation's evidence carries every stored flow print of its own event's contract that the window read
+# (the session's newest 10,000 events). Busy contracts gain prints all session, so on Nov 20 the stored evidence per
+# evaluation grew from 9.7 KB (14:52) to 36 KB (17:45) at a flat O1 count, and the window's evidence build + write grew
+# with it (about 29 + 33 ms to 41 + 65 ms per evaluation; attempts reached 298 s of the 300 s deadline).
+# ON: that evidence keeps only the newest N prints (REALTIME_V3_EVIDENCE_OBSERVATION_CAP_COUNT, default 50), plus the
+# print of the evaluation's own event and of its package's event whenever they were among the rows. Detection,
+# selection, packages, marks and alerts never read this list. F0DTE evidence (one print) and OS v2 evidence (confirming
+# contracts) are unchanged. Invalid value: the window service refuses to start.
+EVIDENCE_OBSERVATION_CAP_SETTING = "REALTIME_V3_EVIDENCE_OBSERVATION_CAP"
+EVIDENCE_OBSERVATION_CAP_COUNT_SETTING = "REALTIME_V3_EVIDENCE_OBSERVATION_CAP_COUNT"
+EVIDENCE_OBSERVATION_CAP_DEFAULT_COUNT = 50
+
+
+def evidence_observation_cap(environ: Mapping[str, str] | None = None) -> int | None:
+    """None when `REALTIME_V3_EVIDENCE_OBSERVATION_CAP` is OFF (unset or blank); the print count when ON.
+    Anything but OFF or ON, or a count that is not a whole number of at least 1, raises."""
+    import os
+
+    env = os.environ if environ is None else environ
+    raw = env.get(EVIDENCE_OBSERVATION_CAP_SETTING)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "ON"):
+        raise ValueError(f"{EVIDENCE_OBSERVATION_CAP_SETTING} must be OFF or ON, not {raw!r}")
+    raw_count = env.get(EVIDENCE_OBSERVATION_CAP_COUNT_SETTING)
+    text = (raw_count or "").strip()
+    if not text:
+        count = EVIDENCE_OBSERVATION_CAP_DEFAULT_COUNT
+    elif not text.isdigit() or int(text) < 1:
+        raise ValueError(f"{EVIDENCE_OBSERVATION_CAP_COUNT_SETTING} must be a whole number of at least 1, "
+                         f"not {raw_count!r}")
+    else:
+        count = int(text)
+    return count if value == "ON" else None
+
+
+def _cap_observations(rows, cap, keep_event_ids):
+    """R110 ON: the newest `cap` rows (event time, then event id), plus each older row whose event is in
+    `keep_event_ids`, kept in the order given (the evidence SHA is over the rows as given): a subsequence of r151's."""
+    rows = tuple(rows)
+    if len(rows) <= cap:
+        return rows
+    newest = set(sorted(range(len(rows)), key=lambda i: (rows[i].event_time, str(rows[i].event_id)))[-cap:])
+    return tuple(row for i, row in enumerate(rows) if i in newest or row.event_id in keep_event_ids)
+# --- end G102 R110
 
 
 class AdvancedOptionsWindowStopRequested(RuntimeError):
@@ -548,6 +600,7 @@ def _evidence_builder(
     # the day and crossed its 300 s deadline (E:19:55 OPTIONS_CYCLE STAGE_TIMEOUT). Each evidence now carries the
     # observations of its own event's contract; an evaluation whose event is not a flow event carries its underlyer's.
     observations_by_event = {row.event_id: row for row in flow_observations}
+    observation_cap = evidence_observation_cap()  # G102 R110: None (OFF) leaves every evidence as in r151
     observations_by_contract: dict[str, list] = {}
     observations_by_underlyer: dict[str, list] = {}
     for row in flow_observations:
@@ -585,11 +638,26 @@ def _evidence_builder(
             row.event_id == package.event_id for row in rows
         ):
             rows = [*rows, observations_by_event[package.event_id]]
+        if observation_cap is not None:  # G102 R110 ON: the newest prints only (own and package events kept)
+            return _cap_observations(rows, observation_cap, {
+                evaluation.event_id, *(() if package is None else (package.event_id,))})
         return tuple(rows)
 
     reported: set[str] = set()  # r146: the cycle step may build twice (after a drop); each fault is reported once
+    slim_rejected = slim_rejected_evidence_enabled()  # G102 R109: False (OFF) leaves every evidence as today
 
     def one(evaluation):
+        if slim_rejected and takes_slim_evidence(evaluation):
+            # G102 R109 ON: a NOT_SELECTED evaluation without a package stores the slim document (its own print, the
+            # count and digest of the rest). It refuses what the full one refuses, so the same evaluations drop.
+            return build_slim_flow_package_evidence(
+                evaluation,
+                flow_observations=observations_for(evaluation),
+                threshold_evidence=threshold_for(evaluation),
+                reference_state=reference,
+                rolling_state=rolling,
+                degraded_reason_codes=(*rolling.iv_surface.reason_codes, *rolling.degraded_reason_codes),
+            )
         package_mark = (
             None
             if evaluation.package is None

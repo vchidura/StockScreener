@@ -57,6 +57,7 @@ import {
   type LevelKind,
   type ZeroDteParts,
 } from './optionsExposureModel'
+import { SinceOpenLabel } from './optionsSinceOpen'
 import './OptionsFlowPage.css'
 import './OptionsOverviewPage.css'
 
@@ -624,6 +625,7 @@ export default function OptionsOverviewPage() {
     <div className="options-flow-page ov-page">
       <SummaryLine data={data} />
       {controls}
+      <SinceOpenLabel read={data} />
       <section className="flow-command__context ov-stamp" aria-label="Data stamp">
         <Radio size={15} />
         <span><strong>{data.underlyer} · spot {formatStrike(spot)} · chain captured {formatTime(data.observed_at)}{exposure.isFetching && exposure.isPlaceholderData ? ' · updating…' : ''}</strong>

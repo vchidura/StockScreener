@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -67,6 +68,7 @@ from .advanced_options_slot_side_balance import (
     allocate_with_side_balance,
     parse_slot_side_balance_mode,
 )
+from .advanced_options_fast_preparation import FAST_PREPARATION_WORKERS
 from .advanced_options_slot_selection import (
     SLOT_SELECTION_SETTING,
     SlotSelectionMode,
@@ -300,6 +302,18 @@ def _utc(value: datetime, name: str) -> datetime:
     return value.astimezone(UTC)
 
 
+class _FastPrepared:
+    """G106 OP5: the read-only part of one claim, done ahead by a fast batch (`prepare_fast_batch`)."""
+
+    __slots__ = ("claim", "source", "value", "error")
+
+    def __init__(self, claim, source):
+        self.claim = claim
+        self.source = source
+        self.value = None
+        self.error = None
+
+
 def _catalog_failure_reason(error: Exception) -> str:
     if isinstance(error, P8SelectionNoUsableContracts):
         return error.reason_code
@@ -454,6 +468,8 @@ class PostgresAutomaticOptionsPreparationExecutor(
         self._selection_source_factory = selection_source_factory
         self._combined_capture_factory = combined_capture_factory
         self._catalog_capture = None
+        # G106 OP5: what a fast batch prepared for its claims (always empty with the switch OFF).
+        self._fast_prepared = {}
 
     def provider_attempts(
         self,
@@ -683,7 +699,110 @@ class PostgresAutomaticOptionsPreparationExecutor(
             ),
         )
 
+    # ------------------------------------------------------------------------------------------ G106 OP5 fast batch
+    def fast_batch_allowed(self, claim) -> bool:
+        """G106 OP5: whether the rows of this claim's stage may be taken as one batch now.
+
+        CATALOG_QUOTE only once the capture window is open (it stays open for the rest of the session date): before
+        it, every row is a wait that is decided row by row at its own time, exactly as with the switch OFF. A batch
+        would decide the budget of all rows first and execute them later, and a row whose window opened in between
+        would reach the capture without reservations."""
+        if claim.stage == "CATALOG_QUOTE":
+            return self._capture_is_open(claim)
+        return claim.stage == "HISTORY"
+
+    def prepare_fast_batch(self, items, *, workers=FAST_PREPARATION_WORKERS):
+        """G106 OP5 (REALTIME_V3_OPTIONS_FAST_PREPARATION=ON; only the fast preparation cycle calls this).
+
+        `items` are the claims of one batch with their reserved provider request ids, in claim order. The read-only
+        part of each is run here on at most `workers` threads and kept for `execute`, which the lifecycle then calls
+        one claim after another in the same order:
+
+        * CATALOG_QUOTE: the chain-snapshot capture of the claim's own source (its reservations exist already; the
+          source, its single-attempt transport and its request ceiling are the ones `_catalog_quote` builds). The
+          catalog and OI writes stay in `execute`.
+        * HISTORY: the claim's Equity history read (`_history`, a read-only transaction).
+
+        A claim that is not prepared here (no reservations, the capture window not open, a source that cannot be
+        built, another stage) is left to `execute`, which does all of its work as it always did. An error of the
+        read is kept and raised by `execute` for that claim alone."""
+        self._fast_prepared = {}
+        if type(workers) is not int or workers < 1:
+            raise ValueError("Options fast preparation worker count is invalid")
+        prepared = {}
+        jobs = []
+        for claim, provider_request_ids in items:
+            if claim.stage == "CATALOG_QUOTE":
+                if not provider_request_ids or not self._capture_is_open(claim):
+                    continue
+                try:
+                    source = self._source(claim)
+                    reviewed_at = _utc(self._clock(), "selection clock")
+                except Exception:  # noqa: BLE001 - `execute` builds the source itself and raises as before
+                    continue
+                entry = _FastPrepared(claim, source)
+                jobs.append((
+                    entry,
+                    lambda source=source, reviewed_at=reviewed_at, claim=claim: source.capture(
+                        reviewed_at=reviewed_at,
+                        session_date=claim.session_date,
+                    ),
+                ))
+            elif claim.stage == "HISTORY":
+                entry = _FastPrepared(claim, None)
+                jobs.append((entry, lambda claim=claim: self._history(claim)))
+            else:
+                continue
+            prepared[id(claim)] = entry
+        if jobs:
+            with ThreadPoolExecutor(
+                max_workers=min(workers, len(jobs)),
+                thread_name_prefix="advanced-options-fast-preparation",
+            ) as pool:
+                futures = [(entry, pool.submit(job)) for entry, job in jobs]
+                for entry, future in futures:
+                    try:
+                        entry.value = future.result()
+                    except Exception as error:  # noqa: BLE001 - raised by `execute` for this claim
+                        entry.error = error
+        self._fast_prepared = prepared
+
+    def discard_fast_batch(self):
+        """G106 OP5: forget what a fast batch prepared (the lifecycle calls it when the batch is finished)."""
+        self._fast_prepared = {}
+
+    def _take_fast_prepared(self, claim):
+        prepared = getattr(self, "_fast_prepared", None)
+        if not prepared:
+            return None
+        entry = prepared.pop(id(claim), None)
+        if entry is None or entry.claim is not claim:
+            return None
+        return entry
+
     def _catalog_quote(self, claim, provider_request_ids):
+        # G106 OP5: a fast batch already made this claim's capture (None with the switch OFF, and for a claim the
+        # batch did not prepare). Its outcome goes through the same error mapping as a capture made here.
+        prepared = self._take_fast_prepared(claim)
+        if prepared is not None:
+            self._catalog_capture = (claim, prepared.source)
+            try:
+                if prepared.error is not None:
+                    raise prepared.error
+                return self._apply_catalog_capture(
+                    claim,
+                    prepared.value,
+                    provider_request_ids,
+                )
+            except (
+                AdvancedOptionsPreparationRetryable,
+                AdvancedOptionsPreparationTerminal,
+            ):
+                raise
+            except Exception as error:
+                raise AdvancedOptionsPreparationProviderFailed(
+                    _catalog_failure_reason(error)
+                ) from error
         if not self._capture_is_open(claim):
             raise self._capture_wait(claim)
         if not provider_request_ids:
@@ -713,6 +832,15 @@ class PostgresAutomaticOptionsPreparationExecutor(
             reviewed_at=_utc(self._clock(), "selection clock"),
             session_date=claim.session_date,
         )
+        return self._apply_catalog_capture(
+            claim,
+            capture,
+            provider_request_ids,
+        )
+
+    def _apply_catalog_capture(self, claim, capture, provider_request_ids):
+        """The part of the catalog stage after the provider read: the capture document, the catalog and OI writes
+        and the stage result (split from `_capture_catalog` for G106 OP5; the statements are unchanged)."""
         if capture.request_count > len(provider_request_ids):
             raise AdvancedOptionsPreparationTerminal(
                 "provider requests exceeded pre-reserved scope"
@@ -1087,6 +1215,12 @@ class PostgresAutomaticOptionsPreparationExecutor(
         if claim.stage == "REFERENCE_OI":
             return self._reference_oi(claim)
         if claim.stage == "HISTORY":
+            # G106 OP5: a fast batch already made this claim's history read (None with the switch OFF).
+            prepared = self._take_fast_prepared(claim)
+            if prepared is not None:
+                if prepared.error is not None:
+                    raise prepared.error
+                return prepared.value
             return self._history(claim)
         if claim.stage == "CAPACITY_SHARDS":
             return self._capacity(claim)

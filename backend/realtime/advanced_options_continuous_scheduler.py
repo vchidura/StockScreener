@@ -149,11 +149,17 @@ def _finish_capture_request(
         )
 
 
-def _capture(provider, *, state, receipt, budget, api_key, clock, transport_factory, deadline):
+def _capture(
+    provider, *, state, receipt, budget, api_key, clock, transport_factory, deadline, stale_retry=None,
+):
+    """`stale_retry`: G102 R107 (`advanced_options_stale_snapshot_wait.StaleSnapshotRetryWait`), None when
+    REALTIME_V3_STALE_SNAPSHOT_RETRY_WAIT is OFF: then a stale attempt goes to the next one at once, as before."""
     acquisition = state.load_acquisition_binding()
     batches = _contract_batches(acquisition.contract_tickers)
+    stale_waits = []
     for attempt in range(ATTEMPTS_PER_INTERVAL):
         captures = []
+        replayed = True
         for batch_index, tickers in enumerate(batches):
             started = clock()
             if started >= deadline:
@@ -198,6 +204,7 @@ def _capture(provider, *, state, receipt, budget, api_key, clock, transport_fact
             observed = started if recorded is None else recorded.completion.requested_to
             if observed is None:
                 raise ValueError("Options snapshot replay lacks its original selection clock")
+            replayed = replayed and recorded is not None
             transport = _RecordedTransport(
                 delegate=(
                     transport_factory(
@@ -236,9 +243,19 @@ def _capture(provider, *, state, receipt, budget, api_key, clock, transport_fact
             if min(item.selection.valid_until for item in captures) > max(
                 clock(), *(item.selection.reviewed_at for item in captures)
             ):
-                return combine_exact_contract_captures(
+                combined = combine_exact_contract_captures(
                     tuple(captures), contract_tickers=acquisition.contract_tickers,
                 )
+                if stale_retry is not None and stale_waits:
+                    stale_retry.recovered(receipt=receipt, attempt=attempt, waits=stale_waits, capture=combined)
+                return combined
+            if stale_retry is not None and attempt + 1 < ATTEMPTS_PER_INTERVAL:
+                # G102 R107 ON: a stale answer (not a request error, which raised above) waits before the next attempt,
+                # bounded to end DEADLINE_MARGIN before this window's snapshot deadline.
+                stale_waits.append(stale_retry.after_stale(
+                    receipt=receipt, attempt=attempt, attempts=ATTEMPTS_PER_INTERVAL, captures=tuple(captures),
+                    replayed=replayed, clock=clock, deadline=deadline,
+                ))
     raise OptionsSnapshotStale("Options snapshot interval retry budget exhausted")
 
 
@@ -262,6 +279,7 @@ def run_continuous_options_schedule_cycle(
     oi_change=None,
     uscan=None,
     vskew=None,
+    stale_retry=None,
 ):
     """`skipped_receipts`: Equity INPUT_READY receipt ids this process already skipped as stale (G74); the cycle
     waits for the next Equity window instead of replaying them. `slot_rotation`: the G106 AL10 recorder
@@ -269,7 +287,9 @@ def run_continuous_options_schedule_cycle(
     recorder (`advanced_options_levels.start_options_levels`), None when the switch is OFF. `oi_change`: the G106 D8
     matched open interest change recorder (`advanced_options_oi_change.start_oi_change`), None when the switch is OFF.
     `uscan` / `vskew`: the G106 D17 U-SCAN and D12 V-SKEW observation recorders (`advanced_options_uscan.start_uscan`,
-    `advanced_options_vskew.start_vskew`), None when their switch is OFF."""
+    `advanced_options_vskew.start_vskew`), None when their switch is OFF. `stale_retry`: the G102 R107 wait after a
+    stale snapshot attempt (`advanced_options_stale_snapshot_wait.StaleSnapshotRetryWait`), None when its switch is
+    OFF."""
     with provider.transaction(APP_ROLE) as unit:
         unit.cursor.execute(
             "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))",
@@ -282,6 +302,7 @@ def run_continuous_options_schedule_cycle(
             clock=clock, transport_factory=transport_factory,
             skipped_receipts=frozenset(skipped_receipts), slot_rotation=slot_rotation, levels=levels,
             oi_change=oi_change, uscan=uscan, vskew=vskew,
+            **({} if stale_retry is None else {"stale_retry": stale_retry}),
         )
 
 
@@ -294,7 +315,7 @@ def _stale_skip(receipt, reason):
 
 def _run_schedule_cycle(
     provider, *, session_date, api_key, clock, transport_factory, skipped_receipts=frozenset(), slot_rotation=None,
-    levels=None, oi_change=None, uscan=None, vskew=None,
+    levels=None, oi_change=None, uscan=None, vskew=None, stale_retry=None,
 ):
     from scripts.run_advanced_options_v3_production import _authorize_window
 
@@ -353,6 +374,7 @@ def _run_schedule_cycle(
         capture = _capture(
             provider, state=state, receipt=receipt, budget=budget, api_key=api_key,
             clock=clock, transport_factory=transport_factory, deadline=deadline,
+            **({} if stale_retry is None else {"stale_retry": stale_retry}),
         )
     except OptionsSnapshotStale:
         return _stale_skip(receipt, "OPTIONS_SNAPSHOT_RETRY_BUDGET_EXHAUSTED")

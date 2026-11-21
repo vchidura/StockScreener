@@ -69,6 +69,15 @@ direction would need another package (G106_DETECTOR_RESEARCH.md section 4, "reco
 unreadable prints read (O1AG_INPUTS_UNAVAILABLE) is UNCLEAR and keeps the alert: no evidence of a contradiction. In
 RECORD with v2 the window line also says what STRICT would have kept (`alerts_with_strict`, `selected_with_strict`).
 
+Print quality (G106 OP3 ON, Nov 21, `REALTIME_V3_O1_PRINT_QUALITY=ON`; OFF / RECORD: no object, no field, today's
+policies and findings byte for byte): a third gate after the floor and the 0DTE gate, before the aggressor side. An event
+DETECTED there whose triggering print is a stored multi-leg print (`rt.option_flow_events.is_multi_leg`, read by the
+loader's guarded read, `advanced_options_o1_print_quality`) becomes NOT_DETECTED with `O1PQ_MULTI_LEG_TRIGGER`; an
+unread flag is no evidence of one (the detection stays, the finding says NOT_READ). The v3 finding names the policy
+`o1_print_quality_gate_v1` in its gate policy (`print_quality`), and the event's `print_leg`; both keys are left out of
+the JSON when the gate is not ON, so every v3 hash of today stays as it is. The aggressor side then sees only the events
+the gate kept, and the window's alert per contract and variant is its earliest SELECTED event that is not a multi-leg print.
+
 Coverage (G106 review Nov 18 section 4, Nov 19), RECORD lines only, never applied, no new switch: each
 O1_AGGRESSOR_RECORD line gains `coverage` (policy `o1_aggressor_coverage_record_v1`, own hash
 `O1_AGGRESSOR_COVERAGE_POLICY_SHA256`): the classified share (HIGH/MEDIUM ask + bid premium over the total premium of the
@@ -92,12 +101,21 @@ from functools import lru_cache
 from typing import Annotated, Iterable, Literal, Mapping, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, model_serializer, model_validator
 
 from equity.behavior import Contract, Name, Sha256
 from options.dual_origin import ActivityFinding, ActivitySource, LiquidityFloorActivityFinding
 
 from .advanced_options_o1_liquidity_floor import non_negative_int_setting
+from .advanced_options_o1_print_quality import (  # G106 OP3 ON (Nov 21)
+    MULTI_LEG,
+    O1PQ_MULTI_LEG_TRIGGER,
+    O1PrintQualityMode,
+    log_o1_print_quality_gate,
+    o1_print_quality_gate_document,
+    o1_print_quality_mode,
+    print_leg_of,
+)
 from .contracts import canonical_sha256
 
 O1_ZERO_DTE_SETTING = "REALTIME_V3_O1_ZERO_DTE"
@@ -212,8 +230,25 @@ class AggressorContradictionPolicy(AggressorSidePolicy):
         return aggressor_class != "SOLD"
 
 
+class PrintQualityGatePolicy(Contract):
+    """G106 OP3 ON (Nov 21): a multi-leg print cannot be the triggering event of an O1 detection."""
+
+    version: Literal["o1_print_quality_gate_v1"] = "o1_print_quality_gate_v1"
+    rule: Literal["A_MULTI_LEG_PRINT_CANNOT_BE_THE_TRIGGERING_EVENT_OF_AN_O1_DETECTION"] = (
+        "A_MULTI_LEG_PRINT_CANNOT_BE_THE_TRIGGERING_EVENT_OF_AN_O1_DETECTION")
+    flag: Literal["RT_OPTION_FLOW_EVENTS_IS_MULTI_LEG_OF_THE_TRIGGERING_EVENT"] = (
+        "RT_OPTION_FLOW_EVENTS_IS_MULTI_LEG_OF_THE_TRIGGERING_EVENT")
+    unread_flag: Literal["NOT_MULTI_LEG_THE_DETECTION_STAYS"] = "NOT_MULTI_LEG_THE_DETECTION_STAYS"
+    position: Literal["AFTER_LIQUIDITY_FLOOR_AND_MINIMUM_DTE_BEFORE_AGGRESSOR_SIDE"] = (
+        "AFTER_LIQUIDITY_FLOOR_AND_MINIMUM_DTE_BEFORE_AGGRESSOR_SIDE")
+    disposition: Literal["NOT_DETECTED_O1PQ_MULTI_LEG_TRIGGER"] = "NOT_DETECTED_O1PQ_MULTI_LEG_TRIGGER"
+    unchanged: Literal["MULTI_LEG_VOLUME_STAYS_IN_THE_VOLUME_OI_RATIO"] = "MULTI_LEG_VOLUME_STAYS_IN_THE_VOLUME_OI_RATIO"
+    execution_permission: Literal[False] = False
+
+
 MIN_DTE_POLICY = MinimumDtePolicy()
 AGGRESSOR_SIDE_POLICY = AggressorSidePolicy()
+PRINT_QUALITY_GATE_POLICY = PrintQualityGatePolicy()
 AGGRESSOR_CONTRADICTION_POLICY = AggressorContradictionPolicy()
 # The policy a v3 finding names: v1 (STRICT) or v2 (CONTRADICTION_ONLY), told apart by `version`.
 AggressorGatePolicy = Annotated[AggressorContradictionPolicy | AggressorSidePolicy, Field(discriminator="version")]
@@ -230,10 +265,20 @@ class ActivityGatePolicy(Contract):
     gate_order: Literal["LIQUIDITY_FLOOR_THEN_MINIMUM_DTE_THEN_AGGRESSOR_SIDE"] = (
         "LIQUIDITY_FLOOR_THEN_MINIMUM_DTE_THEN_AGGRESSOR_SIDE")
     execution_permission: Literal[False] = False
+    # G106 OP3 ON (Nov 21): the print-quality gate (its own `position`: after the 0DTE gate, before the aggressor side).
+    # Left out of the JSON when None, so a policy without it hashes exactly as before.
+    print_quality: PrintQualityGatePolicy | None = None
+
+    @model_serializer(mode="wrap")
+    def _without_unset_print_quality(self, handler):
+        data = handler(self)
+        if self.print_quality is None and isinstance(data, dict):
+            data.pop("print_quality", None)
+        return data
 
     @model_validator(mode="after")
     def validate_gates(self):
-        if self.minimum_dte is None and self.aggressor_side is None:
+        if self.minimum_dte is None and self.aggressor_side is None and self.print_quality is None:
             raise ValueError("a gate policy needs at least one gate")
         return self
 
@@ -514,10 +559,23 @@ class GatedActivityFinding(ActivityFinding):
     # Set only when the aggressor gate is ON and keeps the event (STRICT: BOUGHT; CONTRADICTION_ONLY: BOUGHT or
     # UNCLEAR): the alert's direction (call +1, put -1).
     direction: Literal[-1, 1] | None = None
+    # G106 OP3 ON (Nov 21): the print-quality gate and the event's print leg (MULTI_LEG / SINGLE_LEG / NOT_READ). Both
+    # are set together, only when the gate is ON, and left out of the JSON otherwise (today's payloads, byte for byte).
+    gate_print_quality: PrintQualityGatePolicy | None = None
+    print_leg: Literal["MULTI_LEG", "SINGLE_LEG", "NOT_READ"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _without_unset_print_quality(self, handler):
+        data = handler(self)
+        if self.gate_print_quality is None and isinstance(data, dict):
+            data.pop("gate_print_quality", None)
+            data.pop("print_leg", None)
+        return data
 
     def gate_policy(self) -> ActivityGatePolicy:
         return ActivityGatePolicy(base_policy_sha256=self.base_finding.detector_policy_sha256,
-                                  minimum_dte=self.gate_minimum_dte, aggressor_side=self.gate_aggressor_side)
+                                  minimum_dte=self.gate_minimum_dte, aggressor_side=self.gate_aggressor_side,
+                                  print_quality=self.gate_print_quality)
 
     def expected_policy_sha256(self) -> str:
         return self.gate_policy().sha256
@@ -538,9 +596,18 @@ class GatedActivityFinding(ActivityFinding):
         dte_reasons = (
             minimum_dte_reasons(self.dte, self.gate_minimum_dte)
             if self.gate_minimum_dte is not None and base.disposition == "DETECTED" else ())
+        if (self.gate_print_quality is None) != (self.print_leg is None):
+            raise ValueError("the print-quality gate and the print leg are set together")
+        print_reasons = (
+            (O1PQ_MULTI_LEG_TRIGGER,)
+            if self.gate_print_quality is not None and base.disposition == "DETECTED" and not dte_reasons
+            and self.print_leg == MULTI_LEG else ())
         if dte_reasons:
             if (self.disposition, self.reasons) != ("NOT_DETECTED", dte_reasons):
                 raise ValueError("an event under the minimum DTE must be NOT_DETECTED with the gate's reasons")
+        elif print_reasons:
+            if (self.disposition, self.reasons) != ("NOT_DETECTED", print_reasons):
+                raise ValueError("a multi-leg trigger must be NOT_DETECTED with the gate's reasons")
         elif (self.disposition, self.reasons) != (base.disposition, base.reasons):
             raise ValueError("a gate that does not apply must keep the base disposition and reasons")
         if self.gate_aggressor_side is not None and self.disposition == "DETECTED":
@@ -550,11 +617,11 @@ class GatedActivityFinding(ActivityFinding):
             if (aggressor_class, reasons) != (self.aggressor.aggressor_class, self.aggressor.reasons):
                 raise ValueError("aggressor class does not match its premiums under the policy")
             direction, aggressor_reasons = aggressor_gate_outcome(self.aggressor, self.gate_aggressor_side)
-            gate_reasons = dte_reasons + aggressor_reasons
+            gate_reasons = dte_reasons + print_reasons + aggressor_reasons
         else:
             if self.aggressor is not None:
                 raise ValueError("aggressor evidence only on a detected event under the aggressor gate")
-            direction, gate_reasons = None, dte_reasons
+            direction, gate_reasons = None, dte_reasons + print_reasons
         if self.direction != direction:
             raise ValueError("gated finding direction does not match its aggressor side")
         if self.gate_reasons != gate_reasons:
@@ -569,22 +636,32 @@ def apply_o1_gates(
     minimum_dte: MinimumDtePolicy | None,
     aggressor_side: AggressorSidePolicy | None,
     tally: O1AggressorTally | None = None,
+    print_quality: PrintQualityGatePolicy | None = None,
+    print_leg: str | None = None,
 ) -> GatedActivityFinding:
     """The v3 finding for `source` from the finding the gates apply to (v1, or v2 with the floor ON): the 0DTE gate when
-    `minimum_dte` is given, then the aggressor side when `aggressor_side` is given (its `tally` required for a detected
-    event). The episode is the gate policy's (per policy, as v1 and v2)."""
+    `minimum_dte` is given, then the print-quality gate when `print_quality` is given (G106 OP3 ON; `print_leg` of the
+    triggering print required), then the aggressor side when `aggressor_side` is given (its `tally` required for a
+    detected event). The episode is the gate policy's (per policy, as v1 and v2)."""
     if not isinstance(finding, ActivityFinding) or isinstance(finding, GatedActivityFinding):
         raise ValueError("the gates apply to a v1 or v2 O1 finding")
     if finding.source_sha256 != source.sha256:
         raise ValueError("the gates require the finding of this exact source")
+    if (print_quality is None) != (print_leg is None):
+        raise ValueError("the print-quality gate needs the triggering print's leg")
     policy = ActivityGatePolicy(base_policy_sha256=finding.detector_policy_sha256, minimum_dte=minimum_dte,
-                                aggressor_side=aggressor_side)
+                                aggressor_side=aggressor_side, print_quality=print_quality)
     dte = days_to_expiration(source)
     disposition, reasons = finding.disposition, finding.reasons
     dte_reasons = minimum_dte_reasons(dte, minimum_dte) if minimum_dte is not None and disposition == "DETECTED" else ()
     if dte_reasons:
         disposition, reasons = "NOT_DETECTED", dte_reasons
-    aggressor, direction, gate_reasons = None, None, dte_reasons
+    print_reasons = (
+        (O1PQ_MULTI_LEG_TRIGGER,) if print_quality is not None and disposition == "DETECTED" and print_leg == MULTI_LEG
+        else ())
+    if print_reasons:
+        disposition, reasons = "NOT_DETECTED", print_reasons
+    aggressor, direction, gate_reasons = None, None, dte_reasons + print_reasons
     if aggressor_side is not None and disposition == "DETECTED":
         if tally is None:
             raise ValueError("a detected event under the aggressor gate needs its tally")
@@ -598,7 +675,8 @@ def apply_o1_gates(
         decision_at=finding.decision_at, market_cutoff=finding.market_cutoff, valid_until=finding.valid_until,
         volume_oi_ratio=finding.volume_oi_ratio, disposition=disposition, reasons=reasons, base_finding=finding,
         contract_type=source.contract_type, dte=dte, gate_minimum_dte=minimum_dte, gate_aggressor_side=aggressor_side,
-        gate_reasons=gate_reasons, aggressor=aggressor, direction=direction)
+        gate_reasons=gate_reasons, aggressor=aggressor, direction=direction, gate_print_quality=print_quality,
+        print_leg=print_leg)
 
 
 # --- RECORD --------------------------------------------------------------------------------------------------------------
@@ -628,6 +706,8 @@ class O1GateEntry:
     zero_dte_applied: bool
     aggressor: AggressorSideEvidence | None = None
     aggressor_recent: O1AggressorRecent | None = None  # coverage (Nov 19, record only)
+    # G106 OP3 ON (Nov 21): the triggering print's leg (MULTI_LEG / SINGLE_LEG / NOT_READ); None when the gate is not ON.
+    print_leg: str | None = None
 
     @property
     def detected(self) -> bool:
@@ -635,13 +715,19 @@ class O1GateEntry:
 
     @property
     def after_zero_dte(self) -> str:
-        """The disposition the aggressor gate sees (the 0DTE gate applied only when ON)."""
+        """The disposition the print-quality gate sees (the 0DTE gate applied only when ON). Without the print-quality
+        gate (not ON), also the disposition the aggressor gate sees."""
         return "NOT_DETECTED" if self.zero_dte_applied and self.detected and self.dte_reasons else self.disposition
+
+    @property
+    def print_quality_drop(self) -> bool:
+        """G106 OP3 ON: the print-quality gate makes this event NOT_DETECTED (a multi-leg trigger)."""
+        return self.print_leg == MULTI_LEG and self.after_zero_dte == "DETECTED"
 
 
 def o1_gate_entry(invocation, finding, *, below_floor, minimum_dte: MinimumDtePolicy | None, zero_dte_applied: bool,
                   aggressor: AggressorSideEvidence | None = None,
-                  aggressor_recent: O1AggressorRecent | None = None) -> O1GateEntry:
+                  aggressor_recent: O1AggressorRecent | None = None, print_leg: str | None = None) -> O1GateEntry:
     """`finding` = the finding entering the gates; `minimum_dte` = the 0DTE policy when that gate is RECORD or ON."""
     source, package = invocation.source, invocation.package
     variant, entry_mark = "", None
@@ -657,7 +743,7 @@ def o1_gate_entry(invocation, finding, *, below_floor, minimum_dte: MinimumDtePo
         has_package=package is not None, open_interest=source.open_interest, day_volume=source.day_volume,
         volume_oi_ratio=finding.volume_oi_ratio, entry_mark=entry_mark, dte=dte,
         dte_reasons=minimum_dte_reasons(dte, minimum_dte) if minimum_dte is not None else (),
-        zero_dte_applied=zero_dte_applied, aggressor=aggressor, aggressor_recent=aggressor_recent)
+        zero_dte_applied=zero_dte_applied, aggressor=aggressor, aggressor_recent=aggressor_recent, print_leg=print_leg)
 
 
 def _alerts(entries: Iterable[O1GateEntry]) -> dict[tuple[str, str], O1GateEntry]:
@@ -930,32 +1016,42 @@ class O1GateRun:
     entries: list[O1GateEntry] = field(default_factory=list)
     failures: Counter = field(default_factory=Counter)
     aggressor_status: str = "OK"
+    # G106 OP3 ON (Nov 21): the print-quality gate and the window's flags (`O1PrintQualityInputs`); None when not ON.
+    print_quality: PrintQualityGatePolicy | None = None
+    print_flags: object | None = None
 
     @classmethod
-    def for_window(cls) -> "O1GateRun | None":
-        """None when both gates are OFF. An invalid switch or threshold raises (the window fails loudly; the window
-        service refuses to start with one)."""
+    def for_window(cls, print_flags=None) -> "O1GateRun | None":
+        """None when the 0DTE gate and the aggressor side are OFF and the print-quality gate is not ON. An invalid switch
+        or threshold raises (the window fails loudly; the window service refuses to start with one). `print_flags`: the
+        lane's `o1_print_quality` (the print-quality gate reads it only when ON)."""
         zero_dte, aggressor = o1_zero_dte_mode(), o1_aggressor_side_mode()
-        if zero_dte is O1GateMode.OFF and aggressor is O1GateMode.OFF:
+        print_quality_on = o1_print_quality_mode() is O1PrintQualityMode.ON
+        if zero_dte is O1GateMode.OFF and aggressor is O1GateMode.OFF and not print_quality_on:
             return None
         return cls(
             zero_dte, aggressor,
             None if zero_dte is O1GateMode.OFF else o1_min_dte_policy(),
             None if aggressor is O1GateMode.OFF else o1_aggressor_side_policy(),
+            print_quality=PRINT_QUALITY_GATE_POLICY if print_quality_on else None,
+            print_flags=print_flags if print_quality_on else None,
         )
 
     @property
     def any_on(self) -> bool:
-        return O1GateMode.ON in (self.zero_dte_mode, self.aggressor_mode)
+        return O1GateMode.ON in (self.zero_dte_mode, self.aggressor_mode) or self.print_quality is not None
 
     def apply(self, invocation, finding, below_floor: bool | None):
         """(the finding to use, whether the gates permit a package). RECORD gates leave `finding` as it is."""
         zero_dte_on = self.zero_dte_mode is O1GateMode.ON
         aggressor, recent = None, None
+        print_leg = None if self.print_quality is None else print_leg_of(self.print_flags, invocation.event_id)
         if self.aggressor_side is not None:
             dte_drop = (zero_dte_on and finding.disposition == "DETECTED"
                         and minimum_dte_reasons(days_to_expiration(invocation.source), self.minimum_dte))
-            if finding.disposition == "DETECTED" and not dte_drop:
+            # G106 OP3 ON: the aggressor side sees only what the print-quality gate kept.
+            print_drop = finding.disposition == "DETECTED" and not dte_drop and print_leg == MULTI_LEG
+            if finding.disposition == "DETECTED" and not dte_drop and not print_drop:
                 tally = getattr(invocation, "aggressor", None)
                 if tally is None:
                     tally = O1AggressorTally(inputs_reason="O1AG_TALLY_NOT_LOADED")
@@ -964,7 +1060,8 @@ class O1GateRun:
                 aggressor = aggressor_side_evidence(tally, invocation.source.contract_type, self.aggressor_side)
                 recent = getattr(tally, "recent", None)
         self.entries.append(o1_gate_entry(invocation, finding, below_floor=below_floor, minimum_dte=self.minimum_dte,
-                                          zero_dte_applied=zero_dte_on, aggressor=aggressor, aggressor_recent=recent))
+                                          zero_dte_applied=zero_dte_on, aggressor=aggressor, aggressor_recent=recent,
+                                          print_leg=print_leg))
         if not self.any_on:
             return finding, True
         gated = apply_o1_gates(
@@ -972,6 +1069,8 @@ class O1GateRun:
             minimum_dte=self.minimum_dte if zero_dte_on else None,
             aggressor_side=self.aggressor_side if self.aggressor_mode is O1GateMode.ON else None,
             tally=None if aggressor is None else aggressor.tally(),
+            print_quality=self.print_quality,
+            print_leg=print_leg,
         )
         return gated, gated.permits_package
 
@@ -1005,6 +1104,21 @@ class O1GateRun:
                         "status": "RECORD_FAILED", "reason": reason})
             except Exception:  # noqa: BLE001
                 pass
+        self._log_print_quality(cutoff, selection_enabled)  # G106 OP3 ON only; never raises
+
+    def _log_print_quality(self, cutoff: datetime, selection_enabled: bool) -> None:
+        """G106 OP3 ON: the window's O1_PRINT_QUALITY_RECORD line (applied). Not ON: nothing. Never raises."""
+        if self.print_quality is None:
+            return
+        try:
+            document = o1_print_quality_gate_document(
+                cutoff=cutoff, entries=self.entries, inputs=self.print_flags,
+                policy_sha256=self.print_quality.sha256, selection_enabled=selection_enabled)
+            if self.failures:
+                document["gate_failures"] = dict(sorted(self.failures.items()))
+            log_o1_print_quality_gate(document)
+        except Exception as error:  # noqa: BLE001
+            log_o1_print_quality_gate(failure=f"{type(error).__name__}: {error}", cutoff=cutoff)
 
 
 __all__ = [
@@ -1015,6 +1129,7 @@ __all__ = [
     "O1_AGGRESSOR_COVERAGE_MIN_CLASSIFIED_SHARE_PCT", "O1_AGGRESSOR_COVERAGE_POLICY_DOCUMENT",
     "O1_AGGRESSOR_COVERAGE_POLICY_SHA256", "O1_AGGRESSOR_RECENT_WINDOW", "O1AggressorRecent",
     "aggressor_coverage_record", "coverage_verdict",
+    "PRINT_QUALITY_GATE_POLICY", "PrintQualityGatePolicy",
     "GatedActivityFinding", "MIN_DTE_POLICY", "MinimumDtePolicy", "O1AG_INPUTS_UNAVAILABLE",
     "O1AG_NO_CLASSIFIED_PREMIUM", "O1AG_NO_DOMINANT_SIDE", "O1AG_NO_STORED_PRINTS", "O1AG_SIDE_PREMIUM_BELOW_POLICY",
     "O1AggressorPrint", "O1AggressorPrints", "O1AggressorTally", "O1GateEntry", "O1GateMode", "O1GateRun",

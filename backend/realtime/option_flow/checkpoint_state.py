@@ -46,10 +46,12 @@ CHECKPOINT_SCHEMA_VERSION = 1
 CODEC = "option_flow_state_v1+json+zlib"
 SHARD_SCHEME = "crc32_underlyer_v1"
 CHECKPOINT_NAMESPACE = UUID("c3d1b7a4-52e0-4f6a-9b18-0a7e6d2f4c55")
-# rt.consumer_checkpoints rejects a payload over 1 MiB; stay under it with margin.
+# rt.consumer_checkpoints rejected a payload over 1 MiB until migration 056 (16 MiB, G102 R111); the default bound
+# stays here and the flow role raises it with REALTIME_V3_FLOW_MAX_CHECKPOINT_BYTES.
 DEFAULT_MAX_STATE_BYTES = 1_000_000
 _MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _COMPRESSION_LEVEL = 3
+_FALLBACK_COMPRESSION_LEVEL = 9
 
 # Every attribute of these state holders, either serialized or derived on restore. The layout hash is
 # computed from the attribute names that actually exist, so adding state to any of these classes
@@ -418,6 +420,11 @@ def encode_checkpoint(
             document["extras"] = dict(extras)
         raw = _document_bytes(document)
         payload = zlib.compress(raw, _COMPRESSION_LEVEL)
+        if len(payload) > max_state_bytes:
+            # G102 R111 (Nov 20): an oversize shard is retried at the strongest level before refusing. Same codec
+            # (zlib decodes any level) and the same state_hash (of the raw bytes), so stored rows stay compatible;
+            # the extra cost falls only on the oversize shard (~20% smaller on the Nov 20 flow state).
+            payload = zlib.compress(raw, _FALLBACK_COMPRESSION_LEVEL)
         if len(payload) > max_state_bytes:
             raise CheckpointTooLarge(index, len(payload), max_state_bytes)
         raw_total += len(raw)

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import threading
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -38,6 +39,52 @@ def journal_fast_read_mode(environ=None) -> str:
     if value not in _JOURNAL_FAST_READ_MODES:
         raise ValueError(f"{JOURNAL_FAST_READ_ENV} must be OFF or ON")
     return value
+
+
+# G102 R102 (Nov 21): the window barrier `RawJournalReader.offsets_at`. OFF (default, unset, blank) = the reads as
+# before: each SELECT in autocommit, so each sees its own WAL snapshot, and a commit landing between the first-later
+# query and the barrier row can publish a barrier one event past the cutoff (Nov 20 E:19:05). ON = a reader built from
+# now on (a) runs offsets_at's statements in one read transaction, so they all see one snapshot, and (b) keeps the
+# answer per cutoff once a credible later event exists (event offsets follow commit order and frames commit whole, so
+# that answer is final); never while no later event exists. The kept answer is tied to the journal path and generation
+# and is checked against its rows on every use. Anything else and the reader (and the role) refuses to start.
+JOURNAL_BARRIER_SNAPSHOT_ENV = "REALTIME_V3_JOURNAL_BARRIER_SNAPSHOT"
+JOURNAL_BARRIER_SNAPSHOT_SETTING_EVENT = "JOURNAL_BARRIER_SNAPSHOT_SETTING"
+_JOURNAL_BARRIER_SNAPSHOT_MODES = frozenset({"OFF", "ON"})
+# Kept barriers per reader. A session has ~80 window cutoffs plus the flow snapshot times; the oldest goes first.
+JOURNAL_BARRIER_CACHE_LIMIT = 4096
+
+
+def journal_barrier_snapshot_mode(environ=None) -> str:
+    """OFF or ON from REALTIME_V3_JOURNAL_BARRIER_SNAPSHOT (unset or blank = OFF); any other value raises."""
+    raw = (os.environ if environ is None else environ).get(JOURNAL_BARRIER_SNAPSHOT_ENV)
+    value = str(raw or "").strip().upper() or "OFF"
+    if value not in _JOURNAL_BARRIER_SNAPSHOT_MODES:
+        raise ValueError(f"{JOURNAL_BARRIER_SNAPSHOT_ENV} must be OFF or ON, not {raw!r}")
+    return value
+
+
+def announce_journal_barrier_snapshot(role: str, environ=None) -> str:
+    """Check the switch when a role starts (an invalid value raises here); one setting line on stderr only when the
+    key is set, so an unset key stays silent as before."""
+    environment = os.environ if environ is None else environ
+    mode = journal_barrier_snapshot_mode(environment)
+    if str(environment.get(JOURNAL_BARRIER_SNAPSHOT_ENV) or "").strip():
+        print(
+            f"{JOURNAL_BARRIER_SNAPSHOT_SETTING_EVENT} "
+            + json.dumps(
+                {
+                    "setting": JOURNAL_BARRIER_SNAPSHOT_ENV,
+                    "mode": mode,
+                    "role": str(role),
+                    "cache_limit": JOURNAL_BARRIER_CACHE_LIMIT if mode == "ON" else 0,
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+    return mode
 
 
 def _utc_now() -> datetime:
@@ -780,6 +827,15 @@ _EVENT_CREDIBLE_AT_OFFSET_SQL = (
 )
 
 
+def _event_raw_offset(connection, event_offset: int) -> int | None:
+    """G102 R102: the frame of one normalized event (a primary-key read), or None when the row is not there."""
+    row = connection.execute(
+        "SELECT raw_offset FROM normalized_events WHERE event_offset=?",
+        (event_offset,),
+    ).fetchone()
+    return None if row is None else int(row[0])
+
+
 class RawJournalReader:
     def __init__(
         self,
@@ -787,6 +843,7 @@ class RawJournalReader:
         *,
         timeout_seconds: float = 5.0,
         fast_read: bool | None = None,
+        barrier_snapshot: bool | None = None,
     ) -> None:
         self.path = Path(path)
         if not self.path.is_file():
@@ -795,6 +852,16 @@ class RawJournalReader:
         # G102 R103: None = REALTIME_V3_JOURNAL_FAST_READ, read once here (a switch change needs a recreate anyway).
         self.fast_read = journal_fast_read_mode() == "ON" if fast_read is None else bool(fast_read)
         self._fast_cache: dict[str, dict] = {"uuid": {}, "date": {}, "json": {}}
+        # G102 R102: None = REALTIME_V3_JOURNAL_BARRIER_SNAPSHOT, read once here (an invalid value raises here).
+        self.barrier_snapshot = (
+            journal_barrier_snapshot_mode() == "ON" if barrier_snapshot is None else bool(barrier_snapshot)
+        )
+        # (path, journal generation, cutoff ms) -> (raw barrier, event barrier, first later event, its raw offset)
+        self._barrier_cache: dict[tuple[str, str, int], tuple[int, int, int, int]] = {}
+        self._barrier_generation: tuple[str, str] | None = None
+        self._barrier_lock = threading.Lock()
+        self.barrier_cache_hits = 0
+        self.barrier_cache_misses = 0
 
     def _reader_connection(self):
         """A read-only connection for one read, closed after it."""
@@ -1108,6 +1175,8 @@ class RawJournalReader:
         epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
         milliseconds = timedelta(milliseconds=1)
         cutoff_ms = (cutoff.astimezone(timezone.utc) - epoch) // milliseconds
+        if self.barrier_snapshot:
+            return self._offsets_at_one_snapshot(cutoff_ms)
         with self._reader_connection() as connection:
             newest_frame = connection.execute(
                 "SELECT received_at FROM raw_messages "
@@ -1154,6 +1223,108 @@ class RawJournalReader:
             return 0, 0
         return int(row["raw_offset"]), int(row["event_offset"])
 
+    def _offsets_at_one_snapshot(self, cutoff_ms: int) -> tuple[int, int]:
+        """G102 R102, REALTIME_V3_JOURNAL_BARRIER_SNAPSHOT=ON: offsets_at's statements in one read transaction, and
+        the answer kept per cutoff once it is final.
+
+        `BEGIN` (deferred) pins one WAL snapshot at the first read, so the newest frame, the first later event and the
+        barrier row all come from the same committed journal: a normalizer commit can no longer land between the
+        first-later query and the barrier row (where the "newest event" fallback then read the later event itself).
+        The statements and their order are those of the OFF path; the transaction ends before the call returns, so no
+        snapshot is held between reads.
+
+        Kept: once a credible later event exists, the answer cannot change (event offsets follow commit order and the
+        normalizer commits whole frames, so no smaller later event and no other row before its frame can appear).
+        While no later event exists the answer is the newest event and is read again on every call. A kept answer is
+        used only for the same path and journal generation (read in the same snapshot) and only while its barrier row
+        and first later event are still there with the same frames; otherwise it is dropped and read again.
+        """
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        milliseconds = timedelta(milliseconds=1)
+        path_key = str(self.path)
+        with self._reader_connection() as connection:
+            began = not connection.in_transaction
+            if began:
+                connection.execute("BEGIN")
+            try:
+                newest_frame = connection.execute(
+                    "SELECT received_at,journal_generation FROM raw_messages "
+                    "ORDER BY raw_offset DESC LIMIT 1"
+                ).fetchone()
+                if newest_frame is None:
+                    return 0, 0
+                generation = str(newest_frame["journal_generation"])
+                key = (path_key, generation, cutoff_ms)
+                with self._barrier_lock:
+                    if self._barrier_generation != (path_key, generation):
+                        self._barrier_cache.clear()
+                        self._barrier_generation = (path_key, generation)
+                    kept = self._barrier_cache.get(key)
+                if kept is not None:
+                    if self._kept_barrier_holds(connection, kept):
+                        self.barrier_cache_hits += 1
+                        return kept[0], kept[1]
+                    with self._barrier_lock:
+                        self._barrier_cache.pop(key, None)
+                self.barrier_cache_misses += 1
+                latest_credible_ms = (
+                    (_parse_stamp(newest_frame["received_at"]) - epoch)
+                    // milliseconds
+                    + MAXIMUM_EVENT_AHEAD_OF_RECEIPT_MS
+                )
+                bounds = (cutoff_ms, latest_credible_ms)
+                first_later = connection.execute(
+                    _FIRST_EVENT_AFTER_SQL,
+                    bounds,
+                ).fetchone()[0]
+                if (
+                    first_later is not None
+                    and not connection.execute(
+                        _EVENT_CREDIBLE_AT_OFFSET_SQL,
+                        (first_later,),
+                    ).fetchone()[0]
+                ):
+                    first_later = connection.execute(
+                        _FIRST_CREDIBLE_EVENT_AFTER_SQL,
+                        bounds,
+                    ).fetchone()[0]
+                if first_later is None:
+                    row = connection.execute(
+                        "SELECT raw_offset,event_offset FROM normalized_events "
+                        "ORDER BY event_offset DESC LIMIT 1"
+                    ).fetchone()
+                    later_raw = None
+                else:
+                    row = connection.execute(
+                        "SELECT raw_offset,event_offset FROM normalized_events "
+                        "WHERE event_offset<? AND raw_offset<("
+                        "SELECT raw_offset FROM normalized_events "
+                        "WHERE event_offset=?"
+                        ") ORDER BY event_offset DESC LIMIT 1",
+                        (first_later, first_later),
+                    ).fetchone()
+                    later_raw = _event_raw_offset(connection, int(first_later))
+                result = (0, 0) if row is None else (int(row["raw_offset"]), int(row["event_offset"]))
+                if first_later is not None and later_raw is not None:
+                    with self._barrier_lock:
+                        if self._barrier_generation == (path_key, generation):
+                            self._barrier_cache[key] = (result[0], result[1], int(first_later), later_raw)
+                            while len(self._barrier_cache) > JOURNAL_BARRIER_CACHE_LIMIT:
+                                self._barrier_cache.pop(next(iter(self._barrier_cache)))
+                return result
+            finally:
+                if began and connection.in_transaction:
+                    connection.rollback()
+
+    @staticmethod
+    def _kept_barrier_holds(connection, kept: tuple[int, int, int, int]) -> bool:
+        """A kept barrier still describes this journal: its first later event and its barrier row are there, in the
+        same frames (two primary-key reads in the caller's snapshot)."""
+        raw_barrier, event_barrier, first_later, later_raw = kept
+        if _event_raw_offset(connection, first_later) != later_raw:
+            return False
+        return event_barrier == 0 or _event_raw_offset(connection, event_barrier) == raw_barrier
+
     def latest_event_at(self, *, after_event_offset: int = 0) -> datetime | None:
         """The newest event time past one offset, so a caller can keep a running maximum."""
         with self._reader_connection() as connection:
@@ -1165,6 +1336,21 @@ class RawJournalReader:
         if row is None or row["event_at"] is None:
             return None
         return _parse_stamp(row["event_at"])
+
+    def started_at(self) -> datetime | None:
+        """When this journal began: the earlier of its registration (journal_metadata.created_at) and its first
+        frame's receipt, or None when it has neither. G102 R67 follow-up: the consumers' first-frame start reads it."""
+        with self._reader_connection() as connection:
+            row = connection.execute(
+                "SELECT (SELECT created_at FROM journal_metadata WHERE singleton=1) AS created_at,"
+                "(SELECT received_at FROM raw_messages ORDER BY raw_offset LIMIT 1) AS first_frame_at"
+            ).fetchone()
+        stamps = [
+            _parse_stamp(value)
+            for value in (row["created_at"], row["first_frame_at"])
+            if value
+        ]
+        return min(stamps) if stamps else None
 
     def read_quarantines(
         self, *, raw_offset: int | None = None
@@ -1209,8 +1395,11 @@ class PersistentRawJournalReader(RawJournalReader):
         *,
         timeout_seconds: float = 5.0,
         fast_read: bool | None = None,
+        barrier_snapshot: bool | None = None,
     ) -> None:
-        super().__init__(path, timeout_seconds=timeout_seconds, fast_read=fast_read)
+        super().__init__(
+            path, timeout_seconds=timeout_seconds, fast_read=fast_read, barrier_snapshot=barrier_snapshot
+        )
         self._connection: sqlite3.Connection | None = None
 
     @contextmanager

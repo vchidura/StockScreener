@@ -134,6 +134,15 @@ def options_alert_valuation_enabled() -> bool:
     return os.environ.get(OPTIONS_ALERT_VALUATION_SWITCH, "OFF").strip().upper() == "ON"
 
 
+def _options_pages_before_first_window() -> bool:
+    """Nov 21 (`options_pages_before_first_window`): `REALTIME_V2_OPTIONS_PAGES_BEFORE_FIRST_WINDOW=ON` answers current
+    Flow / Activity / Screener reads from the session's stored rows between the open and its first Options release;
+    anything else (the default) reads as before."""
+    from .options_pages_before_first_window import options_pages_before_first_window_enabled
+
+    return options_pages_before_first_window_enabled()
+
+
 def _mark_market_time(value) -> datetime | None:
     if isinstance(value, datetime):
         return _utc(value, "mark market_time") if value.tzinfo else None
@@ -633,8 +642,15 @@ class RealtimeOptionFlowRepository(_RealtimeCompatibilityRepository):
             raise ValueError("Invalid Options exposure underlying")
         with self._cursor() as cursor:
             self._begin(cursor)
-            return exposure_from_breadth_cursor(cursor, underlyer=symbol, available_by=cutoff, greek=greek,
-                                                weight=weight, scope=scope, session_date=session_date)
+            result = exposure_from_breadth_cursor(cursor, underlyer=symbol, available_by=cutoff, greek=greek,
+                                                  weight=weight, scope=scope, session_date=session_date)
+            if session_date is None and _options_pages_before_first_window():
+                # Nov 21: the read already serves the newest capture; ON only says when it is the opened session's,
+                # before that session's first Options release.
+                from .options_pages_before_first_window import since_open_exposure
+
+                return since_open_exposure(cursor, result, cutoff=cutoff)
+            return result
 
     def flow(
         self,
@@ -661,6 +677,22 @@ class RealtimeOptionFlowRepository(_RealtimeCompatibilityRepository):
                 cutoff=cutoff,
                 session_date=session_date,
             )
+            if (
+                reason is None
+                and resolved_release is not None
+                and self._require_read_pin
+                and session_date is None
+                and read_mode == "current"
+                and _options_pages_before_first_window()
+            ):
+                from .options_pages_before_first_window import since_open_flow_cursor
+
+                since_open = since_open_flow_cursor(
+                    cursor, cohort_id=cohort_id, release_session_date=resolved_release.session_date,
+                    underlyer=symbol, cutoff=cutoff,
+                )
+                if since_open is not None:
+                    return since_open
             if active is not None and reason is None:
                 cursor.execute(
                     "SELECT manifest.option_underlying_count "
@@ -875,6 +907,21 @@ class RealtimeOptionScreenerRepository(_RealtimeCompatibilityRepository):
                 cutoff=cutoff,
                 session_date=request.session_date,
             )
+            if (
+                reason is None
+                and resolved_release is not None
+                and self._require_read_pin
+                and request.session_date is None
+                and _options_pages_before_first_window()
+            ):
+                from .options_pages_before_first_window import since_open_screener_cursor
+
+                since_open = since_open_screener_cursor(
+                    cursor, request, cohort_id=cohort_id, release_session_date=resolved_release.session_date,
+                    cutoff=cutoff,
+                )
+                if since_open is not None:
+                    return since_open
             if active is not None and reason is None:
                 cursor.execute(
                     "SELECT manifest.option_underlying_count "

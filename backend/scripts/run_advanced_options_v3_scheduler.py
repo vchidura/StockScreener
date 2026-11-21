@@ -48,6 +48,11 @@ from realtime.advanced_options_slot_rotation import (  # noqa: E402
     slot_rotation_mode,
     start_slot_rotation,
 )
+from realtime.advanced_options_stale_snapshot_wait import (  # noqa: E402
+    StaleSnapshotRetryWait,
+    announce_stale_snapshot_retry_wait,
+    stale_snapshot_retry_wait_seconds,
+)
 from realtime.advanced_options_uscan import (  # noqa: E402
     start_uscan,
     uscan_mode,
@@ -103,6 +108,9 @@ def parse_args(argv=None):
     from realtime.options_breadth_stale_day_volume import stale_day_volume_mode
 
     stale_day_volume_mode()
+    # G102 R107 (Nov 21): an invalid REALTIME_V3_STALE_SNAPSHOT_RETRY_WAIT (only OFF or whole seconds 5..60) stops the
+    # scheduler at start as well.
+    stale_snapshot_retry_wait_seconds()
     return args
 
 
@@ -144,6 +152,12 @@ def main(argv=None):
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    # G102 R107: OFF (unset) passes nothing and logs nothing, so the cycle call is the same as before; ON waits between
+    # stale snapshot attempts with the stop-aware wait (a stop ends the wait and the attempt runs at once).
+    stale_retry_seconds = announce_stale_snapshot_retry_wait()
+    stale_retry = {} if stale_retry_seconds is None else {
+        "stale_retry": StaleSnapshotRetryWait(stale_retry_seconds, sleep=stop.wait),
+    }
     planner = AdvancedEquityLifecyclePlanner()
     # G74: Equity windows whose Options snapshot was stale; never retried in this process (bounded, newest kept).
     skipped = deque(maxlen=256)
@@ -167,7 +181,7 @@ def main(argv=None):
                 result = run_continuous_options_schedule_cycle(
                     provider, session_date=lifecycle.processing_session_date,
                     api_key=api_key, skipped_receipts=frozenset(skipped),
-                    slot_rotation=slot_rotation, levels=levels, oi_change=oi_change, **observations,
+                    slot_rotation=slot_rotation, levels=levels, oi_change=oi_change, **observations, **stale_retry,
                 )
             except Exception as error:  # noqa: BLE001 - reported, retried, bounded
                 failures += 1

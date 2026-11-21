@@ -2335,6 +2335,22 @@ export interface OptionsEnvelope<T> {
   stale?: boolean
   staleness_seconds?: number
   serving_latest_available?: boolean
+  /** Nov 21: set only on a read served between the open and the session's first Options window. */
+  phase?: 'SINCE_OPEN_BEFORE_FIRST_WINDOW'
+  since_open?: OptionsSinceOpen
+}
+
+/** Nov 21: what a read between the open and the session's first Options window was served from. */
+export interface OptionsSinceOpen {
+  contract: string
+  session_date: string
+  session_open: string
+  chain_captured_at: string | null
+  stream_as_of: string | null
+  options_cohort_id: string | null
+  replaces_release: { session_date: string; cutoff: string | null }
+  alerts: 'AWAIT_FIRST_WINDOW'
+  definition: string
 }
 
 export const optionsDataTierLabel = (dataTier?: string): string => {
@@ -3478,6 +3494,9 @@ export interface OptionExposureRead {
   capture?: { latest_capture_state: string; latest_capture_at: string; latest_capture_reason: string | null } | null
   quality_reasons: string[]
   execution_permission: false
+  /** Nov 21: the capture is the opened session's and its first Options window has not published yet. */
+  phase?: 'SINCE_OPEN_BEFORE_FIRST_WINDOW'
+  since_open?: OptionsSinceOpen
 }
 
 export const getOptionExposure = async (params: {

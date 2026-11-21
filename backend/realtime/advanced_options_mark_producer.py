@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
@@ -24,6 +24,7 @@ from .advanced_options_cutoff_quotes import QUOTE_COLUMNS as CUTOFF_QUOTE_COLUMN
 from .advanced_options_reference_state import AdvancedOptionsReferenceState
 from .advanced_options_rolling_state import (
     AdvancedOptionsRollingState,
+    ExcludedByUnderlying,
     OPTION_CONTRACTS_EXCLUDED_ABOVE_LIMIT,
     RollingAvailability,
     excluded_contract_share_exceeded,
@@ -203,6 +204,9 @@ class AdvancedOptionsMarkPreflight:
     marks_sha256: str
     marks: tuple[RealtimeQuoteEvidence, ...]
     evidence: tuple[AdvancedOptionsMarkEvidence, ...]
+    # G102 R104 / R106 (Nov 21): the contracts left unmarked (not quiet) per underlying, for the window's log lines only.
+    # Never compared, never hashed (`preflight_sha256` is built from the fields above); None when not built.
+    excluded_by_underlying: ExcludedByUnderlying | None = field(default=None, compare=False, repr=False)
 
     @property
     def reason_codes(self) -> tuple[str, ...]:
@@ -789,11 +793,15 @@ def assemble_advanced_options_marks_cursor(
     # across the whole contract set.
     totals: dict[str, int] = {}
     broken: dict[str, int] = {}
+    broken_reasons: dict[str, dict[str, int]] = {}  # G102 R104 / R106: the log lines' per-name reasons only
     for row in evidence_rows:
         underlyer = underlyer_by_id[row.instrument_id]
         totals[underlyer] = totals.get(underlyer, 0) + 1
         if set(row.reason_codes) - _QUIET_MARK_REASONS:
             broken[underlyer] = broken.get(underlyer, 0) + 1
+            named = broken_reasons.setdefault(underlyer, {})
+            for reason in set(row.reason_codes):
+                named[reason] = named.get(reason, 0) + 1
     over_limit = {
         underlyer
         for underlyer, count in broken.items()
@@ -842,6 +850,14 @@ def assemble_advanced_options_marks_cursor(
         marks_sha256=marks_sha256,
         marks=tuple(marks),
         evidence=tuple(evidence_rows),
+        excluded_by_underlying=ExcludedByUnderlying(
+            names=tuple(sorted(
+                (str(underlyer), count, totals[underlyer], tuple(sorted(broken_reasons[underlyer].items())))
+                for underlyer, count in broken.items()
+            )),
+            over_limit=tuple(sorted(str(underlyer) for underlyer in over_limit)),
+            ticks_judged=True,
+        ),
     )
     if (
         plan.expected_marks_sha256 is not None

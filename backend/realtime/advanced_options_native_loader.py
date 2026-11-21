@@ -73,6 +73,7 @@ from .advanced_options_os_participation import (
     OSRefillMode,
     contract_participation,
     flow20_by_underlying,
+    flow20_record,  # G106 DQ1: an invalid setup still records its flow20 measure
     evaluate_os_participation,
     live_signals,
     os_participation_event_id,
@@ -1817,7 +1818,13 @@ def _os_participation_inputs(cursor, plan, captured):
     from .advanced_options_pkg_horizon import note_pkg_horizon_bars
 
     note_pkg_horizon_bars(plan.cutoff, intraday, vertical)
-    return signals, prints, vertical
+    # G106 DQ1: with REALTIME_V3_OS_SETUP_REVALIDATION RECORD / ON the session's 5m bars per underlying ride along for the
+    # setup check; OFF returns exactly what it always did.
+    from .advanced_options_os_setup_revalidation import OSSetupRevalidationMode, os_setup_revalidation_mode
+
+    if os_setup_revalidation_mode() is OSSetupRevalidationMode.OFF:
+        return signals, prints, vertical
+    return signals, prints, vertical, intraday
 
 
 def _apply_os_participation(cursor, plan, mode, lanes, captured):
@@ -1828,19 +1835,32 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
     the v2 identity)."""
     policy = os_participation_policy()
     refill_mode = os_refill_mode()
+    # G106 DQ1: REALTIME_V3_OS_SETUP_REVALIDATION (OFF = nothing computed; RECORD = a setup block on each line; ON = an
+    # invalid setup gets no expression). An invalid value raises (the window start already refused it).
+    from .advanced_options_os_setup_revalidation import (
+        OS_SETUP_IDENTITY_KEY, OS_SETUP_REVALIDATION_POLICY_SHA256, OSSetupRevalidationMode, check_signals,
+        os_setup_revalidation_mode, setup_invalid_outcome, with_setup,
+    )
+
+    setup_mode = os_setup_revalidation_mode()
+    setup_on = setup_mode is OSSetupRevalidationMode.ON
     reason = None
     signals, prints, vertical = {}, (), None
+    setup_bars = {}
     try:
         cursor.execute("SAVEPOINT os_participation_inputs")
     except Exception as error:  # noqa: BLE001
         reason = f"OS_PARTICIPATION_INPUTS_UNAVAILABLE:{type(error).__name__}"
     else:
         try:
-            signals, prints, vertical = _os_participation_inputs(cursor, plan, captured)
+            values = _os_participation_inputs(cursor, plan, captured)
+            signals, prints, vertical = values[:3]
+            setup_bars = values[3] if len(values) > 3 else {}
         except Exception as error:  # noqa: BLE001
             cursor.execute("ROLLBACK TO SAVEPOINT os_participation_inputs")
             reason = f"OS_PARTICIPATION_INPUTS_UNAVAILABLE:{type(error).__name__}"
             signals, prints, vertical = {}, (), None
+            setup_bars = {}
         else:
             cursor.execute("RELEASE SAVEPOINT os_participation_inputs")
     participation = contract_participation(prints, plan.cutoff)
@@ -1867,31 +1887,51 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         lane, identity = lanes[detector]
         if lane.blocked_reason_codes:
             record = OSParticipationLaneRecord(detector.value, mode, policy, plan.cutoff, status="LANE_BLOCKED",
-                                               reasons=tuple(lane.blocked_reason_codes), refill_mode=refill_mode)
+                                               reasons=tuple(lane.blocked_reason_codes), refill_mode=refill_mode,
+                                               setup_mode=setup_mode.value)
             result.append((replace(lane, record=record), identity))
             continue
         if reason is not None:
             record = OSParticipationLaneRecord(detector.value, mode, policy, plan.cutoff, status=reason,
-                                               refill_mode=refill_mode)
+                                               refill_mode=refill_mode, setup_mode=setup_mode.value)
             if mode is OSParticipationMode.ON:
                 result.append((AdvancedOptionsLaneInputs(blocked_reason_codes=(reason,), record=record),
                                {"blocked_reason_codes": (reason,)}))
             else:
                 result.append((replace(lane, record=record), identity))
             continue
+        live = signals.get(detector.value, ())
+        checks = check_signals(
+            live, setup_bars, spots=dict(getattr(vertical, "spots", None) or {}), mode=setup_mode,
+            equity_cutoff=getattr(getattr(plan, "equity_input_receipt", None), "cutoff", None) or plan.cutoff,
+        )
+        invalid = {key for key, check in checks.items() if not check.valid} if setup_on else set()
         outcomes = tuple(
+            setup_invalid_outcome(signal_view(signal, first_window), checks[str(signal.signal_id)],
+                                  flow20=flow20_record(flow20.get(signal.underlyer), int(signal.direction), policy,
+                                                      plan.cutoff))
+            if str(signal.signal_id) in invalid else
             evaluate_os_participation(
                 signal_view(signal, first_window), participation, cutoff=plan.cutoff, policy=policy,
                 packageable=lambda ticker: marked(ticker) is not None,
                 flow20=flow20.get(signal.underlyer),
                 refill=refill_mode,
             )
-            for signal, first_window in signals.get(detector.value, ())
+            for signal, first_window in live
         )
         if stock is not None:  # STOCK_ONLY: the arm decides; RECORD: the outcomes unchanged (the same objects)
-            outcomes = stock.apply(detector.value, signals.get(detector.value, ()), outcomes)
+            if invalid:  # G106 DQ1 ON: an invalid setup gets no stock-only expression either
+                valid_pairs = [pair for pair in live if str(pair[0].signal_id) not in invalid]
+                decided = iter(stock.apply(detector.value, valid_pairs,
+                                           [row for row in outcomes if row.signal.signal_id not in invalid]))
+                outcomes = tuple(row if row.signal.signal_id in invalid else next(decided) for row in outcomes)
+            else:
+                outcomes = stock.apply(detector.value, live, outcomes)
+        if checks:  # G106 DQ1 RECORD / ON: the setup block on each outcome (record only, never compared)
+            outcomes = tuple(with_setup(row, checks.get(row.signal.signal_id),
+                                        evaluated=row.signal.signal_id not in invalid) for row in outcomes)
         record = OSParticipationLaneRecord(detector.value, mode, policy, plan.cutoff, outcomes=outcomes,
-                                           refill_mode=refill_mode)
+                                           refill_mode=refill_mode, setup_mode=setup_mode.value)
         if mode is not OSParticipationMode.ON:
             result.append((replace(lane, record=record), identity))
             continue
@@ -1914,7 +1954,8 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         invocations = []
         for outcome in outcomes:
             event_id = event_ids[outcome.signal.signal_id]
-            if stock_only:  # one package per signal: a stored package keeps its contract
+            # One package per signal: a stored package keeps its contract (G106 DQ1 ON: not for an invalid setup).
+            if stock_only and outcome.signal.signal_id not in invalid:
                 outcome = sticky_stock_outcome(outcome, stored.get(event_id) or held.get(event_id))
             package = None
             if outcome.confirmed:
@@ -1936,6 +1977,8 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         if refill_mode is OSRefillMode.ON:
             # The refill (ON) chose the v2 contracts, so its policy joins the v2 identity (OFF / RECORD: unchanged).
             v2_identity = (*v2_identity, ("OS_REFILL", OS_REFILL_POLICY_SHA256))
+        if setup_on:  # G106 DQ1 ON: the setup check decides which signals get an expression
+            v2_identity = (*v2_identity, (OS_SETUP_IDENTITY_KEY, OS_SETUP_REVALIDATION_POLICY_SHA256))
         if stock_only:  # the record shows the outcomes the invocations carry (stored contracts kept)
             record = replace(record, outcomes=tuple(row.outcome for row in invocations))
         result.append((AdvancedOptionsLaneInputs(tuple(invocations), record=record), v2_identity))
@@ -1971,9 +2014,12 @@ def assemble_advanced_options_native_inputs_cursor(
     o1 = attach_o1_identity_inputs(cursor, plan, o1)
     # G106 OP3 (Nov 20): REALTIME_V3_O1_PRINT_QUALITY (OFF = the lane as it is, nothing read); RECORD = one guarded read
     # of the window's O1 events' multi-leg flags attached to the lane (never in an identity). Never raises.
-    from .advanced_options_o1_print_quality import attach_o1_print_quality_inputs
+    # ON (Nov 21): the same read; the gate policy and each event's print leg join the O1 input identity (they decide
+    # detection). The O1 query and its hashed row tuple are untouched; OFF / RECORD: the identity as it is.
+    from .advanced_options_o1_print_quality import attach_o1_print_quality_inputs, o1_print_quality_identity
 
     o1 = attach_o1_print_quality_inputs(cursor, plan, o1)
+    o1_identity = o1_print_quality_identity(o1, o1_identity)
     # G106 13.7 direction gate (Nov 20): REALTIME_V3_O1_DIRECTION_GATE (OFF = the lane and its identity as they are,
     # nothing read). RECORD / ON: the QR6 stock inputs, read here only if the identity switch did not attach them; ON:
     # the gate policy and its inputs join the O1 input identity. An invalid value raises (the window fails loudly).

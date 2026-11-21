@@ -924,7 +924,11 @@ def run_acquisition(
     monotonic_ns: Callable[[], int] = time.monotonic_ns,
     diagnostic: bool = False,
     journal_guard: OptionsJournalHeadroomGuard | None = None,
+    status_observer: Callable[[Callable[[], dict[str, object]]], None] | None = None,
 ) -> dict[str, object]:
+    """`status_observer` (G102 R108): called once with the status publisher's in-memory `snapshot` after the status
+    heartbeat starts, so the process can log operator lines from the same values the status file gets; None (the
+    default) calls nothing. It never changes the status file or the capture."""
     if not api_key.strip():
         raise ValueError("Options acquisition provider key is required")
     # R100d: read (and validate) the switch before anything else, so an invalid value opens no socket.
@@ -947,6 +951,7 @@ def run_acquisition(
             journal_guard=journal_guard,
             local_backoff=local_backoff,
             session=session,
+            **({} if status_observer is None else {"status_observer": status_observer}),
         )
     except BaseException as error:
         if local_backoff:
@@ -971,6 +976,7 @@ def _run_acquisition(
     journal_guard: OptionsJournalHeadroomGuard | None,
     local_backoff: bool,
     session: dict[str, object],
+    status_observer: Callable[[Callable[[], dict[str, object]]], None] | None = None,
 ) -> dict[str, object]:
     guard = (
         options_journal_headroom_guard(os.environ)
@@ -1218,6 +1224,14 @@ def _run_acquisition(
             ),
         })
     publisher.start()
+    if status_observer is not None:
+        # G102 R108: operator lines from the same in-memory status (a reader on its own thread, off the frame path).
+        try:
+            status_observer(publisher.snapshot)
+        except Exception as error:  # noqa: BLE001 - logging never changes the capture
+            _emit("ACQUISITION_STATUS_OBSERVER_FAILED", {
+                "reason": f"{type(error).__name__}: {str(error)[:160]}",
+            })
 
     headroom_paused = [False]
 

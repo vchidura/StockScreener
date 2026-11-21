@@ -90,6 +90,13 @@ from .advanced_options_checkpoint_ahead import (  # G102 R102
     CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW,
     checkpoint_ahead_ends_window,
 )
+from .advanced_options_excluded_at_barrier import (  # G102 R104 / R105
+    OPTION_HEADS_EXCLUDED_AT_BARRIER,
+    excluded_above_limit_names,
+    excluded_at_barrier_ends_window,
+    excluded_at_barrier_line,
+)
+from .advanced_options_one_name_block import record_one_name_block  # G102 R106
 from .fault_journal import emit_fault  # G102 R102
 from .advanced_options_hold_record import ResidentHoldRecorder  # G102 R102 follow-up (Nov 19 night)
 from .advanced_options_rolling_state import (
@@ -130,7 +137,12 @@ from .database_access_v2 import (
     V2ConnectionProvider,
 )
 from .materialization import MaterializerShardMap, initial_materializer_state
-from .options_late_start import options_late_start_enabled, options_late_start_point
+from .options_late_start import (
+    consumer_start_from_first_frame_mode,
+    options_first_frame_start,
+    options_late_start_enabled,
+    options_late_start_point,
+)
 from .journal import PersistentRawJournalReader, RawJournalReader
 from .migrations import EXPECTED_V2_DATABASE_NAME
 from .normalizer import InstrumentAdmission, NORMALIZER_VERSION
@@ -190,6 +202,30 @@ def flow_loop_mode(environment) -> str:
     return "V3" if value == "V3" else "P8"
 
 
+# G102 R111 (Nov 20 16:32 UTC): the flow role's per-shard checkpoint bound. Unset = the historical 1,000,000 bytes
+# (OptionsFlowSettings default). The bound is not part of the checkpoint's runtime hash, so raising it keeps every
+# stored checkpoint restorable. It must stay at or below the database's rt.consumer_checkpoints payload CHECK.
+FLOW_MAX_CHECKPOINT_BYTES_ENVIRONMENT = "REALTIME_V3_FLOW_MAX_CHECKPOINT_BYTES"
+FLOW_MAX_CHECKPOINT_BYTES_CEILING = 16 * 1024 * 1024  # = the rt.consumer_checkpoints CHECK since migration 056
+
+
+def flow_max_checkpoint_bytes(environment) -> int:
+    """The flow role's checkpoint bound; anything that is not an integer in [1,000,000, 64 MiB] raises."""
+    default = OptionsFlowSettings().max_checkpoint_bytes
+    raw = str((environment or {}).get(FLOW_MAX_CHECKPOINT_BYTES_ENVIRONMENT, "") or "").strip()
+    if not raw:
+        return default
+    if not raw.isdigit():
+        raise ValueError(f"{FLOW_MAX_CHECKPOINT_BYTES_ENVIRONMENT} must be an integer byte count")
+    value = int(raw)
+    if value < default or value > FLOW_MAX_CHECKPOINT_BYTES_CEILING:
+        raise ValueError(
+            f"{FLOW_MAX_CHECKPOINT_BYTES_ENVIRONMENT} must be between {default} and "
+            f"{FLOW_MAX_CHECKPOINT_BYTES_CEILING} bytes"
+        )
+    return value
+
+
 def _records_after(shared, offset):
     """The shared read's records after `offset` (contiguous from offset + 1), or None when there is no shared read
     (the caller then reads for itself)."""
@@ -203,20 +239,58 @@ _EFFECTS = {
     "trading": False,
 }
 _BLOCKED_WINDOW_RETRY_SECONDS = 5.0
+# G102 R104 (Nov 21): while a window's outcome repeats unchanged, one count line about this often.
+_WINDOW_ATTEMPT_REPEAT_SECONDS = 60.0
 
 
-def _log_window_attempt(logged, window_key, result, seconds) -> None:
+@dataclass(slots=True)
+class _WindowAttemptOutcome:
+    """G102 R104: a window's last logged outcome, since when (UTC), how many attempts had it, and when (monotonic) the
+    last line for it was printed."""
+
+    outcome: tuple
+    since: str
+    attempts: int
+    reported_at: float
+
+
+def _log_window_attempt(logged, window_key, result, seconds, *, excluded_above_limit=None) -> None:
     """One line per change of outcome, so a waiting window leaves a trace without
-    filling the log every few seconds."""
+    filling the log every few seconds.
+
+    G102 R104 (Nov 21): an attempt the per-underlying excluded limit blocked names the underlyings over it
+    (`excluded_above_limit`, e.g. {"AMZN": "24/24"}; the field is absent otherwise, so every other line is as before),
+    and while the same outcome repeats, one `advanced_options_window_attempt_repeat` line about every 60 s says since
+    when and after how many attempts (Nov 20 E:14:35 deferred ~7 times with no line)."""
     outcome = (
         result.get("status"),
         result.get("window_state"),
         tuple(result.get("reason_codes") or ()),
     )
-    if logged.get(window_key) == outcome:
+    names = dict(sorted(excluded_above_limit.items())) if excluded_above_limit else None
+    key = outcome if names is None else (*outcome, tuple(names.items()))
+    now = time.monotonic()
+    held = logged.get(window_key)
+    if isinstance(held, _WindowAttemptOutcome) and held.outcome == key:
+        held.attempts += 1
+        if now - held.reported_at >= _WINDOW_ATTEMPT_REPEAT_SECONDS:
+            held.reported_at = now
+            line = {
+                "event": "advanced_options_window_attempt_repeat",
+                "window_id": window_key,
+                "status": outcome[0],
+                "window_state": outcome[1],
+                "reason_codes": list(outcome[2]),
+                "same_since": held.since,
+                "attempts": held.attempts,
+                "seconds": round(seconds, 1),
+            }
+            if names is not None:
+                line["excluded_above_limit"] = names
+            print(json.dumps(line, sort_keys=True), flush=True)
         return
-    logged[window_key] = outcome
-    print(json.dumps({
+    logged[window_key] = _WindowAttemptOutcome(key, datetime.now(UTC).isoformat(), 1, now)
+    line = {
         "event": "advanced_options_window_attempt",
         "window_id": window_key,
         "status": outcome[0],
@@ -225,7 +299,10 @@ def _log_window_attempt(logged, window_key, result, seconds) -> None:
         "seconds": round(seconds, 1),
         "executed": result.get("executed") or [],
         "lane_errors": result.get("lane_errors") or {},
-    }, sort_keys=True), flush=True)
+    }
+    if names is not None:
+        line["excluded_above_limit"] = names
+    print(json.dumps(line, sort_keys=True), flush=True)
 
 
 def _record_v3_resident_completion(
@@ -1669,6 +1746,9 @@ def _run_market_state(
     stop_event,
     session_state=None,
 ):
+    # G102 R67 follow-up (OP5 companion): REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME (OFF / ON); an invalid value
+    # stops the role here, before anything is claimed (see realtime/options_late_start.py).
+    first_frame_mode = consumer_start_from_first_frame_mode(environment)
     control = binding.enrollment.control_plane
     owner_id, owner_epoch = _lease(
         provider,
@@ -1724,9 +1804,23 @@ def _run_market_state(
         )
     # R67: with REALTIME_V3_OPTIONS_LATE_START=ON, shards and the router that have no checkpoint start at the journal
     # point two minutes before now instead of offset 0 (see realtime/options_late_start.py).
+    late_start = v3_loop and options_late_start_enabled(environment)
+    # G102 R67 follow-up: with REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME=ON and a journal younger than five minutes
+    # they start at offset 0 (the stream's first frame) instead: no late point, so no window is skipped. OFF reads
+    # nothing.
+    from_first_frame, journal_started_at = (
+        options_first_frame_start(source.path, first_frame_mode)
+        if late_start
+        else (False, None)
+    )
+    if journal_started_at is not None:
+        _LOGGER.warning(
+            "advanced_options_market_state_first_frame_start from_first_frame=%s journal_started_at=%s",
+            from_first_frame, journal_started_at.isoformat(),
+        )
     late_point = (
         options_late_start_point(source.path)
-        if v3_loop and options_late_start_enabled(environment)
+        if late_start and not from_first_frame
         else None
     )
     if late_point is not None and late_point[2] > 0:
@@ -2623,6 +2717,7 @@ def _flow_environment(provider, binding, source, owner_epoch):
     )
     settings = OptionsFlowSettings(
         owner_epoch=owner_epoch,
+        max_checkpoint_bytes=flow_max_checkpoint_bytes(os.environ),
         limits=ConsumerLimits(
             batch_size=500,
             max_messages=50_000,
@@ -2754,6 +2849,9 @@ def _run_flow(
     stop_event,
     session_state=None,
 ):
+    # G102 R67 follow-up (OP5 companion): REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME (OFF / ON) is applied by the flow
+    # stage's start (stage_runners_options._start_session); an invalid value stops the role here, before anything runs.
+    consumer_start_from_first_frame_mode(environment)
     control = binding.enrollment.control_plane
     _owner_id, owner_epoch = _lease(
         provider,
@@ -3214,6 +3312,7 @@ def _run_window(
         observed_bindings: set[UUID] = set()
         terminal_windows: set[UUID] = set()
         attempt_outcomes: dict[str, tuple] = {}
+        excluded_at_barrier_recorded: set[str] = set()  # G102 R105 RECORD: windows already named (one line each)
         while not stop_event.is_set():
             windows = load_v3_pending_window_bindings(
                 provider=provider,
@@ -3264,6 +3363,7 @@ def _run_window(
                     )
                     continue
                 attempt_started = time.monotonic()
+                ended_names = None  # G102 R104: the names an R105 ending names on its attempt line
                 try:
                     result = run_v3_serial_window(
                         provider=provider,
@@ -3295,9 +3395,24 @@ def _run_window(
                     AdvancedOptionsMarkPreflightBlocked,
                     AdvancedOptionsNativePreflightBlocked,
                 ) as error:
+                    # G102 R104 (logging only): the underlyings above the excluded limit, for the attempt line.
+                    excluded_names = excluded_above_limit_names(error)
+                    # G102 R106 (REALTIME_V3_ONE_NAME_BLOCK_RECORD=RECORD only): one line naming each stock that blocks
+                    # this window on its own. OFF: nothing. Never raises.
+                    record_one_name_block(window_key, error)
                     # G102 R102 (REALTIME_V3_CHECKPOINT_AHEAD=ON only): a consumer already past this window's offset
                     # never comes back, so the window ends now (FAILED) and the hold moves to the next one.
-                    if not checkpoint_ahead_ends_window(error):
+                    ends_ahead = checkpoint_ahead_ends_window(error)
+                    # G102 R105 (REALTIME_V3_EXCLUDED_AT_BARRIER; after R102): consumers held at this window's barrier
+                    # and the heads there leave out more than half of a name: no retry can pass. OFF: False, nothing
+                    # evaluated; RECORD: one "would end" line per window, False; ON: True, the window ends now.
+                    ends_excluded = not ends_ahead and excluded_at_barrier_ends_window(
+                        error,
+                        dependencies,
+                        window_key=window_key,
+                        recorded=excluded_at_barrier_recorded,
+                    )
+                    if not ends_ahead and not ends_excluded:
                         results[window_key] = {
                             "status": "DEFERRED",
                             "reason_codes": list(
@@ -3309,33 +3424,72 @@ def _run_window(
                             window_key,
                             results[window_key],
                             time.monotonic() - attempt_started,
+                            excluded_above_limit=excluded_names,
                         )
                         blocked = True
                         continue
-                    result = fail_v3_window_attempt(
-                        provider=provider,
-                        window_id=window_binding.window_id,
-                        reason=str(error),
-                        checked_at=datetime.now(UTC),
-                        reason_codes=(CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW,),
-                    )
-                    emit_fault(
-                        kind="WINDOW_ENDED",
-                        severity="DEGRADED",
-                        recoverable=True,
-                        action="WINDOW_FAILED_HOLD_RELEASED",
-                        service="options-window",
-                        key="consumer-checkpoint-ahead",
-                        message=(
-                            f"window {window_key} ended: a resident consumer is past its offset "
-                            f"({','.join(error.result.reason_codes)}); result {result.get('status')}/"
-                            f"{result.get('window_state')}"
-                        )[:300],
-                        context={
-                            "window_id": window_key,
-                            "reason_codes": list(error.result.reason_codes),
-                        },
-                    )
+                    if ends_ahead:
+                        result = fail_v3_window_attempt(
+                            provider=provider,
+                            window_id=window_binding.window_id,
+                            reason=str(error),
+                            checked_at=datetime.now(UTC),
+                            reason_codes=(CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW,),
+                        )
+                        emit_fault(
+                            kind="WINDOW_ENDED",
+                            severity="DEGRADED",
+                            recoverable=True,
+                            action="WINDOW_FAILED_HOLD_RELEASED",
+                            service="options-window",
+                            key="consumer-checkpoint-ahead",
+                            message=(
+                                f"window {window_key} ended: a resident consumer is past its offset "
+                                f"({','.join(error.result.reason_codes)}); result {result.get('status')}/"
+                                f"{result.get('window_state')}"
+                            )[:300],
+                            context={
+                                "window_id": window_key,
+                                "reason_codes": list(error.result.reason_codes),
+                            },
+                        )
+                    else:
+                        # G102 R105 ON: the same failed-attempt path as R102; the hold moves to the next window.
+                        result = fail_v3_window_attempt(
+                            provider=provider,
+                            window_id=window_binding.window_id,
+                            reason=str(error),
+                            checked_at=datetime.now(UTC),
+                            reason_codes=(OPTION_HEADS_EXCLUDED_AT_BARRIER,),
+                        )
+                        ended_names = excluded_names
+                        names_text = ",".join(f"{name} {count}" for name, count in excluded_names.items())
+                        emit_fault(
+                            kind="WINDOW_ENDED",
+                            severity="DEGRADED",
+                            recoverable=True,
+                            action="WINDOW_FAILED_HOLD_RELEASED",
+                            service="options-window",
+                            key="option-heads-excluded-at-barrier",
+                            message=(
+                                f"window {window_key} ended: the heads at its barrier leave out more than half of "
+                                f"{names_text or 'an underlying'} and cannot change under the hold; result "
+                                f"{result.get('status')}/{result.get('window_state')}"
+                            )[:300],
+                            context={
+                                "window_id": window_key,
+                                "reason_codes": list(error.result.reason_codes),
+                                "excluded_above_limit": excluded_names,
+                            },
+                        )
+                        if result.get("window_state") == "FAILED":
+                            try:
+                                print(json.dumps(excluded_at_barrier_line(window_key, "ON", {
+                                    "reason_codes": list(error.result.reason_codes),
+                                    "excluded_above_limit": excluded_names,
+                                }), sort_keys=True, default=str), flush=True)
+                            except Exception:  # noqa: BLE001 - a log line never fails the window
+                                pass
                 except AdvancedOptionsWindowRetryDiverged as error:
                     result = fail_v3_window_attempt(
                         provider=provider,
@@ -3349,6 +3503,7 @@ def _run_window(
                     window_key,
                     results[window_key],
                     time.monotonic() - attempt_started,
+                    excluded_above_limit=ended_names,
                 )
                 # A window still leased by an earlier attempt waits as long as a
                 # blocked one: each attempt writes a new reference generation.

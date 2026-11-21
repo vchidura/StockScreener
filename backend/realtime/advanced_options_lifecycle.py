@@ -467,15 +467,30 @@ def claim_advanced_options_preparation_cursor(
     owner_id: UUID,
     checked_at: datetime,
     lease_seconds: int,
+    stage: str | None = None,
+    revision_id: UUID | None = None,
 ) -> AdvancedOptionsPreparationClaim | None:
     checked = _utc(checked_at, "Options preparation claim checked_at")
     if (
         not isinstance(owner_id, UUID)
         or owner_id.int == 0
         or not 10 <= lease_seconds <= 3600
+        or (stage is None) != (revision_id is None)
     ):
         raise ValueError("Options preparation claim scope is invalid")
     lease_until = checked + timedelta(seconds=lease_seconds)
+    # G106 OP5 (REALTIME_V3_OPTIONS_FAST_PREPARATION=ON only): the further rows of a fast batch are claimed within the
+    # first row's stage and revision. Without the scope the statement and its parameters are as they were.
+    scope_sql = (
+        ""
+        if stage is None
+        else "AND work.stage=%s AND work.revision_id=%s "
+    )
+    scope_parameters = (
+        ()
+        if stage is None
+        else (stage, str(revision_id))
+    )
     cursor.execute(
         "WITH candidate AS ("
         "SELECT work.revision_id,work.intent_id,work.stage "
@@ -484,6 +499,7 @@ def claim_advanced_options_preparation_cursor(
         "USING(revision_id) "
         "WHERE work.next_retry_at<=%s "
         "AND session.expiration_state IS NULL "
+        + scope_sql +
         "AND (work.status IN ('PENDING','RETRY') "
         "OR (work.status='RUNNING' AND work.lease_until<=%s)) "
         "AND (work.stage<>'SESSION_ACTIVATION' "
@@ -527,6 +543,7 @@ def claim_advanced_options_preparation_cursor(
         "revision.source_cohort_id::text",
         (
             checked,
+            *scope_parameters,
             checked,
             str(owner_id),
             lease_until,
@@ -1255,6 +1272,310 @@ def _reserve_stage_provider_budget(
     return tuple(request_ids)
 
 
+@dataclass(frozen=True, slots=True)
+class _FastReservation:
+    """G106 OP5: what the reservation step of one claim of a fast batch left behind."""
+
+    budget: AdvancedOptionsStageProviderBudget | None
+    provider_request_ids: tuple[UUID, ...]
+    error: Exception | None
+
+
+class _FastBatchHeartbeat:
+    """G106 OP5: one thread (one pool connection) keeps the leases of every claim of a fast batch.
+
+    Each claim gets a handle with the `close()` / `lost` of `_PreparationClaimHeartbeat`: `close()` returns only when
+    no renewal of that claim is in flight and none will follow, so its completion never races its own renewal."""
+
+    def __init__(self, provider, claims, *, lease_seconds, clock):
+        self._provider = provider
+        self._claims = list(claims)
+        self._lease_seconds = lease_seconds
+        self._clock = clock
+        self._released = [False] * len(self._claims)
+        self._lost = [False] * len(self._claims)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="advanced-options-preparation-batch-lease",
+            daemon=True,
+        )
+
+    def start(self):
+        self._thread.start()
+
+    def handle(self, index):
+        return _FastBatchHeartbeatHandle(self, index)
+
+    def _run(self):
+        interval = max(1.0, self._lease_seconds / 3)
+        while not self._stop.wait(interval):
+            for index in range(len(self._claims)):
+                with self._lock:
+                    if self._released[index] or self._lost[index]:
+                        continue
+                    try:
+                        with self._provider.transaction(APP_ROLE) as unit:
+                            renewed = (
+                                renew_advanced_options_preparation_cursor(
+                                    unit.cursor,
+                                    self._claims[index],
+                                    checked_at=self._clock(),
+                                    lease_seconds=self._lease_seconds,
+                                )
+                            )
+                    except PsycopgError:
+                        self._lost[index] = True
+                        continue
+                    if renewed is None:
+                        self._lost[index] = True
+                    else:
+                        self._claims[index] = renewed
+
+    def release(self, index):
+        with self._lock:
+            self._released[index] = True
+
+    def lost(self, index):
+        return self._lost[index]
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=max(2.0, self._lease_seconds / 2))
+
+
+class _FastBatchHeartbeatHandle:
+    def __init__(self, owner, index):
+        self._owner = owner
+        self._index = index
+
+    @property
+    def lost(self):
+        return self._owner.lost(self._index)
+
+    def close(self):
+        self._owner.release(self._index)
+
+
+def run_advanced_options_fast_preparation_cycle(
+    provider: V2ConnectionProvider,
+    executor: AdvancedOptionsPreparationExecutor,
+    *,
+    owner_id: UUID,
+    checked_at: datetime,
+    lease_seconds: int = 60,
+    clock=lambda: datetime.now(UTC),
+    calendar: OptionExchangeCalendar | None = None,
+    batch_stages: tuple[str, ...] = ("CATALOG_QUOTE", "HISTORY"),
+    batch_claims: int = 16,
+    workers: int = 4,
+) -> dict[str, object]:
+    """G106 OP5 (REALTIME_V3_OPTIONS_FAST_PREPARATION=ON): one preparation cycle that may take several rows.
+
+    The first row is claimed as `run_advanced_options_preparation_cycle` claims it. When its stage is one of
+    `batch_stages`, the executor offers `prepare_fast_batch` and its `fast_batch_allowed(first)` (when it has one)
+    agrees, up to `batch_claims` rows of that stage and revision are claimed in the same transaction, in the claim
+    order (ticker). Then, for the batch:
+
+    1. each row's provider budget is reserved, one row after another, by the single-claim code;
+    2. the executor runs the read-only part of the rows on at most `workers` threads (`prepare_fast_batch`);
+    3. each row is executed, completed or failed by the single-claim code, one after another in claim order.
+
+    A row therefore ends in the state the single-claim cycle gives it for the same provider responses; an error the
+    single-claim cycle would raise is raised after the other rows of the batch were finished. Any other stage, or a
+    batch of one row, runs the single-claim path unchanged."""
+    checked = _utc(checked_at, "Options preparation cycle checked_at")
+    if (
+        type(batch_claims) is not int
+        or batch_claims < 1
+        or type(workers) is not int
+        or workers < 1
+    ):
+        raise ValueError("Options fast preparation scope is invalid")
+    prepare = getattr(executor, "prepare_fast_batch", None)
+    allowed = getattr(executor, "fast_batch_allowed", None)
+
+    def _expire_mark_claim():
+        with provider.transaction(
+            APP_ROLE,
+            isolation_level="SERIALIZABLE",
+        ) as unit:
+            expired = (
+                expire_obsolete_advanced_options_preparation_cursor(
+                    unit.cursor,
+                    checked_at=checked,
+                    calendar=calendar,
+                )
+            )
+            mark_stale_provider_requests_ambiguous_cursor(
+                unit.cursor,
+                reserved_before=(
+                    checked - timedelta(seconds=lease_seconds)
+                ),
+            )
+            claimed = []
+            first = claim_advanced_options_preparation_cursor(
+                unit.cursor,
+                owner_id=owner_id,
+                checked_at=checked,
+                lease_seconds=lease_seconds,
+            )
+            if first is not None:
+                claimed.append(first)
+                if (
+                    prepare is not None
+                    and first.stage in batch_stages
+                    and (allowed is None or allowed(first))
+                ):
+                    while len(claimed) < batch_claims:
+                        further = claim_advanced_options_preparation_cursor(
+                            unit.cursor,
+                            owner_id=owner_id,
+                            checked_at=checked,
+                            lease_seconds=lease_seconds,
+                            stage=first.stage,
+                            revision_id=first.revision_id,
+                        )
+                        if further is None:
+                            break
+                        claimed.append(further)
+        return expired, tuple(claimed)
+
+    expired_sessions, claims = retry_transient(
+        _expire_mark_claim,
+        name="preparation-expire-mark-claim",
+        service="options-lifecycle",
+        classify=lambda error: str(getattr(error, "pgcode", "") or "") in {"40001", "40P01"},
+    )
+    if not claims:
+        return {
+            "status": "IDLE",
+            "checked_at_utc": checked.isoformat(),
+            "provider_requests": 0,
+            "expired_sessions": list(expired_sessions),
+        }
+    if len(claims) == 1:
+        heartbeat = _PreparationClaimHeartbeat(
+            provider,
+            claims[0],
+            lease_seconds=lease_seconds,
+            clock=clock,
+        )
+        heartbeat.start()
+        return _finish_claimed_preparation(
+            provider,
+            executor,
+            claims[0],
+            heartbeat,
+            checked=checked,
+            clock=clock,
+        )
+    heartbeat = _FastBatchHeartbeat(
+        provider,
+        claims,
+        lease_seconds=lease_seconds,
+        clock=clock,
+    )
+    heartbeat.start()
+    reports: list[dict[str, object]] = []
+    raised: Exception | None = None
+    prepare_error: str | None = None
+    try:
+        reservations = []
+        for claim in claims:
+            budget = None
+            provider_request_ids: tuple[UUID, ...] = ()
+            error = None
+            try:
+                budget = executor.provider_budget(claim)
+                with provider.transaction(
+                    APP_ROLE,
+                    isolation_level="SERIALIZABLE",
+                ) as unit:
+                    provider_request_ids = _reserve_stage_provider_budget(
+                        unit.cursor,
+                        claim,
+                        budget,
+                        checked_at=checked,
+                    )
+            except Exception as caught:  # noqa: BLE001 - raised again, per claim, by the single-claim code
+                error = caught
+            reservations.append(
+                _FastReservation(budget, provider_request_ids, error)
+            )
+        try:
+            prepare(
+                tuple(
+                    (claim, reservation.provider_request_ids)
+                    for claim, reservation in zip(claims, reservations)
+                    if reservation.error is None
+                ),
+                workers=workers,
+            )
+        except Exception as caught:  # noqa: BLE001 - the rows then do their own work, one after another
+            prepare_error = type(caught).__name__
+        for index, (claim, reservation) in enumerate(
+            zip(claims, reservations)
+        ):
+            try:
+                reports.append(_finish_claimed_preparation(
+                    provider,
+                    executor,
+                    claim,
+                    heartbeat.handle(index),
+                    checked=checked,
+                    clock=clock,
+                    reserved=reservation,
+                ))
+            except Exception as caught:  # noqa: BLE001 - the first is raised once the batch is finished
+                reports.append({
+                    "status": "RAISED",
+                    "stage": claim.stage,
+                    "ticker": claim.ticker,
+                    "reason": type(caught).__name__,
+                    "provider_requests": len(
+                        reservation.provider_request_ids
+                    ),
+                })
+                if raised is None:
+                    raised = caught
+    finally:
+        heartbeat.close()
+        discard = getattr(executor, "discard_fast_batch", None)
+        if discard is not None:
+            discard()
+    if raised is not None:
+        raise raised
+    return {
+        "status": next(
+            (
+                str(report["status"])
+                for report in reports
+                if report["status"] != "COMPLETE"
+            ),
+            "COMPLETE",
+        ),
+        "stage": claims[0].stage,
+        "ticker": claims[0].ticker,
+        "provider_requests": sum(
+            int(report.get("provider_requests", 0) or 0)
+            for report in reports
+        ),
+        "response_bytes": sum(
+            int(report.get("response_bytes", 0) or 0)
+            for report in reports
+        ),
+        "session_binding_id": None,
+        "fast_batch": reports,
+        **(
+            {}
+            if prepare_error is None
+            else {"fast_batch_prepare_error": prepare_error}
+        ),
+    }
+
+
 def _observed_provider_attempts(
     executor: AdvancedOptionsPreparationExecutor,
     claim: AdvancedOptionsPreparationClaim,
@@ -1324,20 +1645,50 @@ def run_advanced_options_preparation_cycle(
         clock=clock,
     )
     heartbeat.start()
+    return _finish_claimed_preparation(
+        provider,
+        executor,
+        claim,
+        heartbeat,
+        checked=checked,
+        clock=clock,
+    )
+
+
+def _finish_claimed_preparation(
+    provider: V2ConnectionProvider,
+    executor: AdvancedOptionsPreparationExecutor,
+    claim: AdvancedOptionsPreparationClaim,
+    heartbeat,
+    *,
+    checked: datetime,
+    clock,
+    reserved: _FastReservation | None = None,
+) -> dict[str, object]:
+    """One claimed row from its provider reservation to its stored outcome (the body of the preparation cycle).
+
+    `reserved` (G106 OP5, fast batch only) is the outcome of a reservation already made for this claim: its budget,
+    its request ids and the error it raised, which is raised again here so that it is handled as it always was."""
     provider_request_ids: tuple[UUID, ...] = ()
     budget: AdvancedOptionsStageProviderBudget | None = None
     try:
-        budget = executor.provider_budget(claim)
-        with provider.transaction(
-            APP_ROLE,
-            isolation_level="SERIALIZABLE",
-        ) as unit:
-            provider_request_ids = _reserve_stage_provider_budget(
-                unit.cursor,
-                claim,
-                budget,
-                checked_at=checked,
-            )
+        if reserved is None:
+            budget = executor.provider_budget(claim)
+            with provider.transaction(
+                APP_ROLE,
+                isolation_level="SERIALIZABLE",
+            ) as unit:
+                provider_request_ids = _reserve_stage_provider_budget(
+                    unit.cursor,
+                    claim,
+                    budget,
+                    checked_at=checked,
+                )
+        else:
+            budget = reserved.budget
+            provider_request_ids = reserved.provider_request_ids
+            if reserved.error is not None:
+                raise reserved.error
         result = executor.execute(
             claim,
             provider_request_ids=provider_request_ids,
