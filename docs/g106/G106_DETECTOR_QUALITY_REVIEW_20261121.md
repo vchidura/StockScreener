@@ -2,6 +2,22 @@
 
 ## Conclusion and scope
 
+**Follow-up review at `4edd770` (Nov 21):** the changes are in the right order, with qualifications recorded in
+[matrix section 13.2](G106_IMPLEMENTATION_MATRIX.md#132-fix-and-plan-review-at-4edd770).
+DQ1 is committed in `6734666` / r158 and DQ6 in `a4b61dc`; the earlier text below is the original finding, not a claim
+that those implementations are still absent. Monday's DQ1 mode is RECORD, so enforcement remains pending. DQ1 fixes
+observed bar breaches but still accepts partial stale history and can revive a spot-only breach before a later bar
+records it. DQ6 correctly separates execution estimates from model marks; its current grouping is underlying-day and
+direction, not a distinct signal identity. DQ2/DQ3 is suitable for further RECORD work with the timing, hashing and
+ranking requirements added inline to its [design](G106_DQ2_DQ3_DESIGN_20261121.md#8-review-acceptance-requirements-at-4edd770).
+The DQ2/DQ3 and DQ5 patches are for the package after r158, not Monday's image.
+
+Validation for this follow-up: **60 passed**, six Pydantic warnings, across `test_os_setup_revalidation_dq1.py`,
+`test_options_alert_execution_dq6.py`, and `test_o1_print_quality_on_op3.py`. Two additional pure checks reproduced
+DQ1's residual gaps: a 15-minute-old setup with only its first later bar and no spot returned valid with
+`BARS_MISSING/BARS_STALE/SPOT_UNAVAILABLE`; the same signal returned invalid at spot 99, then valid at spot 101 before
+any later bar, with stop 100. This is a focused detector review, not a new full r158 deployment certification.
+
 The refill fixes and evidence collection are useful improvements, but the available results do not establish effective strike selection. The next priority is to validate the stock setup at the actual option decision time, separate signal evidence from expression selection, and compare executable candidate packages over the intended holding period. Increasing the number of alerts or streamed contracts alone will not establish quality.
 
 This resumes the interrupted review of `ea66c43`, updated against `4861ad9` and the existing working-copy additions to [the implementation matrix](G106_IMPLEMENTATION_MATRIX.md), sections 11–12. Those additions include Nov 20 EOD evidence and planned Nov 23 modes. Planned modes are not independently verified deployments. The Nov 18 [review](G106_DETECTOR_QUALITY_REVIEW_20261118.md) remains the historical baseline. No production code, policy, runtime setting, or deployment changes are made by this review.
