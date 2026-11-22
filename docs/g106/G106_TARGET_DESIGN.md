@@ -361,3 +361,23 @@ The study adds no separate track. Each candidate sharpens rows that already exis
 | S3-S5 chain measures | Implied-volatility gap, smirk, option-to-stock volume, daily | D12 V-SKEW, H1 history; the parity deviation leaves "Parked" in section 5 and becomes an observation |
 | S6 pre-event activity | Abnormal volume in short-dated OTM calls, observation | D17 U-SCAN, OP2, D13 E-EARN (calendar) |
 | Drop | Contract volume / OI as direction; small-print profile rows as institutional; ratio alerts on 0DTE | 13.7 and QR10 (direction and baselines), S2, AL6 and QR14 (0DTE gates, already ON) |
+
+### 14.4 Maintained S1 and SP6 research tools (Nov 22 2026)
+
+Branch `g106-s1-sp6-research` promotes S1 from the one-off ops runner into
+`backend/research/options_opening_flow.py` with the offline CLI
+`backend/scripts/evaluate_options_opening_flow.py`. The versioned observation keeps acquisition-start coverage
+separate from score qualification, records bullish/bearish classified premium and its share, and compares the score
+with the stock's own opening-window momentum on the same name-days. No contract is selected and
+`execution_permission` is false. On the retained Nov 10-19 exports the maintained default cell produced 93 name-days
+and 11 research candidates; flow-signed mean returns were -0.35% at +60 minutes and the close, while the same-row
+momentum control was +0.71% and +0.46%. All opening captures were partial. This confirms the earlier negative reading;
+it does not qualify S1.
+
+The same branch adds SP6 in `backend/research/f0dte_baselines.py` and
+`backend/scripts/evaluate_f0dte_baselines.py`. For each stored F0DTE alert it compares the actual cutoff contract with
+a causal same-direction 0DTE alternative in a preferred <= 0.05 or acceptable <= 0.10 absolute-delta-distance tier,
+then records the stock's completed five-minute direction. Option outcomes reuse DQ6 ask-in/bid-out pricing, fees,
+capital at risk and missingness. The retained Nov 20 run valued all three F0DTE alerts; one had an acceptable-tier
+matched contract and two had no eligible match. One session and one pair cannot decide F0DTE's mode. Both tools are
+offline only: no database writes, provider calls, runtime switches, alerts or execution permission.
