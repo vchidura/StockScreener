@@ -71,6 +71,7 @@ import {
   formatQuoteTime,
   formatTickerReadError,
   getVisibleChartData,
+  gradeDetail,
   gradeTone,
   money,
   parsePatternChoice,
@@ -92,6 +93,7 @@ import { resolveChartTheme, useChartTheme } from './ticker/chartTheme'
 import { confluenceZonesAtPrice, fibonacciPriceContext } from './ticker/priceContext'
 import { CHART_PERIODS, selectChartPatterns, useChartPreferences } from './ticker/chartPreferences'
 import { msUntilMinuteRead } from '../utils/refreshTiming'
+import { keepsPreviousWindowSetup } from './ticker/setupPlaceholder'
 
 export type TickerView = 'overview' | 'timeframes' | 'levels' | 'fibonacci' | 'financials'
 
@@ -136,6 +138,15 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
   const chartThemeRef = useRef(chartTheme)
 
   const queryClient = useQueryClient()
+  // Nov 22 (user, phone): a narrow screen gets the chart reads as one line each (see the overlay below).
+  const [narrowChart, setNarrowChart] = useState(() => typeof matchMedia === 'function' && matchMedia('(max-width: 760px)').matches)
+  useEffect(() => {
+    if (typeof matchMedia !== 'function') return
+    const media = matchMedia('(max-width: 760px)')
+    const change = () => setNarrowChart(media.matches)
+    media.addEventListener('change', change)
+    return () => media.removeEventListener('change', change)
+  }, [])
   const [chartHeight, setChartHeight] = useState(450)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [chartOverrides, setChartOverrides] = useState<Partial<Record<TickerView, boolean>>>({})
@@ -255,11 +266,17 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
     refetchInterval: realtimeOnly ? false : 60_000,
   })
 
-  const { data: multiSetup = null, isFetching: setupLoading } = useQuery<MultiTradeSetupResponse | null>({
+  // R89: on the realtime portal the key carries the cohort and the snapshot, so a read is not repeated on every mount
+  // (one minute, not for ever: its freshness status is worked out when it is read). While a running session's next
+  // window loads, the analysis of the same ticker's previous window stays on screen under "Refreshing…" instead of
+  // the spinner; another ticker, another session and a closing view never borrow an analysis.
+  const { data: multiSetup = null, isFetching: setupLoading, isPlaceholderData: setupFromPreviousWindow } = useQuery<MultiTradeSetupResponse | null>({
     queryKey: ['trade-setup-multi', symbol, ...queryScope],
     queryFn: () => getMultiTradeSetup(symbol!, false, snapshotId, closingView),
     enabled: !!symbol && readsEnabled,
-    staleTime: 0,
+    staleTime: realtimeOnly ? 60_000 : 0,
+    placeholderData: (previous, previousQuery) => keepsPreviousWindowSetup(previousQuery?.queryKey,
+      { realtimeOnly, closingView, symbol, cohortId: publication?.cohort_id, snapshotId }) ? previous : undefined,
     refetchInterval: realtimeOnly ? false : 120_000,
   })
   const setups = multiSetup?.setups ?? {}
@@ -270,6 +287,8 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
   const analysis = resolveAnalysisInterval(interval, selectableSetupIntervals)
   const setupInterval = analysis.interval
   const tradeSetup = multiSetup?.setups[setupInterval as SetupTimeframe] ?? null
+  // TP8: the chart's RSI pane and the RSI definition follow the method the setup reports (absent = simple averages).
+  const rsiMethod = tradeSetup?.technicals.rsi_method
   const tradeSetupError = multiSetup?.errors[setupInterval as SetupTimeframe] ?? null
   const setupReadMetrics = multiSetup?.setup_read_metrics?.[setupInterval as SetupTimeframe]
   const setupTimeframes: SetupTimeframe[] = setups['30m']
@@ -304,8 +323,9 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
   }, [interval, period])
   useEffect(() => {
     onAnalysisIntervalChange?.(setupInterval as SetupTimeframe)
-    onAnalysisSetupChange?.(tradeSetup)
-  }, [setupInterval, tradeSetup, onAnalysisIntervalChange, onAnalysisSetupChange])
+    // R89: the rail's run details name the current snapshot, so the previous window's analysis is not handed to it.
+    onAnalysisSetupChange?.(setupFromPreviousWindow ? null : tradeSetup)
+  }, [setupInterval, tradeSetup, setupFromPreviousWindow, onAnalysisIntervalChange, onAnalysisSetupChange])
 
   const clearPatternSeries = useCallback(() => {
     const chart = chartRef.current
@@ -799,9 +819,9 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
       series.createPriceLine({ price: 30, color: POS, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '30' })
       rsiSeriesRef.current = series
     }
-    rsiSeriesRef.current.setData(buildRsiSeries(finalizedChartData))
+    rsiSeriesRef.current.setData(buildRsiSeries(finalizedChartData, 14, rsiMethod))
     rsiSeriesRef.current.applyOptions({ title: `RSI 14 · ${interval}` })
-  }, [showRsi, finalizedChartData, interval])
+  }, [showRsi, finalizedChartData, interval, rsiMethod])
 
   const lastPrice = chartData.length > 0 ? chartData[chartData.length - 1] : null
   const prevPrice = chartData.length > 1 ? chartData[chartData.length - 2] : null
@@ -1216,7 +1236,7 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
               Not available for this date. Your {selectedPatternChoice?.type.replace(/_/g, ' ')} selection is retained.
             </div>}
             {patternError && patternError.message !== chartReadError?.message && <div role="alert" style={{ color: MUTED, fontSize: '0.68rem' }}>Pattern data unavailable: {patternErrorMessage}</div>}
-            <div style={{ color: crossFrameView?.tone ?? MUTED, fontSize: '0.66rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
+            <div style={{ color: crossFrameView?.tone ?? MUTED, fontSize: '0.66rem', fontWeight: 700, whiteSpace: narrowChart ? 'normal' : 'nowrap' }}>
               {crossFrameLoading
                 ? 'Cross-frame · measuring…'
                 : crossFrameView
@@ -1266,7 +1286,17 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
             }}
           />
           {(channelReadVisible || (showAutoPatterns && displayedPatterns.length > 0)) && (
-            <div style={{
+            <div style={narrowChart ? {
+              // Nov 22 (user, phone): the reads covered the chart and the pattern toolbar. On a narrow screen they are
+              // one line each at the bottom of the chart; a tap opens one.
+              position: 'absolute',
+              left: 6,
+              right: 6,
+              bottom: 30,
+              zIndex: 15,
+              display: 'grid',
+              gap: '0.2rem',
+            } : {
               position: 'absolute',
               left: 10,
               top: 84,
@@ -1289,14 +1319,16 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                     <span role="alert" style={{ color: MUTED }}>Channel data unavailable: {channelErrorMessage}</span>
                   ) : priceChannel ? (() => {
                     const read = priceChannelReading(priceChannel)
-                    return (
+                    const head = (
                       <>
-                        <div>
-                          <strong>{priceChannel.name}</strong>
-                          <span style={{ color: priceChannel.bias === 'BULLISH' ? POS : NEG, fontWeight: 700 }}>
-                            {` · ${priceChannel.bias === 'BULLISH' ? 'Bullish' : 'Bearish'} structure`}
-                          </span>
-                        </div>
+                        <strong>{priceChannel.name}</strong>
+                        <span style={{ color: priceChannel.bias === 'BULLISH' ? POS : NEG, fontWeight: 700 }}>
+                          {` · ${priceChannel.bias === 'BULLISH' ? 'Bullish' : 'Bearish'} structure`}
+                        </span>
+                      </>
+                    )
+                    const body = (
+                      <>
                         <div style={{ color: MUTED, marginTop: '0.12rem' }}>
                           <strong style={{ color: INK }}>{read.position}</strong>
                           {read.distance !== null ? ` · ${read.distance.toFixed(2)}% away` : ''}
@@ -1304,6 +1336,9 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                         <div style={{ color: MUTED, marginTop: '0.12rem' }}>{read.watch}</div>
                       </>
                     )
+                    return narrowChart
+                      ? <details><summary style={{ cursor: 'pointer' }}>{head}</summary>{body}</details>
+                      : <><div>{head}</div>{body}</>
                   })() : (
                     <span style={{ color: MUTED }}>No reliable directional channel on {PATTERN_INTERVAL_LABEL[interval] ?? interval}</span>
                   )}
@@ -1323,21 +1358,33 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                       fontSize: '0.68rem',
                     }}
                   >
-                    <div>
-                      <strong>{pattern.name}</strong>
-                      <span style={{ color: pattern.bias === 'BULLISH' ? POS : pattern.bias === 'BEARISH' ? NEG : INFO, fontWeight: 700 }}>
-                        {` · Bias: ${pattern.bias === 'BULLISH' ? 'Bullish' : pattern.bias === 'BEARISH' ? 'Bearish' : 'Neutral'}`}
-                      </span>
-                    </div>
-                    <div style={{ color: MUTED, marginTop: '0.12rem' }}>
-                      <strong style={{ color: INK }}>{`${readiness} of ${pattern.boundary_role} $${pattern.boundary_price.toFixed(2)}`}</strong>
-                      {pattern.edge_distance_pct !== null ? ` · ${pattern.edge_distance_pct.toFixed(2)}% away` : ''}
-                    </div>
-                    <div style={{ color: MUTED, marginTop: '0.12rem' }}>
-                      <strong style={{ color: INK }}>Break watch:</strong> {read.watch}
-                    </div>
-                    <div style={{ color: MUTED, marginTop: '0.12rem' }}>{read.outcome}</div>
-                    <div style={{ color: MUTED, marginTop: '0.12rem' }}>{read.invalidation}</div>
+                    {(() => {
+                      const head = (
+                        <>
+                          <strong>{pattern.name}</strong>
+                          <span style={{ color: pattern.bias === 'BULLISH' ? POS : pattern.bias === 'BEARISH' ? NEG : INFO, fontWeight: 700 }}>
+                            {` · Bias: ${pattern.bias === 'BULLISH' ? 'Bullish' : pattern.bias === 'BEARISH' ? 'Bearish' : 'Neutral'}`}
+                          </span>
+                          {narrowChart && <span style={{ color: MUTED }}>{` · ${readiness}`}</span>}
+                        </>
+                      )
+                      const body = (
+                        <>
+                          <div style={{ color: MUTED, marginTop: '0.12rem' }}>
+                            <strong style={{ color: INK }}>{`${readiness} of ${pattern.boundary_role} $${pattern.boundary_price.toFixed(2)}`}</strong>
+                            {pattern.edge_distance_pct !== null ? ` · ${pattern.edge_distance_pct.toFixed(2)}% away` : ''}
+                          </div>
+                          <div style={{ color: MUTED, marginTop: '0.12rem' }}>
+                            <strong style={{ color: INK }}>Break watch:</strong> {read.watch}
+                          </div>
+                          <div style={{ color: MUTED, marginTop: '0.12rem' }}>{read.outcome}</div>
+                          <div style={{ color: MUTED, marginTop: '0.12rem' }}>{read.invalidation}</div>
+                        </>
+                      )
+                      return narrowChart
+                        ? <details><summary style={{ cursor: 'pointer' }}>{head}</summary>{body}</details>
+                        : <><div>{head}</div>{body}</>
+                    })()}
                   </div>
                 )
               })}
@@ -1405,7 +1452,7 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                 label="Setup quality"
                 value={tradeSetup.confluence.grade}
                 tone={gradeTone(tradeSetup.confluence.grade)}
-                sub={`${tradeSetup.confluence.count} directional inputs`}
+                sub={gradeDetail(tradeSetup.confluence, tradeSetup.direction.bias)}
                 note={bestStrategyGrade ?? undefined}
               />
 
@@ -1693,7 +1740,7 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                                 />
                               </td>
                               <td>
-                                <strong><Abbr term="RSI" /> {setup.technicals.rsi.toFixed(1)}</strong>
+                                <strong><Abbr term="RSI" rsiMethod={setup.technicals.rsi_method} /> {setup.technicals.rsi.toFixed(1)}</strong>
                                 <div style={{ color: MUTED, fontSize: '10px' }}><Abbr term="MACD" /> {macdLabel}</div>
                               </td>
                               <td>
@@ -1713,7 +1760,7 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                       </tbody>
                     </table>
                   </div>
-                  <AbbreviationLegend terms={TIMEFRAME_TERMS} />
+                  <AbbreviationLegend terms={TIMEFRAME_TERMS} rsiMethod={rsiMethod} />
                 </>
               )
             })()}

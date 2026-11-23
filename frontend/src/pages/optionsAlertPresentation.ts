@@ -511,3 +511,46 @@ export function optionModelExitView(exit: OptionAlertModelExit | null | undefine
     rewardRisk: exit.reward_risk ?? null,
   }
 }
+
+// G106 SP4a (Nov 22): the follow-up status the Options window writes on an OS1 / OS2 alert (`setup_follow`): what the
+// stock did after the breakout the alert came from. It describes the setup, not the option position and not a fill.
+export type OptionSetupFollowStatus = 'ACTIVE' | 'FADED' | 'STOPPED' | 'REVERSED' | 'TARGET_REACHED'
+export interface OptionSetupFollow {
+  policy?: string; status: OptionSetupFollowStatus; status_at: string | null
+  first_change: { status: OptionSetupFollowStatus; at: string } | null
+  events: Array<{ status: OptionSetupFollowStatus; at: string; price: string }>
+  level: string; stop: string; target: string; opposite_level: string
+  last_bar_end?: string | null; last_close?: string | null
+}
+export interface OptionSetupFollowView {
+  status: OptionSetupFollowStatus; label: string; tone: 'good' | 'warn'; detail: string; at: string | null
+  first: { label: string; at: string } | null; beforeAlert: boolean
+}
+
+const SETUP_FOLLOW_LABELS: Record<OptionSetupFollowStatus, string> = {
+  ACTIVE: 'Setup active', FADED: 'Faded', STOPPED: 'Stopped', REVERSED: 'Reversed', TARGET_REACHED: 'Target reached',
+}
+const setupLevel = (value: string | null | undefined) => {
+  const number = Number(value)
+  return value == null || value === '' || !Number.isFinite(number) ? 'unavailable' : number.toFixed(2)
+}
+
+export function optionSetupFollowView(follow: OptionSetupFollow | null | undefined, triggeredAt?: string | null): OptionSetupFollowView | null {
+  if (!follow || !(follow.status in SETUP_FOLLOW_LABELS)) return null
+  const details: Record<OptionSetupFollowStatus, string> = {
+    ACTIVE: `Stock still beyond the level ${setupLevel(follow.level)}`,
+    FADED: `Stock closed back inside the level ${setupLevel(follow.level)}`,
+    STOPPED: `Stock touched the stop ${setupLevel(follow.stop)}`,
+    REVERSED: `Stock closed beyond the opposite level ${setupLevel(follow.opposite_level)}`,
+    TARGET_REACHED: `Stock reached the target ${setupLevel(follow.target)}`,
+  }
+  const first = follow.first_change && follow.first_change.status !== follow.status
+    ? { label: SETUP_FOLLOW_LABELS[follow.first_change.status], at: follow.first_change.at } : null
+  const firstAt = follow.first_change?.at
+  const beforeAlert = Boolean(firstAt && triggeredAt && Date.parse(firstAt) <= Date.parse(triggeredAt))
+  return {
+    status: follow.status, label: SETUP_FOLLOW_LABELS[follow.status],
+    tone: follow.status === 'ACTIVE' || follow.status === 'TARGET_REACHED' ? 'good' : 'warn',
+    detail: details[follow.status], at: follow.status_at, first, beforeAlert,
+  }
+}

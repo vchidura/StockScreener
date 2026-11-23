@@ -35,16 +35,15 @@ test('built-ins validate through the same contract as personal definitions', () 
   for (const template of model.optionTemplates(catalog)) assert.ok(model.validateScreenQuery(template.query, catalog))
 })
 
-test('old tab recipes become independent built-ins, never alert-model selections', () => {
+test('the old front-end screens are gone: built-ins are the unfiltered chain plus the published screens', () => {
   const templates = model.optionTemplates(catalog)
-  for (const id of ['all', 'unusual-calls', 'unusual-puts', 'long-calls', 'long-puts', 'structured', 'sweep', 'smile', 'board']) assert.ok(templates.some(item => item.id === id))
+  assert.equal(templates[0].id, 'all')
+  for (const id of ['unusual-calls', 'unusual-puts', 'long-calls', 'long-puts', 'chain-delta', 'structured', 'sweep', 'smile', 'board']) assert.ok(!templates.some(item => item.id === id))
+  assert.deepEqual(templates.slice(1).map(item => item.id), (catalog.screens || []).map(item => item.id))
   for (const template of templates.filter(item => !item.unavailable)) {
     assert.equal(template.query.view, 'chain')
     for (const field of ['model', 'category', 'scope', 'preset']) assert.equal(template.query[field], undefined)
-    assert.ok(model.independentScreenQuery(new URLSearchParams(template.query), catalog))
   }
-  assert.equal(templates.find(item => item.id === 'unusual-calls').query.range_volume_open_interest_ratio_min, '3')
-  for (const id of ['structured', 'sweep', 'smile', 'board']) assert.ok(templates.find(item => item.id === id).unavailable)
 })
 
 test('model-backed saved definitions are retained but blocked from independent screening', () => {
@@ -332,4 +331,87 @@ test('every criterion of a built-in server screen fills a field, and the fields 
   assert.match(workspace, /aria-label="Exclude DTE"/)
   assert.match(workspace, /className="os-screen-purpose"/)
   assert.doesNotMatch(workspace, /builtinRules\.map/)
+})
+
+test('server screens without tiers and the open interest change fields need no page change (Nov 21)', () => {
+  const candidates = { id: 'credit-spread-short-put-candidates', version: 1, sha256: 'a'.repeat(64), name: 'Credit spread: short put candidates', summary: 'Candidate short legs',
+    contract_type: 'PUT', sort: 'day_volume', descending: true, caps: { per_underlying: 3, total: 30 }, rules: ['text'], tiers: null, source: 'policy',
+    criteria: [
+      { field: 'absolute_delta', op: '>=', negated: false, value: 0.15 }, { field: 'absolute_delta', op: '<=', negated: false, value: 0.3 },
+      { field: 'calendar_dte', op: '>=', negated: false, value: 7 }, { field: 'calendar_dte', op: '<=', negated: false, value: 45 },
+    ] }
+  // Minimums fill the Min fields; an upper bound stays with the screen on the server (it is applied by id).
+  assert.deepEqual(model.serverScreenDefaults(candidates, catalog), { screen_edit: '1', range_absolute_delta_min: '0.15', range_calendar_dte_min: '7', cap_per_underlying: '3', cap_total: '30' })
+  assert.ok(model.validateScreenQuery(model.serverScreenTemplate(candidates, catalog).query, catalog))
+  assert.deepEqual(model.builtinScreenRuleLabels(candidates), ['text', 'At most 3 per underlying', 'At most 30 in all'])
+  const on = { ...catalog, contract_filters: { ...catalog.contract_filters, open_interest_change: { label: 'OI change', unit: 'contracts', integer: true }, open_interest_change_fraction: { label: 'Relative OI change', unit: 'fraction' } } }
+  const opened = { ...candidates, id: 'oi-change-opened', contract_type: null, sort: 'open_interest_change', criteria: [
+    { field: 'open_interest_change', op: '>=', negated: false, value: 1000 }, { field: 'open_interest_change_fraction', op: '>=', negated: false, value: 0.25 }] }
+  const query = model.serverScreenTemplate(opened, on).query
+  assert.equal(query.range_open_interest_change_min, '1000')
+  assert.equal(query.range_open_interest_change_fraction_min, '25')
+  assert.deepEqual(model.chainFilterRanges(model.validateScreenQuery({ ...query, range_open_interest_change_max: '5000' }, on), on),
+    [{ field: 'open_interest_change', minimum: 1000, maximum: 5000 }, { field: 'open_interest_change_fraction', minimum: .25 }])
+  // A fall in open interest is a negative bound.
+  assert.deepEqual(model.chainFilterRanges(model.validateScreenQuery({ view: 'chain', range_open_interest_change_max: '-1000' }, on), on), [{ field: 'open_interest_change', maximum: -1000 }])
+  // Off, the catalog has no such field: the same query is refused, as any unknown field is.
+  assert.throws(() => model.validateScreenQuery(query, catalog), /Unsupported screen field|Sort does not match view/)
+  for (const key of ['open_interest_change', 'open_interest_change_fraction']) {
+    assert.ok(model.chainColumns.find(column => column.key === key).hiddenByDefault)
+    assert.ok(model.optionFilterGroups['Open interest change'].includes(key))
+  }
+})
+
+test('a built-in screen with upper bounds fills the Max boxes and sends them back as maximums (Nov 22)', () => {
+  const fields = { ...catalog, contract_filters: { ...catalog.contract_filters, open_interest_change: { label: 'OI change', unit: 'contracts', integer: true }, otm_fraction: { label: 'OTM distance', unit: 'fraction' } } }
+  const criteria = [
+    { field: 'absolute_delta', op: '>=', negated: false, value: 0.15 }, { field: 'absolute_delta', op: '<=', negated: false, value: 0.3 },
+    { field: 'calendar_dte', op: '>=', negated: false, value: 21 }, { field: 'calendar_dte', op: '<=', negated: false, value: 45 },
+    { field: 'otm_fraction', op: '>=', negated: false, value: 0 }, { field: 'open_interest_change', op: '<=', negated: false, value: -1000 },
+  ]
+  const base = { id: 'income', version: 1, sha256: 'a'.repeat(64), name: 'Income', summary: '', contract_type: 'PUT', sort: 'local_iv', descending: true, caps: { per_underlying: 3, total: 30 }, rules: [], criteria, tiers: null, source: '' }
+  // An API that does not publish maximums_editable: the page neither fills nor sends upper bounds (as before).
+  const older = model.serverScreenDefaults(base, fields)
+  assert.equal(older.range_absolute_delta_max, undefined)
+  assert.equal(model.serverScreenOverrides(older, base, fields).maximums, undefined)
+  assert.equal(model.serverScreenFields(base).maximums.size, 0)
+  const screen = { ...base, maximums_editable: true }
+  const defaults = model.serverScreenDefaults(screen, fields)
+  assert.equal(defaults.range_absolute_delta_min, '0.15'); assert.equal(defaults.range_absolute_delta_max, '0.3')
+  assert.equal(defaults.range_calendar_dte_max, '45'); assert.equal(defaults.range_open_interest_change_max, '-1000'); assert.equal(defaults.range_otm_fraction_min, '0')
+  assert.deepEqual([...model.serverScreenFields(screen).maximums].sort(), ['absolute_delta', 'calendar_dte', 'open_interest_change'])
+  assert.deepEqual(model.serverScreenOverrides(defaults, screen, fields).maximums, { absolute_delta: 0.3, calendar_dte: 45, open_interest_change: -1000 })
+  // A cleared Max removes that bound; an edited one replaces it. The same fields still validate as ranges.
+  const edited = { ...defaults, range_absolute_delta_max: '0.4' }
+  delete edited.range_calendar_dte_max
+  assert.deepEqual(model.serverScreenOverrides(edited, screen, fields).maximums, { absolute_delta: 0.4, calendar_dte: null, open_interest_change: -1000 })
+  assert.ok(model.validateScreenQuery({ view: 'chain', ...edited }, fields))
+})
+
+test('one-click filter choices are valid ranges of their fields and toggle both bounds (Nov 22)', () => {
+  const fields = { ...catalog, contract_filters: { ...catalog.contract_filters,
+    otm_fraction: { label: 'OTM distance', unit: 'fraction' }, open_interest: { label: 'Open interest', unit: 'contracts', minimum: 0, integer: true },
+    day_premium: { label: 'Day premium', unit: 'USD', minimum: 0 }, model_mark: { label: 'Option mark', unit: 'USD/share', minimum: 0 },
+    open_interest_change: { label: 'OI change', unit: 'contracts', integer: true }, open_interest_change_fraction: { label: 'Relative OI change', unit: 'fraction' } } }
+  const grouped = Object.values(model.optionFilterGroups).flat()
+  assert.equal(new Set(grouped).size, grouped.length)
+  for (const key of Object.keys(fields.contract_filters)) assert.ok(grouped.includes(key), key)
+  for (const [field, presets] of Object.entries(model.optionFilterPresets)) {
+    assert.ok(grouped.includes(field), field)
+    assert.equal(new Set(presets.map(item => item.label)).size, presets.length)
+    for (const preset of presets) {
+      const draft = model.togglePreset({ type: 'PUT', [`range_${field}_min`]: '7777' }, field, preset)
+      assert.equal(draft.type, 'PUT')
+      assert.ok(model.presetActive(draft, field, preset), `${field} ${preset.label}`)
+      assert.equal(presets.filter(item => model.presetActive(draft, field, item)).length, 1, `${field} ${preset.label}`)
+      const ranges = model.chainFilterRanges(model.validateScreenQuery({ view: 'chain', ...draft }, fields), fields)
+      assert.equal(ranges.length, 1); assert.equal(ranges[0].field, field)
+      const again = model.togglePreset(draft, field, preset)
+      assert.equal(again[`range_${field}_min`], undefined); assert.equal(again[`range_${field}_max`], undefined)
+    }
+  }
+  // The built-in screens' own bounds are among the choices.
+  assert.ok(model.presetActive({ range_absolute_delta_min: '0.15', range_absolute_delta_max: '0.3' }, 'absolute_delta', model.optionFilterPresets.absolute_delta[1]))
+  assert.ok(model.presetActive({ range_calendar_dte_min: '21', range_calendar_dte_max: '45' }, 'calendar_dte', model.optionFilterPresets.calendar_dte.find(item => item.label === '21-45')))
+  assert.ok(!model.presetActive({ range_calendar_dte_min: '21' }, 'calendar_dte', model.optionFilterPresets.calendar_dte.find(item => item.label === '21-45')))
 })

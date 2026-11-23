@@ -164,9 +164,31 @@ export function buildEmaSeries(
   })
 }
 
+// TP8: the pane follows the method the setup reports (`technicals.rsi_method`); absent = the simple averages, as before.
 export function buildRsiSeries(
-  data: ChartDataPoint[], period = 14,
+  data: ChartDataPoint[], period = 14, method?: string,
 ): Array<LineData<Time> | WhitespaceData<Time>> {
+  if (method === 'WILDER') {
+    // Wilder's RSI: the mean of the first `period` changes, then average = (average * (period - 1) + change) / period.
+    let averageGain = 0
+    let averageLoss = 0
+    return data.map((point, index) => {
+      if (index === 0) return { time: point.time as Time }
+      const change = point.close - data[index - 1].close
+      const gain = change > 0 ? change : 0
+      const loss = change < 0 ? -change : 0
+      if (index <= period) {
+        averageGain += gain / period
+        averageLoss += loss / period
+        if (index < period) return { time: point.time as Time }
+      } else {
+        averageGain = (averageGain * (period - 1) + gain) / period
+        averageLoss = (averageLoss * (period - 1) + loss) / period
+      }
+      const value = averageLoss === 0 ? 100 : 100 - 100 / (1 + averageGain / averageLoss)
+      return { time: point.time as Time, value: Number(value.toFixed(2)) }
+    })
+  }
   return data.map((point, index) => {
     if (index < period) return { time: point.time as Time }
     let gains = 0
@@ -275,6 +297,23 @@ export function sideOfBias(bias: string): 'LONG' | 'SHORT' | null {
   if (bias === 'Bullish') return 'LONG'
   if (bias === 'Bearish') return 'SHORT'
   return null
+}
+
+/** TP4: the line under the setup-quality grade. V2 shows the points for and against; the old rule its input count. */
+export function gradeDetail(confluence: { grade: string; count: number; rule?: string; supporting?: number; opposing?: number; reason?: string | null }, bias?: string | null): string {
+  // Nov 22 (user): the grade rates the setup in its own direction, so the line names it (an A+ short is not a good stock).
+  const side = gradeSide(bias)
+  const lead = side ? `${side} · ` : ''
+  if (confluence.rule !== 'V2' || confluence.supporting == null || confluence.opposing == null) return `${lead}${confluence.count} directional inputs`
+  if (confluence.reason === 'NO_INPUTS') return 'No directional inputs'
+  const points = `${confluence.supporting} for · ${confluence.opposing} against`
+  return confluence.reason === 'CONFLICTED' ? `Inputs conflict: ${points}` : `${lead}${points}`
+}
+
+/** The direction a setup's grade applies to: Long, Short, or nothing for a Neutral setup. */
+export function gradeSide(bias: string | null | undefined): 'Long' | 'Short' | '' {
+  const value = (bias || '').toLowerCase()
+  return value === 'bullish' ? 'Long' : value === 'bearish' ? 'Short' : ''
 }
 
 export function gradeTone(grade: string | null | undefined): string {
@@ -491,8 +530,14 @@ export const GLOSSARY: Record<string, GlossaryEntry> = {
 
 export const TIMEFRAME_TERMS = ['TF', 'EMA', 'ADX', '+DI / −DI', 'RSI', 'MACD', 'RVOL', 'CMF', 'HV20', 'Percentile', 'ATR']
 
-export const glossaryTitle = (term: string) => {
-  const entry = GLOSSARY[term]
+// TP8: when the setup reports Wilder's RSI (`technicals.rsi_method === 'WILDER'`) the RSI definition says so.
+const RSI_WILDER: GlossaryEntry = { name: 'Relative Strength Index (14)', meaning: '0-100 balance of gains and losses over 14 bars with Wilder smoothing, as charting platforms show it; above 70 overbought, below 30 oversold.' }
+
+export const glossaryEntry = (term: string, rsiMethod?: string): GlossaryEntry | undefined =>
+  term === 'RSI' && rsiMethod === 'WILDER' ? RSI_WILDER : GLOSSARY[term]
+
+export const glossaryTitle = (term: string, rsiMethod?: string) => {
+  const entry = glossaryEntry(term, rsiMethod)
   return entry ? `${entry.name}: ${entry.meaning}` : undefined
 }
 

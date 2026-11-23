@@ -149,3 +149,14 @@
 .os-builtin-extra { display: grid; gap: 3px; margin-top: 6px; font-size: 10px; color: var(--tm-muted); }
 .os-screen-purpose { margin: 0 0 8px; font-size: 12px; line-height: 1.5; color: var(--tm-ink); }
 .os-screen-purpose strong { margin-right: 6px; }
+/* Nov 22: richer filter panel: type buttons, one-click choices per filter, a count of the filters set per group. */
+.os-segment { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 1px solid var(--tm-line); border-radius: 4px; overflow: hidden; }
+.screening-workspace .os-segment button { min-height: 28px; padding: 0 6px; border: 0; border-radius: 0; background: none; font-size: 11px; color: var(--tm-muted); cursor: pointer; }
+.screening-workspace .os-segment button + button { border-left: 1px solid var(--tm-line); }
+.screening-workspace .os-segment button[aria-pressed="true"] { background: var(--tm-accent); color: #fff; font-weight: 600; }
+.os-presets { display: flex; flex-wrap: wrap; gap: 4px; }
+.screening-workspace .os-presets button { min-height: 22px; padding: 0 7px; border: 1px solid var(--tm-line); border-radius: 11px; background: none; font-size: 10px; color: var(--tm-ink); cursor: pointer; white-space: nowrap; }
+.screening-workspace .os-presets button:hover { background: var(--tm-accent-soft); }
+.screening-workspace .os-presets button[aria-pressed="true"] { border-color: var(--tm-accent); background: var(--tm-accent); color: #fff; font-weight: 600; }
+.os-group-count { display: inline-block; min-width: 16px; margin-left: 6px; padding: 0 4px; border-radius: 8px; background: var(--tm-accent); color: #fff; font-size: 10px; font-weight: 600; line-height: 16px; text-align: center; }
+.sw-field select { width: 100%; min-width: 0; }

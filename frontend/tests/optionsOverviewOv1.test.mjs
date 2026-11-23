@@ -73,6 +73,8 @@ test('heatmap: sparse cells become a strike x expiry matrix per mode, scaled at 
 test('empty and partial states say what to do instead', () => {
   assert.equal(model.unavailableText('NO_CONTRACTS_IN_SCOPE', 'NVDA', '0dte').tryScope, '7d')
   assert.match(model.unavailableText('SCOPE_EXPIRED', 'SPY', '0dte').detail, /4:00 PM ET/)
+  // G102 R80: the early-close label when the page knows the exchange close.
+  assert.match(model.unavailableText('SCOPE_EXPIRED', 'SPY', '0dte', '1:00 PM ET').detail, /stopped trading at 1:00 PM ET;/)
   assert.match(model.unavailableText('NO_CHAIN_CAPTURE', 'SPY', 'all').detail, /every 5 minutes/)
   const notes = model.qualityNotes(['LATEST_CAPTURE_NOT_COMPLETE', 'PROVIDER_IV_FALLBACK', 'VOLUME_WEIGHT_ESTIMATE',
     'INSUFFICIENT_CONTRACTS', 'INSUFFICIENT_GAMMA_CONTRACTS', 'PROVIDER_CROSS_CHECK_DIVERGES'],

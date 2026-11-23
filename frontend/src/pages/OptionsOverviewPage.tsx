@@ -5,7 +5,7 @@ import { useSearchParams } from 'react-router-dom'
 import axios from 'axios'
 import { AlertTriangle, BarChart3, CalendarRange, Database, Info, LayoutGrid, ListOrdered, Radio } from 'lucide-react'
 import { usePublishPageContext } from '../layout/pageContext'
-import { marketSessionOpen, useSessionDate } from '../layout/sessionDate'
+import { marketSessionOpen, useMarketSessionClose, useSessionDate } from '../layout/sessionDate'
 import {
   getOptionExposure,
   type OptionExposureExpiry,
@@ -21,6 +21,7 @@ import {
   cellStrength,
   CONVENTION_NOTE,
   defaultStrikeBand,
+  expiryCloseLabel,
   exposureSummary,
   formatCell,
   formatExposure,
@@ -47,6 +48,7 @@ import {
   strikeBar,
   strikeSegments,
   strikesInBand,
+  REGULAR_EXPIRY_CLOSE_LABEL,
   unavailableText,
   WEIGHT_LABELS,
   zeroDteByStrike,
@@ -269,9 +271,9 @@ type ChartRow = OptionExposureStrike & { parts: ZeroDteParts | null }
  * strike as a line (Overlay); with spot, flip and walls marked. When the scope reaches past today, each bar splits into
  * today's (0 DTE) and later expiries (Nov 18).
  */
-function StrikeChart({ rows, view, unit, spot, levels, greek, split }: {
+function StrikeChart({ rows, view, unit, spot, levels, greek, split, closeLabel = REGULAR_EXPIRY_CLOSE_LABEL }: {
   rows: ChartRow[]; view: ExposureView; unit: ExposureUnit; spot: number
-  levels: OptionExposureRead['levels']; greek: string; split: 'split' | 'no-today' | 'off'
+  levels: OptionExposureRead['levels']; greek: string; split: 'split' | 'no-today' | 'off'; closeLabel?: string
 }) {
   const [containerRef, width] = useElementWidth<HTMLDivElement>()
   const [hover, setHover] = useState<number | null>(null)
@@ -383,7 +385,7 @@ function StrikeChart({ rows, view, unit, spot, levels, greek, split }: {
                 <span className="ov-tooltip__net">Net<b>{formatExposure(hovered.call + hovered.put, unit, spot)}</b></span>
               </>
             )}
-            {hoveredParts && <span className="ov-tooltip__oi">0 DTE expires today at 4:00 PM ET; later = every later expiry in range</span>}
+            {hoveredParts && <span className="ov-tooltip__oi">0 DTE expires today at {closeLabel}; later = every later expiry in range</span>}
             <span className="ov-tooltip__oi">OI calls {formatCount(hovered.call_open_interest)} · puts {formatCount(hovered.put_open_interest)}</span>
           </div>
         )}
@@ -504,7 +506,13 @@ function SummaryLine({ data }: { data: OptionExposureRead }) {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000)
     return () => window.clearInterval(timer)
   }, [])
-  const summary = exposureSummary(data, { nowMs: now, marketOpen: marketSessionOpen({ session_date: data.session_date }, new Date(now)) })
+  // G102 R80: the exchange calendar's close of today's session (1:00 PM ET on an early-close day) ends the stale mark
+  // and names the 0 DTE expiry time; without it the regular hours and "4:00 PM ET" apply.
+  const sessionClose = useMarketSessionClose()
+  const summary = exposureSummary(data, {
+    nowMs: now, marketOpen: marketSessionOpen({ session_date: data.session_date }, new Date(now), sessionClose),
+    expiryCloseLabel: expiryCloseLabel(sessionClose, data.session_date),
+  })
   return (
     <section className={`ov-brief${summary.stale ? ' is-stale' : ''}`} aria-label={`${data.underlyer} summary`}>
       <p>{summary.tokens.map((token, index) => token.term
@@ -534,6 +542,7 @@ export default function OptionsOverviewPage() {
   const view = pick<ExposureView>(searchParams.get('view'), ['net', 'split', 'overlay'], 'net')
   const unit = pick<ExposureUnit>(searchParams.get('unit'), ['usd', 'shares'], 'usd')
   const { pinned: sessionDate } = useSessionDate()
+  const marketSessionClose = useMarketSessionClose()
   const [bandChoice, setBandChoice] = useState<number | null | undefined>(undefined)
   const [heatmapMode, setHeatmapMode] = useState<HeatmapMode>('net')
   const [showTable, setShowTable] = useState(false)
@@ -555,6 +564,7 @@ export default function OptionsOverviewPage() {
     retry: (count, error) => !(axios.isAxiosError(error) && [404, 422].includes(error.response?.status ?? 0)) && count < 2,
   })
   const data = exposure.data
+  const closeLabel = expiryCloseLabel(marketSessionClose, data?.session_date)
   if (data?.underlyers?.length) known.current = data.underlyers
   const underlyers = known.current.length ? known.current : [underlyer]
   const enabled = new Set(data?.greeks_enabled ?? ['gamma', 'delta'])
@@ -590,7 +600,7 @@ export default function OptionsOverviewPage() {
   if (exposure.isError && !data) return <div className="options-flow-page">{controls}<div className="flow-state flow-state--warning"><AlertTriangle size={20} /><div><strong>Options Overview unavailable</strong><span>{readError(exposure.error)}</span></div></div></div>
   if (!data) return null
   if (!data.available) {
-    const text = unavailableText(data.reason, data.underlyer, data.scope)
+    const text = unavailableText(data.reason, data.underlyer, data.scope, closeLabel)
     return (
       <div className="options-flow-page">
         <SummaryLine data={data} />
@@ -656,7 +666,7 @@ export default function OptionsOverviewPage() {
         aside={<div className="ov-section__tools">
           <Segmented label="Strike window" value={String(band)} onChange={value => setBandChoice(value === 'null' ? null : Number(value))}
             options={BANDS.map(item => ({ value: String(item.value), label: item.label }))} /></div>}>
-        <StrikeChart rows={strikeRows} view={view} unit={unit} spot={spot} levels={levels} greek={data.greek} split={split} />
+        <StrikeChart rows={strikeRows} view={view} unit={unit} spot={spot} levels={levels} greek={data.greek} split={split} closeLabel={closeLabel} />
         <div className="ov-chart-foot">
           <span>Levels are gamma levels on the same contracts and weight in every view: flip = where net gamma changes sign (spot moved, IVs held); walls = strikes with the most call or put gamma.</span>
           <button type="button" className="ov-link" aria-expanded={showTable} onClick={() => setShowTable(value => !value)}>{showTable ? 'Hide table' : 'Show as table'}</button>

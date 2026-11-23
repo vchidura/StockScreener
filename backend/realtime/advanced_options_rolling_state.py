@@ -58,6 +58,11 @@ class ExcludedByUnderlying:
     over_limit: tuple[str, ...] = ()
     heads_reasons: tuple[str, ...] = ()
     ticks_judged: bool = False
+    # G102 R106 degrade (Nov 22), diagnostics as the rest: how many underlyings the check judged (0 = not said), and,
+    # under REALTIME_V3_UNDERLYING_DEGRADE=RECORD only, whether the rolling check's tick step passes with the names
+    # above the limit set aside (None = not previewed).
+    underlyings: int = 0
+    degrade_preview: bool | None = None
 
     def over_limit_counts(self) -> dict[str, str]:
         """{"AMZN": "24/24"}: each underlying above the limit, contracts left out / contracts."""
@@ -521,6 +526,9 @@ class AdvancedOptionsRollingState:
     producer_binding: AdvancedOptionsRollingProducerBinding | None = None
     degraded_reason_codes: tuple[str, ...] = ()
     excluded_contracts: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # G102 R106 degrade (REALTIME_V3_UNDERLYING_DEGRADE=ON only): the names set aside for this window, each
+    # (ticker, contracts left out, contracts, ((reason, contracts), ...)). Empty for every state of today.
+    degraded_underlyings: tuple[tuple[str, int, int, tuple[tuple[str, int], ...]], ...] = ()
 
     def __post_init__(self) -> None:
         from .advanced_options_underlying_snapshot import (
@@ -634,6 +642,7 @@ class AdvancedOptionsRollingState:
             **_degraded_identity(
                 self.degraded_reason_codes,
                 self.excluded_contracts,
+                self.degraded_underlyings,
             ),
         }
 
@@ -641,9 +650,15 @@ class AdvancedOptionsRollingState:
 def _degraded_identity(
     degraded_reason_codes: tuple[str, ...],
     excluded_contracts: tuple[tuple[str, tuple[str, ...]], ...],
+    degraded_underlyings: tuple = (),
 ) -> dict[str, object]:
     """Absent from a state that left nothing out, so stored states keep their IDs."""
     return {
+        **(
+            {"degraded_underlyings": degraded_underlyings}
+            if degraded_underlyings
+            else {}
+        ),
         **(
             {"degraded_reason_codes": degraded_reason_codes}
             if degraded_reason_codes
@@ -678,6 +693,7 @@ def build_advanced_options_rolling_state(
     producer_binding: AdvancedOptionsRollingProducerBinding | None = None,
     degraded_reason_codes: tuple[str, ...] = (),
     excluded_contracts: tuple[tuple[str, tuple[str, ...]], ...] = (),
+    degraded_underlyings: tuple[tuple[str, int, int, tuple[tuple[str, int], ...]], ...] = (),
 ) -> AdvancedOptionsRollingState:
     if (
         iv_surface is not None
@@ -727,7 +743,7 @@ def build_advanced_options_rolling_state(
             if producer_binding is None
             else {"producer_binding": producer_binding}
         ),
-        **_degraded_identity(degraded_reason_codes, excluded_contracts),
+        **_degraded_identity(degraded_reason_codes, excluded_contracts, degraded_underlyings),
     }
     digest = canonical_sha256(identity)
     return AdvancedOptionsRollingState(
@@ -753,6 +769,7 @@ def build_advanced_options_rolling_state(
         producer_binding=producer_binding,
         degraded_reason_codes=degraded_reason_codes,
         excluded_contracts=excluded_contracts,
+        degraded_underlyings=degraded_underlyings,
     )
 
 

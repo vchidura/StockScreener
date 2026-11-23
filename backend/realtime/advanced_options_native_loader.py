@@ -1243,6 +1243,29 @@ def _o3_judged_instrument_ids(cursor, plan: AdvancedOptionsNativeInputPlan) -> t
     return tuple(sorted({leg.instrument_id for package in packages for leg in package.legs}))
 
 
+def _degraded_underlying_instrument_ids(plan) -> frozenset:
+    """G102 R106 degrade: the selected contracts of the names this window set aside (the rolling state's
+    `degraded_underlyings` and the names the window's mark check noted), limited to contracts the window left unmarked.
+    Empty unless REALTIME_V3_UNDERLYING_DEGRADE=ON set a name aside for this window. Never raises."""
+    try:
+        from .advanced_options_underlying_degrade import degraded_names, window_unavailable_underlyers
+
+        names = {
+            *degraded_names(plan.rolling_state),
+            *window_unavailable_underlyers(plan.control_plane.cohort_id, plan.cutoff),
+        }
+        if not names:
+            return frozenset()
+        unmarked = {int(value) for value in plan.unmarked_instrument_ids}
+        return frozenset(
+            int(row.instrument_id)
+            for row in plan.enrollment.activity_selection.contracts
+            if str(row.underlyer) in names and int(row.instrument_id) in unmarked
+        )
+    except Exception:  # noqa: BLE001 - not proven degraded: the lane judges every contract as today
+        return frozenset()
+
+
 def _load_o3(
     cursor,
     plan: AdvancedOptionsNativeInputPlan,
@@ -1268,6 +1291,20 @@ def _load_o3(
     latest_marks = {}
     for row in mark_rows:
         latest_marks.setdefault(int(row["instrument_id"]), row)
+    # G102 R106 degrade (REALTIME_V3_UNDERLYING_DEGRADE=ON only; empty for every other window): the contracts of a name
+    # this window set aside have no mark of this window. They are not judged here, so neither a missing mark nor an
+    # older session's stored mark of such a contract can block the lane or raise below; the accepted inputs with such
+    # a leg are dropped further down as unmarked, as today.
+    degraded_instrument_ids = _degraded_underlying_instrument_ids(plan)
+    if degraded_instrument_ids:
+        instrument_ids = tuple(
+            value for value in instrument_ids
+            if value not in degraded_instrument_ids
+        )
+        latest_marks = {
+            key: value for key, value in latest_marks.items()
+            if key not in degraded_instrument_ids
+        }
     if set(latest_marks) != set(instrument_ids):
         reasons = ("CANONICAL_MARKS_UNAVAILABLE",)
         evidence.append(_evidence(
@@ -1847,6 +1884,12 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
     # G106 DQ1b: the spot's market time from the window's own rolling state (no read); OFF computes nothing.
     spot_times = ({} if setup_mode is OSSetupRevalidationMode.OFF
                   else spot_times_from_rolling_state(getattr(plan, "rolling_state", None)))
+    # G106 DQ2 / DQ3: REALTIME_V3_OS_EXPRESSION_CATALOG (OFF / RECORD; record only).
+    from .advanced_options_os_expression_record import (
+        OSExpressionCatalogMode, expression_catalog_lane, os_expression_catalog_mode,
+    )
+
+    catalog_mode = os_expression_catalog_mode()
     reason = None
     signals, prints, vertical = {}, (), None
     setup_bars = {}
@@ -1935,8 +1978,14 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         if checks:  # G106 DQ1 RECORD / ON: the setup block on each outcome (record only, never compared)
             outcomes = tuple(with_setup(row, checks.get(row.signal.signal_id),
                                         evaluated=row.signal.signal_id not in invalid) for row in outcomes)
+        # G106 DQ2 / DQ3: REALTIME_V3_OS_EXPRESSION_CATALOG=RECORD: the chain arm and the v2 ranking beside the lane's
+        # outcomes (one cached read per window; record only). OFF: nothing read.
+        catalog_document = None
+        if catalog_mode is OSExpressionCatalogMode.RECORD and live:
+            catalog_document = expression_catalog_lane(cursor, plan, detector.value, live, outcomes, vertical)
         record = OSParticipationLaneRecord(detector.value, mode, policy, plan.cutoff, outcomes=outcomes,
-                                           refill_mode=refill_mode, setup_mode=setup_mode.value)
+                                           refill_mode=refill_mode, setup_mode=setup_mode.value,
+                                           expression_catalog=catalog_document)
         if mode is not OSParticipationMode.ON:
             result.append((replace(lane, record=record), identity))
             continue
@@ -2032,6 +2081,11 @@ def assemble_advanced_options_native_inputs_cursor(
 
     o1 = attach_o1_direction_gate_inputs(cursor, plan, o1)
     o1_identity = o1_direction_gate_identity(o1, o1_identity)
+    # G106 SP7 / O1 review F1 (Nov 21): REALTIME_V3_O1_ACTIVITY_OBSERVATION (OFF / RECORD: the identity as it is). ON:
+    # the policy hash joins the O1 input identity (it decides selection). An invalid value raises.
+    from .advanced_options_o1_activity_observation import o1_activity_observation_identity
+
+    o1_identity = o1_activity_observation_identity(o1_identity)
     # G106 AL5: REALTIME_V3_OS_PARTICIPATION (OFF = today: nothing captured, nothing read). Invalid value: raises.
     os_mode = os_participation_mode()
     os_captured = (

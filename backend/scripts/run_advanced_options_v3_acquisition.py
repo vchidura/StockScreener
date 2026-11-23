@@ -24,6 +24,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from realtime.advanced_options_acquisition_runtime import (  # noqa: E402
     LOCAL_BACKOFF_SETTING,
+    UNIQUE_ATTEMPT_IDS_SETTING,
     acquisition_binding_from_payload,
     acquisition_binding_payload,
     acquisition_health,
@@ -31,6 +32,7 @@ from realtime.advanced_options_acquisition_runtime import (  # noqa: E402
     local_backoff_enabled,
     local_failure_backoff_seconds,
     run_acquisition,
+    unique_attempt_ids_enabled,
 )
 from realtime.advanced_realtime_fencing import (  # noqa: E402
     DurableLeaseUnavailable,
@@ -446,10 +448,24 @@ def announce_local_backoff(environ=None) -> bool:
     return enabled
 
 
+def announce_unique_attempt_ids(environ=None) -> bool:
+    """G102 R100c unique attempt ids: check REALTIME_V3_ACQUISITION_UNIQUE_ATTEMPT_IDS when the process starts (an
+    invalid value raises here, before any session); one setting line only when the key is set (unset stays silent)."""
+    environment = os.environ if environ is None else environ
+    enabled = unique_attempt_ids_enabled(environment)
+    if (environment.get(UNIQUE_ATTEMPT_IDS_SETTING) or "").strip():
+        print("ACQUISITION_UNIQUE_ATTEMPT_IDS_SETTING " + json.dumps({
+            "setting": UNIQUE_ATTEMPT_IDS_SETTING,
+            "mode": "ON" if enabled else "OFF",
+        }, sort_keys=True), file=sys.stderr, flush=True)
+    return enabled
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
     if args.command == "run":
         announce_local_backoff()
+        announce_unique_attempt_ids()
     if args.command == "prepare":
         authority_document = _read(args.pre_session_authority)
         authority = session_acquisition_authorization_from_payload(

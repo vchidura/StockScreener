@@ -65,6 +65,149 @@
       "descending": true,
       "caps": {"per_underlying": 3, "total": 20},
       "source": "ADVANCED_OPTIONS_FLOW_POLICY.md: Reviewed Universe Tiers, DTE Lanes, Opening And Volume/OI Overlay, Candidate Caps"
+    },
+    {
+      "schema_version": "options-screen-v1",
+      "id": "o1-activity-observation",
+      "version": 1,
+      "name": "O1 activity: volume at least 3x open interest",
+      "summary": "Calls and puts trading at least 3 times their prior open interest, with at least 100 open interest, 500 contracts traded and 1 day to expiry: the O1 detector's own rule over the whole chain. Direction: none. A call or a put passing this rule is not a bullish or bearish signal. Activity information only, not a trade recommendation.",
+      "rule": {"all": [
+        {"field": "open_interest", "op": ">=", "value": 100},
+        {"field": "day_volume", "op": ">=", "value": 500},
+        {"field": "volume_open_interest_ratio", "op": ">=", "value": 3},
+        {"field": "calendar_dte", "op": ">=", "value": 1}
+      ]},
+      "sort": "volume_open_interest_ratio",
+      "descending": true,
+      "caps": {"per_underlying": 5, "total": 40},
+      "source": "The O1 detector's trigger rule, applied to every contract of the chain instead of the watched ones"
+    },
+    {
+      "schema_version": "options-screen-v1",
+      "id": "uscan-unusual-activity",
+      "version": 1,
+      "name": "U-SCAN: unusual activity, calls and puts",
+      "summary": "Calls and puts expiring after today that trade at least 3 times their prior open interest (500 or more), with tier-sized volume and premium, largest day premium first. An observation of activity: it does not show buying, selling, opening flow or direction. Activity information only, not a trade recommendation.",
+      "rule": {"all": [
+        {"field": "open_interest", "op": ">=", "value": 500},
+        {"field": "volume_open_interest_ratio", "op": ">=", "value": 3},
+        {"field": "calendar_dte", "op": ">=", "value": 1},
+        {"field": "day_volume", "op": ">=", "parameter": "minimum_day_volume"},
+        {"field": "day_premium", "op": ">=", "parameter": "minimum_day_premium"}
+      ]},
+      "parameters": {
+        "underlying_tiers": {
+          "SPY": "ETF", "QQQ": "ETF", "IWM": "ETF",
+          "AAPL": "CORE_MEGA_CAP", "AMZN": "CORE_MEGA_CAP", "MSFT": "CORE_MEGA_CAP",
+          "AMD": "CORE_MEGA_CAP", "AVGO": "CORE_MEGA_CAP", "COIN": "CORE_MEGA_CAP", "GOOGL": "CORE_MEGA_CAP",
+          "MSTR": "CORE_MEGA_CAP", "MU": "CORE_MEGA_CAP", "PLTR": "CORE_MEGA_CAP",
+          "NFLX": "HIGH_BETA_HIGH_PREMIUM", "NVDA": "HIGH_BETA_HIGH_PREMIUM", "TSLA": "HIGH_BETA_HIGH_PREMIUM"
+        },
+        "values": {
+          "ETF": {"minimum_day_volume": 5000, "minimum_day_premium": 1000000},
+          "CORE_MEGA_CAP": {"minimum_day_volume": 1500, "minimum_day_premium": 500000},
+          "HIGH_BETA_HIGH_PREMIUM": {"minimum_day_volume": 750, "minimum_day_premium": 500000}
+        },
+        "untiered": "EXCLUDE"
+      },
+      "sort": "day_premium",
+      "descending": true,
+      "caps": {"per_underlying": 3, "total": 20},
+      "source": "The U-SCAN observation lane's rule and caps (realtime/advanced_options_uscan.py) with the Unusual-activity tier minimums"
+    },
+    {
+      "schema_version": "options-screen-v1",
+      "id": "uscan-zero-dte",
+      "version": 1,
+      "name": "U-SCAN: unusual activity expiring today",
+      "summary": "Calls and puts expiring today (0 DTE) that trade at least 3 times their prior open interest (500 or more), with tier-sized volume and premium, largest day premium first. An observation of activity: it does not show buying, selling, opening flow or direction. Activity information only, not a trade recommendation.",
+      "rule": {"all": [
+        {"field": "open_interest", "op": ">=", "value": 500},
+        {"field": "volume_open_interest_ratio", "op": ">=", "value": 3},
+        {"field": "calendar_dte", "op": "<=", "value": 0},
+        {"field": "day_volume", "op": ">=", "parameter": "minimum_day_volume"},
+        {"field": "day_premium", "op": ">=", "parameter": "minimum_day_premium"}
+      ]},
+      "parameters": {
+        "underlying_tiers": {
+          "SPY": "ETF", "QQQ": "ETF", "IWM": "ETF",
+          "AAPL": "CORE_MEGA_CAP", "AMZN": "CORE_MEGA_CAP", "MSFT": "CORE_MEGA_CAP",
+          "AMD": "CORE_MEGA_CAP", "AVGO": "CORE_MEGA_CAP", "COIN": "CORE_MEGA_CAP", "GOOGL": "CORE_MEGA_CAP",
+          "MSTR": "CORE_MEGA_CAP", "MU": "CORE_MEGA_CAP", "PLTR": "CORE_MEGA_CAP",
+          "NFLX": "HIGH_BETA_HIGH_PREMIUM", "NVDA": "HIGH_BETA_HIGH_PREMIUM", "TSLA": "HIGH_BETA_HIGH_PREMIUM"
+        },
+        "values": {
+          "ETF": {"minimum_day_volume": 5000, "minimum_day_premium": 1000000},
+          "CORE_MEGA_CAP": {"minimum_day_volume": 1500, "minimum_day_premium": 500000},
+          "HIGH_BETA_HIGH_PREMIUM": {"minimum_day_volume": 750, "minimum_day_premium": 500000}
+        },
+        "untiered": "EXCLUDE"
+      },
+      "sort": "day_premium",
+      "descending": true,
+      "caps": {"per_underlying": 2, "total": 5},
+      "source": "The U-SCAN observation lane's 0 DTE list (realtime/advanced_options_uscan.py) with the Unusual-activity tier minimums"
+    },
+    {
+      "schema_version": "options-screen-v1",
+      "id": "income-cash-secured-put-candidates",
+      "version": 1,
+      "name": "Income: cash-secured put candidates",
+      "summary": "Out-of-the-money puts with an absolute delta of 0.15 to 0.30, 21 to 45 days to expiry and at least 500 open interest, highest implied volatility first. Single-contract candidates shaped like a cash-secured put; no support level, IV-rank or assignment analysis is applied. Candidate information only, not a trade recommendation.",
+      "contract_type": "PUT",
+      "rule": {"all": [
+        {"field": "absolute_delta", "op": ">=", "value": 0.15},
+        {"field": "absolute_delta", "op": "<=", "value": 0.30},
+        {"field": "calendar_dte", "op": ">=", "value": 21},
+        {"field": "calendar_dte", "op": "<=", "value": 45},
+        {"field": "open_interest", "op": ">=", "value": 500},
+        {"field": "otm_fraction", "op": ">=", "value": 0}
+      ]},
+      "sort": "local_iv",
+      "descending": true,
+      "caps": {"per_underlying": 3, "total": 30},
+      "source": "Candidate shape only: delta, expiry, open interest and out-of-the-money distance of single contracts"
+    },
+    {
+      "schema_version": "options-screen-v1",
+      "id": "credit-spread-short-put-candidates",
+      "version": 1,
+      "name": "Credit spread: short put candidates",
+      "summary": "Out-of-the-money puts with an absolute delta of 0.15 to 0.30, 7 to 45 days to expiry and at least 500 open interest, most traded first. Candidate SHORT legs for a credit spread or iron condor; the screener does not build or price the spread (no long leg, net credit, maximum loss or breakeven). Candidate information only, not a trade recommendation.",
+      "contract_type": "PUT",
+      "rule": {"all": [
+        {"field": "absolute_delta", "op": ">=", "value": 0.15},
+        {"field": "absolute_delta", "op": "<=", "value": 0.30},
+        {"field": "calendar_dte", "op": ">=", "value": 7},
+        {"field": "calendar_dte", "op": "<=", "value": 45},
+        {"field": "open_interest", "op": ">=", "value": 500},
+        {"field": "otm_fraction", "op": ">=", "value": 0}
+      ]},
+      "sort": "day_volume",
+      "descending": true,
+      "caps": {"per_underlying": 3, "total": 30},
+      "source": "Candidate shape only: delta, expiry, open interest and out-of-the-money distance of single contracts"
+    },
+    {
+      "schema_version": "options-screen-v1",
+      "id": "credit-spread-short-call-candidates",
+      "version": 1,
+      "name": "Credit spread: short call candidates",
+      "summary": "Out-of-the-money calls with an absolute delta of 0.15 to 0.30, 7 to 45 days to expiry and at least 500 open interest, most traded first. Candidate SHORT legs for a credit spread or iron condor; the screener does not build or price the spread (no long leg, net credit, maximum loss or breakeven). Candidate information only, not a trade recommendation.",
+      "contract_type": "CALL",
+      "rule": {"all": [
+        {"field": "absolute_delta", "op": ">=", "value": 0.15},
+        {"field": "absolute_delta", "op": "<=", "value": 0.30},
+        {"field": "calendar_dte", "op": ">=", "value": 7},
+        {"field": "calendar_dte", "op": "<=", "value": 45},
+        {"field": "open_interest", "op": ">=", "value": 500},
+        {"field": "otm_fraction", "op": ">=", "value": 0}
+      ]},
+      "sort": "day_volume",
+      "descending": true,
+      "caps": {"per_underlying": 3, "total": 30},
+      "source": "Candidate shape only: delta, expiry, open interest and out-of-the-money distance of single contracts"
     }
   ]
 }

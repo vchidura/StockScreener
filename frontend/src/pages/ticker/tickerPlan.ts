@@ -138,8 +138,13 @@ export function evaluatePlan(
     {
       label: 'Signal confluence',
       pass: /^[AB]/.test(setup.confluence.grade),
-      detail: `Grade ${setup.confluence.grade} · ${setup.confluence.count} signals`,
-      reason: `confluence is only grade ${setup.confluence.grade} on ${setup.confluence.count} signals`,
+      // TP4: under grade rule V2 the check names the points for and against instead of a signal count.
+      detail: setup.confluence.rule === 'V2' && setup.confluence.supporting != null && setup.confluence.opposing != null
+        ? `Grade ${setup.confluence.grade} ${plan.side === 'LONG' ? 'long' : 'short'} · ${setup.confluence.supporting} for, ${setup.confluence.opposing} against`
+        : `Grade ${setup.confluence.grade} ${plan.side === 'LONG' ? 'long' : 'short'} · ${setup.confluence.count} signals`,
+      reason: setup.confluence.rule === 'V2' && setup.confluence.supporting != null && setup.confluence.opposing != null
+        ? `confluence is only grade ${setup.confluence.grade}: ${setup.confluence.supporting} points for, ${setup.confluence.opposing} against`
+        : `confluence is only grade ${setup.confluence.grade} on ${setup.confluence.count} signals`,
     },
     {
       label: 'Entry still valid',

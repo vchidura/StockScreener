@@ -47,6 +47,17 @@ from .advanced_options_o3_inputs import (
     o3_inputs_enabled,
     select_o3_candidates,
 )
+from .advanced_options_o3_geometry import (
+    O3_GEOMETRY_POLICY,
+    O3GeometryMode,
+    O3GeometryPolicy,
+    emit_geometry_line,
+    geometry_document,
+    geometry_failed_document,
+    geometry_walk,
+    o3_geometry_mode_or_off,
+)
+from .advanced_options_o3_geometry import SAVEPOINT_NAME as GEOMETRY_SAVEPOINT_NAME
 from .advanced_options_o3_refill import (
     O3_REFILL_POLICY,
     SAVEPOINT_NAME,
@@ -375,6 +386,7 @@ class O3InputBuild:
     outcomes: tuple[O3UnderlyingOutcome, ...] = ()
     stock_instruments: tuple[tuple[str, int], ...] = ()
     refill: dict | None = None  # G106 O3 refill: the O3_REFILL_RECORD document (None when OFF)
+    geometry: dict | None = None  # G106 DQ5: the O3_GEOMETRY_RECORD document (None when OFF)
 
 
 def assemble_o3_inputs(
@@ -399,6 +411,9 @@ def assemble_o3_inputs(
     refill_policy: O3RefillPolicy = O3_REFILL_POLICY,
     refill_guard: Callable[[], object] | None = None,
     clock: Callable[[], float] | None = None,
+    geometry_mode: O3GeometryMode = O3GeometryMode.OFF,
+    geometry_policy: O3GeometryPolicy = O3_GEOMETRY_POLICY,
+    geometry_guard: Callable[[], object] | None = None,
 ) -> O3InputBuild:
     """Design steps 1-5 without the database: every credit vertical that O3 accepts at this cutoff, or why not.
 
@@ -409,7 +424,11 @@ def assemble_o3_inputs(
 
     G106 O3 refill (`advanced_options_o3_refill`): OFF is today. RECORD runs today's pass unchanged, then the refill
     walk inside `refill_guard()` (the caller's savepoint), never raising, and returns its document in `refill`. ON
-    takes the records from the walk."""
+    takes the records from the walk.
+
+    G106 DQ5 geometry (`advanced_options_o3_geometry`): OFF is today. RECORD runs after today's pass and the refill,
+    inside `geometry_guard()` (the caller's savepoint), never raising, and returns its document in `geometry`; it
+    changes no record, count or write."""
     from options.credit_detection import assess_o3_credit
     from options.detector_collection import bind_direct_structural_levels
     from options.dual_origin import assess_options_credit_canonical_trend
@@ -547,10 +566,11 @@ def assemble_o3_inputs(
 
     today_outcomes: dict[str, O3InputRecord | tuple[str, ...]] = {}
     funnel = lane_funnel_recording()  # G106 FU1: REALTIME_V3_LANE_FUNNEL=RECORD keeps each vertical's outcome too
+    geometry_on = geometry_mode is O3GeometryMode.RECORD  # G106 DQ5: reuses today's outcomes, never re-judges them
     if refill_mode is not O3RefillMode.ON:
         for vertical in candidates:
             outcome = evaluate(vertical)
-            if refill_mode is O3RefillMode.RECORD or funnel:
+            if refill_mode is O3RefillMode.RECORD or funnel or geometry_on:
                 today_outcomes[vertical.identity_sha256] = outcome
             if isinstance(outcome, tuple):
                 for reason in outcome:
@@ -559,6 +579,7 @@ def assemble_o3_inputs(
             records.append(outcome)
             confirmed[vertical.underlying] += 1
     refill = None
+    walk = None
     candidates_considered = len(candidates)
     if refill_mode is not O3RefillMode.OFF:
         clock = clock or _monotonic
@@ -601,6 +622,97 @@ def assemble_o3_inputs(
             except Exception as error:  # noqa: BLE001 - the line never fails the records
                 refill = refill_failed_document(error, mode=refill_mode, policy=refill_policy,
                                                 session_date=session_date, cutoff=cutoff, seconds=0.0)
+    geometry = None
+    if geometry_on:
+        # G106 DQ5: geometry first, RECORD only. Nothing of this pass reaches today's records, counts or writes (it
+        # runs after them; its cache entries are never read again); any failure is the line's reason.
+        geometry_clock = clock or _monotonic
+        geometry_started = geometry_clock()
+
+        screens: dict[tuple[int, int], tuple[str, Decimal | None]] = {}  # (source, direction): one screen each
+        invalidations: dict[tuple[str, datetime | None, int], Decimal | str] = {}
+
+        def geometry_screen(vertical: CreditVertical) -> tuple[str, Decimal | None]:
+            """Direction, then invalidation, by evaluate's own rules and caches: the leg source evaluate would pick,
+            its canonical trend decision for the vertical's direction, and today's invalidation rule on the levels of
+            that source's 30m window (computed only for a confirmed direction)."""
+            triggers = [
+                source
+                for leg in (vertical.short, vertical.long)
+                for source in sources_by_contract.get(leg.contract_id, ())
+                if source.open_interest and source.day_volume is not None and source.market_time <= cutoff
+            ]
+            if not triggers:
+                return "NO_ACTIVITY_SOURCE", None
+            activity = max(triggers, key=lambda row: (Decimal(row.day_volume) / Decimal(row.open_interest),
+                                                        row.market_time, -int(row.contract_id)))
+            screen_key = (id(activity), vertical.direction)
+            if screen_key not in screens:
+                screens[screen_key] = screen_source(vertical.underlying, vertical.direction, activity)
+            return screens[screen_key]
+
+        def screen_source(underlying: str, direction: int, activity) -> tuple[str, Decimal | None]:
+            required_window = latest_completed_30m_window(min(cutoff, activity.market_time))
+            key = (underlying, required_window)
+            if key not in stock_cache:
+                stock_cache[key] = stock_evidence(underlying, required_window)
+            decision = assess_options_credit_canonical_trend(
+                activity, stock_cache[key], direction=direction, market_cutoff=cutoff, decision_at=decision_at,
+            )
+            if decision.disposition != "CONFIRMED":
+                return "DIRECTION_NOT_CONFIRMED", None
+            if key not in levels_cache:
+                levels_cache[key] = structural_levels(underlying, stock_cache[key])
+            if levels_cache[key] is None:
+                return "STRUCTURAL_LEVELS_UNAVAILABLE", None
+            invalidation_key = (underlying, required_window, direction)
+            if invalidation_key not in invalidations:
+                levels, security = levels_cache[key]
+                try:
+                    technical = bind_direct_structural_levels(
+                        levels, security=security, direction=direction, spot=spot_by_underlying[underlying][0],
+                        received_at=decision_at, valid_until=max(session_close, decision_at + timedelta(seconds=1)),
+                    )
+                    invalidations[invalidation_key] = next(
+                        level.price for level in technical.levels if level.role == "INVALIDATION")
+                except (ValueError, TypeError, ArithmeticError, StopIteration):
+                    invalidations[invalidation_key] = "INVALIDATION_UNAVAILABLE"
+            invalidation = invalidations[invalidation_key]
+            return ("INVALIDATION_UNAVAILABLE", None) if isinstance(invalidation, str) else ("OK", invalidation)
+
+        try:
+            known = dict(today_outcomes)
+            for entry in () if walk is None else walk.underlyings:
+                known.update((row.identity_sha256, reasons) for _position, row, reasons in entry.failed)
+                known.update((row.identity_sha256, record) for _position, row, record in entry.confirmed)
+            todays: dict[str, list[str]] = {}
+            for record in records:
+                todays.setdefault(record.parts.candidate.underlyer, []).append(
+                    str(record.parts.candidate.primary_evidence["vertical_identity_sha256"]))
+            unbounded = replace(policy, maximum_candidates_per_underlying=10 ** 6)
+            old_lists = {
+                underlying: select_o3_candidates(
+                    tuple(row for row in contracts if row.underlying == underlying), quotes,
+                    session_date=session_date, cutoff=cutoff, spot_by_underlying=spots_only, policy=unbounded,
+                ).candidates
+                for underlying in sorted({row.underlying for row in contracts})
+            }
+            activity_ids = frozenset(
+                int(source.contract_id) for source in activity_sources
+                if source.open_interest and source.day_volume is not None and source.market_time <= cutoff
+            )
+            with (geometry_guard or nullcontext)():
+                geometry_result = geometry_walk(
+                    contracts=contracts, quotes=quotes, spots=spots_only, session_date=session_date, cutoff=cutoff,
+                    input_policy=policy, activity_contract_ids=activity_ids, old_lists=old_lists,
+                    screen=geometry_screen, evaluate=evaluate, known=known, today=todays,
+                    policy=geometry_policy, clock=geometry_clock,
+                )
+            geometry = geometry_document(geometry_result, policy=geometry_policy, session_date=session_date,
+                                         cutoff=cutoff, seconds=geometry_clock() - geometry_started)
+        except Exception as error:  # noqa: BLE001 - RECORD never fails the producer
+            geometry = geometry_failed_document(error, policy=geometry_policy, session_date=session_date,
+                                                cutoff=cutoff, seconds=geometry_clock() - geometry_started)
     for counts in by_underlying.values():
         rejections.update(counts)
     outcomes = tuple(
@@ -613,7 +725,7 @@ def assemble_o3_inputs(
                          rejections=rejections, considered=candidates_considered, records=records,
                          refill_mode=refill_mode, refill=refill)
     return O3InputBuild(tuple(records), tuple(sorted(rejections.items())), candidates_considered, outcomes,
-                        refill=refill)
+                        refill=refill, geometry=geometry)
 
 
 # --- database -------------------------------------------------------------------------------------------------------
@@ -936,7 +1048,8 @@ def refill_savepoint(cursor, name: str = SAVEPOINT_NAME):
 
 
 def build_o3_inputs_cursor(cursor, plan, *, decision_at: datetime,
-                           refill_mode: O3RefillMode = O3RefillMode.OFF) -> O3InputBuild:
+                           refill_mode: O3RefillMode = O3RefillMode.OFF,
+                           geometry_mode: O3GeometryMode = O3GeometryMode.OFF) -> O3InputBuild:
     """Read everything one window's O3 inputs need (read-only) and assemble them."""
     from equity.domain import BarSourceKind  # noqa: F401  (import check: bar conversion below needs equity)
     from equity.materialization import materialize_equity_evidence
@@ -1010,6 +1123,11 @@ def build_o3_inputs_cursor(cursor, plan, *, decision_at: datetime,
         session_close=session_close, batch_id=plan.source_flow.source_flow_id,
         refill_mode=refill_mode,
         refill_guard=(lambda: refill_savepoint(cursor)) if refill_mode is O3RefillMode.RECORD else None,
+        # G106 DQ5: RECORD only; its reads run in their own savepoint (a failed read never aborts today's writes)
+        **({} if geometry_mode is O3GeometryMode.OFF else {
+            "geometry_mode": geometry_mode,
+            "geometry_guard": lambda: refill_savepoint(cursor, GEOMETRY_SAVEPOINT_NAME),
+        }),
     )
     return replace(build, stock_instruments=stock_instruments)
 
@@ -1027,19 +1145,25 @@ def produce_o3_inputs(provider, plan, *, role: str, write: bool = True) -> O3Pro
     started = clock.monotonic()
     refill_mode = o3_refill_mode_or_off()  # G106 O3 refill: OFF unless REALTIME_V3_O3_REFILL is RECORD or ON
     refill_line = False
+    geometry_mode = o3_geometry_mode_or_off()  # G106 DQ5: OFF unless REALTIME_V3_O3_GEOMETRY is RECORD
+    geometry_line = False
     try:
         decision_at = o3_decision_time(plan)
         with provider.transaction(role, read_only=not write, isolation_level="REPEATABLE READ") as unit:
             from psycopg2.extras import RealDictCursor
 
             with unit.connection.cursor(cursor_factory=RealDictCursor) as cursor:
-                build = (build_o3_inputs_cursor(cursor, plan, decision_at=decision_at)
-                         if refill_mode is O3RefillMode.OFF
-                         else build_o3_inputs_cursor(cursor, plan, decision_at=decision_at, refill_mode=refill_mode))
+                modes = {} if refill_mode is O3RefillMode.OFF else {"refill_mode": refill_mode}
+                if geometry_mode is not O3GeometryMode.OFF:
+                    modes["geometry_mode"] = geometry_mode
+                build = build_o3_inputs_cursor(cursor, plan, decision_at=decision_at, **modes)
                 built = clock.monotonic()
                 if getattr(build, "refill", None) is not None:
                     emit_refill_line(build.refill)
                     refill_line = True
+                if getattr(build, "geometry", None) is not None:
+                    emit_geometry_line(build.geometry)
+                    geometry_line = True
                 written = existing = no_input = 0
                 if write:
                     detector_sha256 = ensure_o3_input_detector_version_cursor(cursor)
@@ -1077,6 +1201,14 @@ def produce_o3_inputs(provider, plan, *, role: str, write: bool = True) -> O3Pro
                 emit_refill_line(refill_failed_document(
                     reason, mode=refill_mode, policy=O3_REFILL_POLICY, session_date=None,
                     cutoff=getattr(plan, "cutoff", None), seconds=clock.monotonic() - started))
+            except Exception:  # noqa: BLE001 - never raises
+                pass
+        if geometry_mode is not O3GeometryMode.OFF and not geometry_line:
+            # G106 DQ5: one geometry line per run: the producer failed before the geometry could run.
+            try:
+                emit_geometry_line(geometry_failed_document(
+                    reason, policy=O3_GEOMETRY_POLICY, session_date=None, cutoff=getattr(plan, "cutoff", None),
+                    seconds=clock.monotonic() - started))
             except Exception:  # noqa: BLE001 - never raises
                 pass
     print(result.log_line(), file=sys.stderr, flush=True)

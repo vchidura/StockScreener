@@ -39,6 +39,28 @@ test('the Market data stamp has one format, whether the value is a session date 
   assert.equal(marketSessionOpen({ session_date: '2026-11-11' }, new Date('2026-11-12T15:00:00Z')), false)
   assert.equal(marketSessionOpen({ session_date: '2026-11-13' }, new Date('2026-11-14T15:00:00Z')), false)  // Saturday
   assert.equal(marketSessionOpen(null, new Date('2026-11-12T15:00:00Z')), false)
+
+  // G102 R80: the API's exchange close ends the session on an early-close day (Nov 27 2026, 1:00 PM ET = 18:00 UTC).
+  const early = { session_date: '2026-11-27' }
+  const earlyClose = '2026-11-27T18:00:00+00:00'
+  assert.equal(marketSessionOpen(early, new Date('2026-11-27T17:59:00Z'), earlyClose), true)
+  assert.equal(marketSessionOpen(early, new Date('2026-11-27T18:00:00Z'), earlyClose), false)
+  assert.equal(marketSessionOpen(early, new Date('2026-11-27T19:30:00Z'), earlyClose), false)
+  assert.equal(marketSessionOpen(early, new Date('2026-11-27T14:29:00Z'), earlyClose), false)
+  // Without the API value (not loaded, failed, not a trading day) the regular hours apply, as before.
+  for (const absent of [undefined, null, '', 'not a time']) {
+    assert.equal(marketSessionOpen(early, new Date('2026-11-27T19:30:00Z'), absent), true)
+    assert.equal(marketSessionOpen(early, new Date('2026-11-27T21:00:00Z'), absent), false)
+  }
+  // Another day's close (a cached value) is ignored; a regular day's own close changes nothing.
+  assert.equal(marketSessionOpen(today, new Date('2026-11-12T20:59:00Z'), earlyClose), true)
+  assert.equal(marketSessionOpen(today, new Date('2026-11-12T20:59:00Z'), '2026-11-11T21:00:00+00:00'), true)
+  for (const minute of ['14:29', '14:30', '18:30', '20:59', '21:00']) {
+    const now = new Date(`2026-11-12T${minute}:00Z`)
+    assert.equal(marketSessionOpen(today, now, '2026-11-12T21:00:00+00:00'), marketSessionOpen(today, now))
+  }
+  // The close can only shorten the regular hours.
+  assert.equal(marketSessionOpen(today, new Date('2026-11-12T21:30:00Z'), '2026-11-12T22:00:00+00:00'), false)
 })
 
 test('the header shows one market panel and no page-specific status items', () => {
@@ -52,7 +74,8 @@ test('the header shows one market panel and no page-specific status items', () =
   assert.match(panel, /const stamp = realtimeOnly \? publication\?\.cutoff \?\? null : dataAsOf/)
   assert.match(panel, /\{stamp \? formatMarketStamp\(stamp\) : '—'\}/)
   assert.match(panel, /<dt>Mode<\/dt>/)
-  assert.match(panel, /const open = realtimeOnly && marketSessionOpen\(publication\)/)
+  assert.match(panel, /const sessionClose = useMarketSessionClose\(realtimeOnly\)/)
+  assert.match(panel, /const open = realtimeOnly && marketSessionOpen\(publication, new Date\(\), sessionClose\)/)
   assert.match(panel, /const closed = historical \|\| \(realtimeOnly && !open\)/)
   assert.match(panel, /context\.mode \?\? \(closed \? 'Session close' : realtimeOnly \? 'Real-Time' : 'Research'\)/)
   // A date in the address that is the newest session is not a past session.

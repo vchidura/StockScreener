@@ -42,6 +42,8 @@ export const chainColumns: OptionsColumn[] = [
   { key: 'local_rho_per_rate_point', label: 'Rho / rate point', group: 'Greeks & volatility', hiddenByDefault: true, tip: 'USD per share per interest-rate percentage point.' },
   { key: 'volume_open_interest_ratio', label: 'Volume / OI', group: 'Price & activity', hiddenByDefault: true, tip: 'Unavailable when snapshot open interest is zero or missing.' },
   { key: 'day_premium', label: 'Day premium', group: 'Price & activity', hiddenByDefault: true, tip: 'Day volume x option price x 100 (USD).' },
+  { key: 'open_interest_change', label: 'OI change', group: 'Price & activity', hiddenByDefault: true, tip: "Open interest minus the previous session's. Open interest is the prior settlement, so this is what was opened or closed during the previous session. Unavailable when the comparison is not served or the contract has no previous value." },
+  { key: 'open_interest_change_fraction', label: 'OI change %', group: 'Price & activity', hiddenByDefault: true, tip: "OI change as a share of the previous session's open interest. Unavailable when that was zero or missing." },
   { key: 'coverage_source', label: 'Coverage', group: 'Evidence', hiddenByDefault: true, tip: 'BREADTH: the chain snapshot (not streamed, no detector evaluation). Empty: a streamed contract published by the Options window.' },
   { key: 'provider_iv', label: 'Provider IV', group: 'Greeks & volatility', hiddenByDefault: true, tip: "The data provider's implied volatility, shown beside ours (IV)." },
   { key: 'bid_ask', label: 'Bid / ask', group: 'Price & activity', hiddenByDefault: true, tip: 'Retained quotes only; unavailable quotes are not inferred from model marks.' },
@@ -276,6 +278,9 @@ export function serverScreenDefaults(screen: OptionScreenDefinitionSummary, cata
       query.exclude_calendar_dte = item.value.join(', ')
     } else if (!item.negated && (item.op === '>=' || item.op === '>') && typeof item.value === 'number' && field) {
       query[`range_${item.field}_min`] = String(Number((item.value * (field.unit === 'fraction' ? 100 : 1)).toPrecision(12)))
+    } else if (screen.maximums_editable && !item.negated && (item.op === '<=' || item.op === '<') && typeof item.value === 'number' && field) {
+      // Nov 22: the screen's upper bounds fill the Max boxes (delta <= 0.30, DTE <= 45, OI change <= -1000).
+      query[`range_${item.field}_max`] = String(Number((item.value * (field.unit === 'fraction' ? 100 : 1)).toPrecision(12)))
     }
   }
   if (screen.caps?.per_underlying) query.cap_per_underlying = String(screen.caps.per_underlying)
@@ -300,6 +305,9 @@ export function serverScreenOverrides(query: Record<string, string>, screen: Opt
     } else if (!item.negated && (item.op === '>=' || item.op === '>') && typeof item.value === 'number' && field) {
       const raw = query[`range_${item.field}_min`]
       overrides.minimums[item.field] = raw == null || raw === '' ? null : Number(raw) / (field.unit === 'fraction' ? 100 : 1)
+    } else if (screen.maximums_editable && !item.negated && (item.op === '<=' || item.op === '<') && typeof item.value === 'number' && field) {
+      const raw = query[`range_${item.field}_max`]
+      ;(overrides.maximums ||= {})[item.field] = raw == null || raw === '' ? null : Number(raw) / (field.unit === 'fraction' ? 100 : 1)
     }
   }
   if (query.cap_per_underlying) overrides.caps.per_underlying = Number(query.cap_per_underlying)
@@ -311,13 +319,15 @@ export function serverScreenOverrides(query: Record<string, string>, screen: Opt
 export function serverScreenFields(screen: OptionScreenDefinitionSummary) {
   const tiers: Record<string, string[]> = {}
   const minimums = new Set<string>()
+  const maximums = new Set<string>()
   let excludeDte = false
   for (const item of screen.criteria || []) {
     if (item.values_by_tier) tiers[item.field] = Object.keys(item.values_by_tier)
     else if (item.field === 'calendar_dte' && item.negated && item.op === 'in') excludeDte = true
     else if (!item.negated && (item.op === '>=' || item.op === '>') && typeof item.value === 'number') minimums.add(item.field)
+    else if (screen.maximums_editable && !item.negated && (item.op === '<=' || item.op === '<') && typeof item.value === 'number') maximums.add(item.field)
   }
-  return { tiers, minimums, excludeDte, caps: !!(screen.caps?.per_underlying || screen.caps?.total) }
+  return { tiers, minimums, maximums, excludeDte, caps: !!(screen.caps?.per_underlying || screen.caps?.total) }
 }
 
 export const screenTierLabel = (tier: string) => tierLabel(tier)
@@ -372,30 +382,60 @@ export function serverScreenFor(builtin: string | null, catalog?: OptionDiscover
 export function optionTemplates(catalog?: OptionDiscoveryCatalog): OptionTemplate[] {
   const missing = catalog?.contract_filters ? undefined : 'Contract screening fields are unavailable.'
   const server = (catalog?.screens || []).map(screen => serverScreenTemplate(screen, catalog))
-  const local = localOptionTemplates(missing)
-  // The backend's Unusual-activity screens replace the old single-rule Vol/OI templates when it publishes them.
-  return server.length ? [local[0], ...server, ...local.filter(item => !['all', 'unusual-calls', 'unusual-puts'].includes(item.id))] : local
+  // Nov 22 (user): the old front-end screens (single-rule Vol/OI, long-dated, delta band and the four former-tab
+  // placeholders) are removed; the built-in list is the unfiltered chain plus the screens the backend publishes.
+  return [...localOptionTemplates(missing), ...server]
 }
 
 function localOptionTemplates(missing: string | undefined): OptionTemplate[] {
   return [
     { id: 'all', name: 'All options', query: { view: 'chain' }, summary: 'All eligible retained contracts, independent of alert detections.', unavailable: missing },
-    { id: 'unusual-calls', name: 'Unusual Calls', query: { view: 'chain', type: 'CALL', range_volume_open_interest_ratio_min: '3' }, summary: 'Calls with volume at least 3 times snapshot open interest. Activity does not imply buying or opening flow.', unavailable: missing },
-    { id: 'unusual-puts', name: 'Unusual Puts', query: { view: 'chain', type: 'PUT', range_volume_open_interest_ratio_min: '3' }, summary: 'Puts with volume at least 3 times snapshot open interest. Activity does not imply selling or opening flow.', unavailable: missing },
-    { id: 'long-calls', name: 'Long-Dated Calls', query: { view: 'chain', type: 'CALL', range_calendar_dte_min: '21' }, summary: 'Listed calls with at least 21 calendar days to expiration, within retained coverage.', unavailable: missing },
-    { id: 'long-puts', name: 'Long-Dated Puts', query: { view: 'chain', type: 'PUT', range_calendar_dte_min: '21' }, summary: 'Listed puts with at least 21 calendar days to expiration, within retained coverage.', unavailable: missing },
-    { id: 'chain-delta', name: '20-40 delta / 21-45 DTE', query: { view: 'chain', range_absolute_delta_min: '0.2', range_absolute_delta_max: '0.4', range_calendar_dte_min: '21', range_calendar_dte_max: '45' }, summary: 'Contracts filtered by absolute delta and expiration, not a strategy recommendation.', unavailable: missing },
-    { id: 'structured', name: 'Structured legs', query: { view: 'chain' }, summary: 'Former model-selected structure tab.', unavailable: 'Requires selected strategy packages. Alert-model outputs are not contract screening rules.' },
-    { id: 'sweep', name: 'Sweep-like', query: { view: 'chain' }, summary: 'Former trade-cluster detector tab.', unavailable: 'No independent trade-cluster screening field is published. The alert detector is not run by the screener.' },
-    { id: 'smile', name: 'Smile distortion', query: { view: 'chain' }, summary: 'Former volatility-detector tab.', unavailable: 'No independent smile-residual screening field is published. The alert detector is not run by the screener.' },
-    { id: 'board', name: 'Published Board', query: { view: 'chain' }, summary: 'Former selected-model Board tab.', unavailable: 'Board membership is an alert-model selection, not an independent screener.' },
   ]
 }
 
+// Nov 22 (user): the panel's groups follow what the built-in screens filter on. A field the catalog does not publish
+// (the open interest change fields without their API switch) is not shown.
 export const optionFilterGroups: Record<string, string[]> = {
-  'Expiration & price': ['calendar_dte', 'model_mark', 'spot', 'otm_fraction'],
-  'Greeks & volatility': ['absolute_delta', 'local_iv', 'local_gamma', 'local_theta_per_day', 'local_vega_per_vol_point'],
+  Expiration: ['calendar_dte'],
+  'Moneyness & delta': ['otm_fraction', 'absolute_delta'],
   'Volume & open interest': ['day_volume', 'open_interest', 'volume_open_interest_ratio'],
+  Premium: ['day_premium'],
+  'Open interest change': ['open_interest_change', 'open_interest_change_fraction'],
+  'Volatility & Greeks': ['local_iv', 'local_gamma', 'local_theta_per_day', 'local_vega_per_vol_point'],
+  Price: ['model_mark', 'spot'],
+}
+
+/** Nov 22: one-click choices per filter, in the units the boxes use (percent for fraction fields). A choice sets both
+ * bounds of its field; the built-in screens' own criteria are among them. */
+export type OptionFilterPreset = { label: string; min?: number; max?: number }
+export const optionFilterPresets: Record<string, OptionFilterPreset[]> = {
+  calendar_dte: [{ label: '0DTE', min: 0, max: 0 }, { label: '1-7', min: 1, max: 7 }, { label: '7-21', min: 7, max: 21 }, { label: '21-45', min: 21, max: 45 }, { label: '7-45', min: 7, max: 45 }, { label: '45-90', min: 45, max: 90 }, { label: '90+', min: 90 }],
+  otm_fraction: [{ label: 'Out of the money', min: 0 }, { label: 'In the money', max: 0 }, { label: 'Near the money', min: -5, max: 5 }, { label: '5-15% OTM', min: 5, max: 15 }],
+  absolute_delta: [{ label: 'Under 0.15', max: 0.15 }, { label: '0.15-0.30', min: 0.15, max: 0.3 }, { label: '0.30-0.50', min: 0.3, max: 0.5 }, { label: '0.50-0.70', min: 0.5, max: 0.7 }, { label: 'Over 0.70', min: 0.7 }],
+  day_volume: [{ label: '100+', min: 100 }, { label: '500+', min: 500 }, { label: '1,000+', min: 1000 }, { label: '5,000+', min: 5000 }, { label: '10,000+', min: 10000 }],
+  open_interest: [{ label: '100+', min: 100 }, { label: '500+', min: 500 }, { label: '1,000+', min: 1000 }, { label: '5,000+', min: 5000 }],
+  volume_open_interest_ratio: [{ label: '1x+', min: 1 }, { label: '2x+', min: 2 }, { label: '3x+', min: 3 }, { label: '5x+', min: 5 }, { label: '10x+', min: 10 }],
+  day_premium: [{ label: '$100K+', min: 100000 }, { label: '$500K+', min: 500000 }, { label: '$1M+', min: 1000000 }, { label: '$5M+', min: 5000000 }],
+  open_interest_change: [{ label: 'Opened 1,000+', min: 1000 }, { label: 'Opened 5,000+', min: 5000 }, { label: 'Closed 1,000+', max: -1000 }, { label: 'Closed 5,000+', max: -5000 }],
+  open_interest_change_fraction: [{ label: 'Up 25%+', min: 25 }, { label: 'Up 50%+', min: 50 }, { label: 'Up 100%+', min: 100 }, { label: 'Down 25%+', max: -25 }, { label: 'Down 50%+', max: -50 }],
+  local_iv: [{ label: 'Under 30%', max: 30 }, { label: '30%+', min: 30 }, { label: '50%+', min: 50 }, { label: '80%+', min: 80 }],
+  model_mark: [{ label: 'Under $1', max: 1 }, { label: '$1-5', min: 1, max: 5 }, { label: '$5-20', min: 5, max: 20 }, { label: '$20+', min: 20 }],
+}
+
+const sameNumber = (raw: string | undefined, value: number | undefined) => value == null ? raw == null || raw === '' : raw != null && raw.trim() !== '' && Number(raw) === value
+/** Whether the draft's two boxes of a field hold exactly this choice. */
+export const presetActive = (draft: Record<string, string>, field: string, preset: OptionFilterPreset) =>
+  sameNumber(draft[`range_${field}_min`], preset.min) && sameNumber(draft[`range_${field}_max`], preset.max)
+/** The draft with a choice applied to its field (both bounds), or cleared when that choice is already on. */
+export function togglePreset(draft: Record<string, string>, field: string, preset: OptionFilterPreset): Record<string, string> {
+  const next = { ...draft }
+  const on = presetActive(draft, field, preset)
+  delete next[`range_${field}_min`]; delete next[`range_${field}_max`]
+  if (!on) {
+    if (preset.min != null) next[`range_${field}_min`] = String(preset.min)
+    if (preset.max != null) next[`range_${field}_max`] = String(preset.max)
+  }
+  return next
 }
 
 export function independentScreenQuery(params: URLSearchParams, catalog: OptionDiscoveryCatalog) {

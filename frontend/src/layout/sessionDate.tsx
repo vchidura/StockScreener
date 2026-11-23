@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useLocation, useSearchParams } from 'react-router-dom'
-import { getAllTickersClosingSessions, getPatternClosingSessions, getStrategyTradingSessions, getTickerClosingSessions, getTradingSessions } from '../services/api'
+import { fetchMarketNotificationWindow, getAllTickersClosingSessions, getPatternClosingSessions, getStrategyTradingSessions, getTickerClosingSessions, getTradingSessions } from '../services/api'
 import { isDailyStrategyPath } from '../pages/publicationNavigation'
 import { activeTickerSymbol } from './navigation'
 
@@ -174,18 +174,48 @@ export function sessionLabel(date: string): string {
 /**
  * Nov 12 (user): whether the market session is running now, for the header's Mode. True only when the current
  * publication belongs to today's Eastern date and the clock is in regular hours (9:30 AM to 4:00 PM ET); a weekend,
- * holiday or the time before the open keeps the previous session's publication and reads false. (An early close at
- * 1:00 PM still reads true until 4:00 PM; three days a year.)
+ * holiday or the time before the open keeps the previous session's publication and reads false.
+ *
+ * G102 R80 (Nov 22): `sessionClose` is the exchange calendar's close of today's session from the API
+ * (`/equity/notification-window`, `useMarketSessionClose`). When it is today's (Eastern date) it ends the session at
+ * that instant, so an early close at 1:00 PM reads false from 1:00 PM. It can only shorten the regular hours; absent,
+ * unreadable or another day's, the regular 9:30 AM to 4:00 PM rule applies unchanged.
  */
-export function marketSessionOpen(publication: { session_date?: string | null } | null | undefined, now = new Date()): boolean {
+export function marketSessionOpen(publication: { session_date?: string | null } | null | undefined, now = new Date(),
+  sessionClose?: string | null): boolean {
   if (!publication?.session_date) return false
+  const today = easternDate(now)
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
-    hourCycle: 'h23',
+    timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   }).formatToParts(now).map(part => [part.type, part.value]))
-  const today = `${parts.year}-${parts.month}-${parts.day}`
   const minutes = Number(parts.hour) * 60 + Number(parts.minute)
-  return publication.session_date === today && minutes >= 9 * 60 + 30 && minutes < 16 * 60
+  const regular = publication.session_date === today && minutes >= 9 * 60 + 30 && minutes < 16 * 60
+  const close = sessionClose ? Date.parse(sessionClose) : NaN
+  if (!regular || !Number.isFinite(close) || easternDate(new Date(close)) !== today) return regular
+  return now.getTime() < close
+}
+
+function easternDate(value: Date): string {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(value).map(part => [part.type, part.value]))
+  return `${parts.year}-${parts.month}-${parts.day}`
+}
+
+/**
+ * G102 R80: today's exchange close (ISO) from the API's calendar, or null (not a trading day, not loaded, or the read
+ * failed: callers then keep the regular hours). Re-read every 10 minutes; the value only changes with the date.
+ */
+export function useMarketSessionClose(enabled = true): string | null {
+  const { data } = useQuery({
+    queryKey: ['market-session-close'],
+    queryFn: fetchMarketNotificationWindow,
+    enabled,
+    staleTime: 5 * 60_000,
+    refetchInterval: 10 * 60_000,
+    retry: false,
+  })
+  return data?.is_trading_session ? data.session_close ?? null : null
 }
 
 /**

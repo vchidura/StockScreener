@@ -2051,6 +2051,8 @@ export interface TradeSetup {
   technicals: {
     rsi: number
     rsi_state: string
+    rsi_method?: 'WILDER'  // TP8: present only when the setup RSI is not the simple average
+    atr_method?: 'WILDER'  // TP8: present only when the setup ATR is not the simple mean
     stoch_k: number
     atr: number
     atr_pct: number
@@ -2118,7 +2120,8 @@ export interface TradeSetup {
   stops: TradeSetupLevel[]
   timing: { urgency: string; detail: string }
   duration: { estimate: string; detail: string }
-  confluence: { grade: string; count: number }
+  /** TP4 (Nov 22): under grade rule V2 the grade is the net of supporting over opposing points; 'N/A' when they tie. */
+  confluence: { grade: string; count: number; rule?: string; supporting?: number; opposing?: number; net?: number; agreement?: number | null; reason?: string | null }
   strategy_results: {
     ma_crossover: { signal: string; spread_pct: number | null; days_since_cross: number | null; weekly_signal: string | null; markers: string[] } | null
     momentum_pullback: { grade: string; score: number } | null
@@ -2986,6 +2989,7 @@ export interface OptionDetectorAlertReview {
     entry_limit: string | null; entry_deadline: string | null; exit_deadline: string | null;
     management_policy: Record<string, unknown>; event_horizon_status: string | null; original_package: OptionAlertOriginalPackage;
     current_mark: OptionCurrentMark | null;
+    setup_follow?: import('../pages/optionsAlertPresentation').OptionSetupFollow | null;
     observation?: OptionLocalSurfaceObservation | OptionO3CreditObservation;
     outcome_status: 'NOT_BOUND_TO_PROSPECTIVE_OUTCOMES'; net_return: null; fill: null;
     model_exit?: OptionAlertModelExit | null;
@@ -3031,6 +3035,8 @@ export interface OptionScreenDefinitionSummary {
   criteria?: OptionScreenCriterion[] | null
   tiers: Record<string, string> | null
   source: string
+  /** Nov 22: the API applies edits to the screen's upper bounds (screen_overrides.maximums). */
+  maximums_editable?: boolean
 }
 
 export interface OptionScreenCriterion {
@@ -3064,6 +3070,10 @@ export interface EligibleChainRow {
   mark_market_data_time?: string | null
   day_volume: number | null
   open_interest: number | null
+  /** Served only with REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE=ON: open interest minus the previous session's, per contract. */
+  open_interest_previous?: number | null
+  open_interest_change?: number | null
+  open_interest_change_fraction?: number | null
   volume_open_interest_ratio: number | null
   otm_fraction: string
   market_data_time: string
@@ -3134,6 +3144,8 @@ export interface EligibleChainRequest {
 
 export interface OptionScreenOverrides {
   minimums: Record<string, number | null>
+  /** Nov 22: upper bounds of the screen; sent only to an API that publishes maximums_editable. */
+  maximums?: Record<string, number | null>
   tier_minimums: Record<string, Record<string, number>>
   exclude_calendar_dte?: number[]
   caps: { per_underlying: number | null; total: number | null }

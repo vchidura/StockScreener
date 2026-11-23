@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -24,7 +25,11 @@ from .advanced_gateway import (
     GatewayOverload,
 )
 from .advanced_equity_ingress import AdvancedJournalDecodeError
-from .advanced_options_ingress import AdvancedOptionsJournalPump
+from .advanced_options_ingress import (
+    MAXIMUM_ATTEMPT_ID_REUSE,
+    AdvancedOptionsJournalPump,
+    attempt_stream_session_id,
+)
 from .advanced_options_v3_authority import (
     SessionAcquisitionAuthorization,
     consume_session_acquisition_authority_cursor,
@@ -185,6 +190,80 @@ def _local_failures(status: Mapping[str, object]) -> dict[str, object]:
     ):
         return {}
     return dict(value)
+
+
+# --- G102 R100c unique attempt ids (Nov 22 2026; switch REALTIME_V3_ACQUISITION_UNIQUE_ATTEMPT_IDS).
+# Attempt N streams under uuid5(binding stream session, "connection-attempt:N"). The journal keys raw messages by
+# (stream session id, message number), every socket starts at message 0, so an attempt number that is used a second
+# time (counter set back by hand on Nov 18, or a lost/replaced status file) collides with its own earlier messages:
+# "raw message identity conflicts with committed payload". With ON, before each socket the journal itself is asked
+# whether the attempt's id already holds messages; if so the attempt streams under the first unused id of the series
+# "connection-attempt:N:reuse:k" (k = 1..8, advanced_options_ingress.attempt_stream_session_id). The journal is the
+# only state: a restart derives the same answer again, nothing new is stored, and an attempt whose id is unused keeps
+# today's id (so a day without a counter reset has byte-identical ids with ON). Readers accept the whole series
+# whatever this switch says. OFF (unset/blank, the default) = today exactly: no journal lookup, today's id.
+UNIQUE_ATTEMPT_IDS_SETTING = "REALTIME_V3_ACQUISITION_UNIQUE_ATTEMPT_IDS"
+
+
+def unique_attempt_ids_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """`REALTIME_V3_ACQUISITION_UNIQUE_ATTEMPT_IDS`: unset or blank is OFF. Anything but OFF or ON raises."""
+    raw = (os.environ if environ is None else environ).get(UNIQUE_ATTEMPT_IDS_SETTING)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "ON"):
+        raise ValueError(f"{UNIQUE_ATTEMPT_IDS_SETTING} must be OFF or ON, not {raw!r}")
+    return value == "ON"
+
+
+def journal_holds_stream_session(journal_path: Path, stream_session_id: UUID) -> bool:
+    """Whether the journal has at least one committed raw message of this stream session (read-only lookup on the
+    UNIQUE (stream_session_id, message_number) index). No journal file, or one whose tables the pump has not created
+    yet, holds nothing. Any other read failure raises: with ON no socket opens on an unknown journal."""
+    path = Path(journal_path)
+    if not path.is_file():
+        return False
+    connection = sqlite3.connect(
+        path.resolve().as_uri() + "?mode=ro",
+        uri=True,
+        timeout=5.0,
+    )
+    try:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("PRAGMA busy_timeout=5000")
+        try:
+            row = connection.execute(
+                "SELECT 1 FROM raw_messages WHERE stream_session_id = ? LIMIT 1",
+                (str(stream_session_id),),
+            ).fetchone()
+        except sqlite3.OperationalError as error:
+            if "no such table" in str(error):
+                return False
+            raise
+        return row is not None
+    finally:
+        connection.close()
+
+
+def select_attempt_stream_session_id(
+    stream_session_id: UUID,
+    attempt: int,
+    *,
+    unique: bool,
+    journal_path: Path | None = None,
+) -> tuple[UUID, int]:
+    """(stream session id, reuse) for connection attempt `attempt`. OFF: today's id, reuse 0, the journal is not
+    read. ON: the first id of the attempt's series with no committed message in the journal."""
+    if not unique:
+        return attempt_stream_session_id(stream_session_id, attempt), 0
+    if journal_path is None:
+        raise ValueError("unique attempt ids need the journal path")
+    for reuse in range(MAXIMUM_ATTEMPT_ID_REUSE + 1):
+        candidate = attempt_stream_session_id(stream_session_id, attempt, reuse)
+        if not journal_holds_stream_session(journal_path, candidate):
+            return candidate, reuse
+    raise RuntimeError(
+        f"Options acquisition attempt {attempt} has no unused stream session id "
+        f"(all {MAXIMUM_ATTEMPT_ID_REUSE + 1} already hold journal messages)"
+    )
 
 
 def _pump_failed(pump) -> bool:
@@ -933,6 +1012,8 @@ def run_acquisition(
         raise ValueError("Options acquisition provider key is required")
     # R100d: read (and validate) the switch before anything else, so an invalid value opens no socket.
     local_backoff = local_backoff_enabled()
+    # R100c unique attempt ids: same rule (an invalid value opens no socket).
+    unique_attempt_ids = unique_attempt_ids_enabled()
     session: dict[str, object] = {}
     try:
         return _run_acquisition(
@@ -951,6 +1032,7 @@ def run_acquisition(
             journal_guard=journal_guard,
             local_backoff=local_backoff,
             session=session,
+            **({"unique_attempt_ids": True} if unique_attempt_ids else {}),
             **({} if status_observer is None else {"status_observer": status_observer}),
         )
     except BaseException as error:
@@ -977,6 +1059,7 @@ def _run_acquisition(
     local_backoff: bool,
     session: dict[str, object],
     status_observer: Callable[[Callable[[], dict[str, object]]], None] | None = None,
+    unique_attempt_ids: bool = False,
 ) -> dict[str, object]:
     guard = (
         options_journal_headroom_guard(os.environ)
@@ -1336,10 +1419,28 @@ def _run_acquisition(
                     effect_identity_sha256=effect_sha256,
                     consumed_at=_utc(clock(), "clock"),
                 )
-            active_stream_session_id = uuid5(
-                binding.stream_session_id,
-                f"connection-attempt:{attempts}",
+            # R100c unique attempt ids: OFF = today's id; ON = the attempt's first id the journal does not hold.
+            active_stream_session_id, attempt_id_reuse = (
+                select_attempt_stream_session_id(
+                    binding.stream_session_id,
+                    attempts,
+                    unique=unique_attempt_ids,
+                    journal_path=journal_path,
+                )
             )
+            if attempt_id_reuse:
+                _emit("ACQUISITION_ATTEMPT_ID_REUSE", {
+                    "journal_generation": str(
+                        binding.authority.journal_generation
+                    ),
+                    "connection_attempt": attempts,
+                    "reuse": attempt_id_reuse,
+                    "stream_session_id": str(active_stream_session_id),
+                    "first_id_of_attempt": str(attempt_stream_session_id(
+                        binding.stream_session_id,
+                        attempts,
+                    )),
+                })
             publisher.update(
                 persist=True,
                 state="CONNECTING",

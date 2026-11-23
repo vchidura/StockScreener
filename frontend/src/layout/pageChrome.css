@@ -251,6 +251,15 @@
   white-space: normal;
 }
 
+/* Nov 22 (user, phone): on a narrow screen "wrap anywhere" shrank every column to one character per line. There the
+   table keeps whole words and figures and scrolls sideways inside its wrapper instead. */
+@media (max-width: 900px) {
+  .tm-fit { -webkit-overflow-scrolling: touch; }
+  .tm-fit > table { width: max-content; min-width: 100%; }
+  .tm-fit th,
+  .tm-fit td { overflow-wrap: normal; word-break: normal; }
+}
+
 /* Numeric and badge cells stay on one line so figures remain comparable. */
 .tm-fit th.tm-nowrap,
 .tm-fit td.tm-nowrap,

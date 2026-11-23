@@ -322,6 +322,7 @@ def compose_trade_levels(
     bearish_bounce: Mapping[str, Any] | None,
     fibonacci: Mapping[str, Any] | None,
     directional_brackets: bool = False,
+    stops_beyond_entry: bool = False,
 ) -> TradeLevelComposition:
     last_close = float(technicals.close[-1])
     entries = []
@@ -683,11 +684,68 @@ def compose_trade_levels(
             entries = []
             targets = []
             unique_stops = []
+        if stops_beyond_entry:
+            unique_stops = _stops_beyond_entry(
+                direction.direction, entries, unique_stops, displayed_close, float(technicals.atr14),
+            )
     return TradeLevelComposition(
         entries=tuple(entries),
         targets=tuple(targets),
         stops=tuple(unique_stops),
     )
+
+
+# R86: an entry zone further than this many ATR from the close is not the plan being traded now (Nov 20 stored plans:
+# 38 of 50 adverse entry zones end within 3 ATR; the rest are distant supply / demand zones up to 8.5 ATR away).
+ENTRY_ZONE_MAX_ATR = 3.0
+
+
+def _stops_beyond_entry(
+    direction: str,
+    entries: Sequence[Mapping[str, Any]],
+    stops: Sequence[dict[str, Any]],
+    displayed_close: float,
+    atr: float,
+) -> list[dict[str, Any]]:
+    """G102 R86 (Nov 22): stops bracket the close, so a plan whose entry is a zone away from the close on the
+    adverse side (a short's supply zone above the close, a long's demand zone below it) listed stops between the
+    close and its own entry. With such an entry the stops are those beyond the far edge of the NEAREST such zone,
+    and the ATR stop is one ATR beyond that edge (marked `basis` ENTRY_ZONE with the edge). Without one, or when
+    that edge is more than ENTRY_ZONE_MAX_ATR from the close, the stops are unchanged."""
+    if direction not in ("Bullish", "Bearish") or not atr > 0:
+        return list(stops)
+    bearish = direction == "Bearish"
+
+    def number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+    zones = [
+        (float(entry["zone_low"]), float(entry["zone_high"])) for entry in entries
+        if number(entry.get("zone_low")) and number(entry.get("zone_high"))
+        and entry["zone_low"] <= entry["zone_high"]
+        and (entry["zone_high"] > displayed_close if bearish else entry["zone_low"] < displayed_close)
+    ]
+    if not zones:
+        return list(stops)
+    # The nearest zone is the one the price reaches first: by its near edge, then by its far edge.
+    low, high = min(zones, key=lambda zone: (
+        (max(zone[0] - displayed_close, 0.0), zone[1]) if bearish
+        else (max(displayed_close - zone[1], 0.0), -zone[0])
+    ))
+    edge = high if bearish else low
+    if abs(edge - displayed_close) > ENTRY_ZONE_MAX_ATR * atr:
+        return list(stops)
+    moved = [
+        stop for stop in stops
+        if stop.get("source") != "ATR" and (stop["price"] > edge if bearish else stop["price"] < edge)
+    ]
+    price = round(edge + atr if bearish else edge - atr, 2)
+    if price > 0:
+        moved.append({
+            "level": "ATR Stop (1R)", "price": price, "source": "ATR",
+            "basis": "ENTRY_ZONE", "entry_edge": round(edge, 2),
+        })
+    return _deduplicate_levels(moved, reverse=not bearish)
 
 
 def _deduplicate_levels(
@@ -703,6 +761,34 @@ def _deduplicate_levels(
             seen_prices.add(price_key)
             result.append(dict(level))
     return result
+
+
+def regrade_stored_setups(payload: Any) -> Any:
+    """TP4 at read time (Nov 22): a trade-setup response whose stored setups were graded by the old rule gets the
+    V2 grade from the points stored with each setup's direction (`bull_signals`, `bear_signals`). A setup already
+    graded V2, or without those points, is returned as stored. The stored payload is not modified."""
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("setups"), Mapping):
+        return payload
+    setups = {}
+    for interval, setup in payload["setups"].items():
+        direction = setup.get("direction") if isinstance(setup, Mapping) else None
+        confluence = setup.get("confluence") if isinstance(setup, Mapping) else None
+        if (
+            not isinstance(direction, Mapping) or not isinstance(confluence, Mapping)
+            or confluence.get("rule") == "V2"
+            or type(direction.get("bull_signals")) is not int or type(direction.get("bear_signals")) is not int
+            or type(confluence.get("count")) is not int
+        ):
+            setups[interval] = setup
+            continue
+        points = DirectionComposition(
+            direction=str(direction.get("bias") or ""), conviction=str(direction.get("conviction") or ""),
+            bull_signals=direction["bull_signals"], bear_signals=direction["bear_signals"],
+            signal_reasons=(), support_gaps=(), resistance_gaps=(), bull_fvgs=(), bear_fvgs=(), zones=(),
+        )
+        graded = compose_setup_confluence((), direction=points, grade_rule="V2")
+        setups[interval] = {**setup, "confluence": {**graded, "count": confluence["count"], "regraded_at_read": True}}
+    return {**payload, "setups": setups}
 
 
 def compose_setup_timing(
@@ -798,14 +884,54 @@ def compose_setup_duration(
     }
 
 
-def compose_setup_confluence(signal_reasons: Sequence[str]) -> dict[str, Any]:
-    count = len(signal_reasons)
-    grade = (
-        "A+" if count >= 7
-        else "A" if count >= 5
-        else "B+" if count >= 4
-        else "B" if count >= 3
-        else "B-" if count >= 2
+SETUP_GRADE_RULES = ("OFF", "V2")
+SETUP_GRADE_NONE = "N/A"
+
+
+def _grade_ladder(value: int) -> str:
+    return (
+        "A+" if value >= 7
+        else "A" if value >= 5
+        else "B+" if value >= 4
+        else "B" if value >= 3
+        else "B-" if value >= 2
         else "C"
     )
-    return {"grade": grade, "count": count}
+
+
+def compose_setup_confluence(
+    signal_reasons: Sequence[str],
+    *,
+    direction: DirectionComposition | None = None,
+    grade_rule: str = "OFF",
+) -> dict[str, Any]:
+    """Setup-quality grade. OFF: the ladder on the number of direction reasons, both sides together (as before).
+    V2 (G102 TP4): the same ladder on the net vote points, bias side minus opposing side, so opposing evidence
+    lowers the grade; a Neutral setup (equal points, or no input) has no grade and says why."""
+    if grade_rule not in SETUP_GRADE_RULES:
+        raise ValueError(f"grade_rule must be one of {SETUP_GRADE_RULES}, not {grade_rule!r}")
+    count = len(signal_reasons)
+    if grade_rule == "OFF":
+        return {"grade": _grade_ladder(count), "count": count}
+    if direction is None:
+        raise ValueError("grade_rule V2 needs the direction composition")
+    supporting = max(direction.bull_signals, direction.bear_signals)
+    opposing = min(direction.bull_signals, direction.bear_signals)
+    net = supporting - opposing
+    total = supporting + opposing
+    if net == 0:
+        grade = SETUP_GRADE_NONE
+        reason = "CONFLICTED" if total else "NO_INPUTS"
+    else:
+        grade = _grade_ladder(net)
+        reason = None
+    return {
+        "grade": grade,
+        "count": count,
+        "rule": "V2",
+        "supporting": supporting,
+        "opposing": opposing,
+        "net": net,
+        "agreement": round(supporting / total, 2) if total else None,
+        "reason": reason,
+    }

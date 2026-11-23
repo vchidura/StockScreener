@@ -484,6 +484,14 @@ def _docker_service_main(argv) -> int | None:
         )
 
         log_os_setup_revalidation_setting(os_setup_revalidation_mode())
+        # G106 DQ2 / DQ3 (Nov 21): REALTIME_V3_OS_EXPRESSION_CATALOG (OFF / RECORD): an invalid value stops the window
+        # service here; one OS_EXPRESSION_CATALOG_SETTING line names the mode, policies and read bounds.
+        from realtime.advanced_options_os_expression_record import (
+            log_os_expression_catalog_setting,
+            os_expression_catalog_mode,
+        )
+
+        log_os_expression_catalog_setting(os_expression_catalog_mode())
         # G106 AL6 / AL7: REALTIME_V3_O1_ZERO_DTE and REALTIME_V3_O1_AGGRESSOR_SIDE (OFF / RECORD / ON) and their
         # thresholds (REALTIME_V3_O1_MIN_DTE, REALTIME_V3_O1_AGGRESSOR_MIN_DOMINANCE_PCT / _MIN_SIDE_PREMIUM).
         from realtime.advanced_options_o1_gates import (
@@ -515,6 +523,14 @@ def _docker_service_main(argv) -> int | None:
         from realtime.advanced_options_o1_direction_gate import o1_direction_gate_mode
 
         o1_direction_gate_mode()
+        # G106 SP7 / O1 review F1 (Nov 21): REALTIME_V3_O1_ACTIVITY_OBSERVATION (OFF / RECORD / ON).
+        from realtime.advanced_options_o1_activity_observation import o1_activity_observation_mode
+
+        o1_activity_observation_mode()
+        # G106 SP4a (Nov 22): REALTIME_V3_OS_ALERT_FOLLOW (OFF / RECORD / ON), the follow-up status of OS alerts.
+        from realtime.advanced_options_os_alert_follow import os_alert_follow_mode
+
+        os_alert_follow_mode()
         # G106 O1 tuning (Nov 18): REALTIME_V3_O1_AGGRESSOR_POLICY (STRICT / CONTRADICTION_ONLY) is read by
         # o1_aggressor_side_policy() above; REALTIME_V3_OPTIONS_ALERT_CONTEXT (OFF / RECORD), RECORD loads the page's
         # exposure modules here.
@@ -557,6 +573,12 @@ def _docker_service_main(argv) -> int | None:
 
         o3_refill_mode()
         # --- end G106 O3 refill
+        # --- G106 DQ5 (Nov 21): REALTIME_V3_O3_GEOMETRY (OFF / RECORD): an invalid value stops the window service here
+        # (never silently OFF); one O3_GEOMETRY_SETTING line names the mode and policy.
+        from realtime.advanced_options_o3_geometry import log_o3_geometry_setting, o3_geometry_mode
+
+        log_o3_geometry_setting(o3_geometry_mode())
+        # --- end G106 DQ5
         # --- G102 R102 (Nov 19): REALTIME_V3_CHECKPOINT_AHEAD (OFF / RECORD / ON): an invalid value stops the window
         # service here (never silently OFF).
         from realtime.advanced_options_checkpoint_ahead import checkpoint_ahead_mode
@@ -590,6 +612,12 @@ def _docker_service_main(argv) -> int | None:
         excluded_at_barrier_mode()
         one_name_block_record_mode()
         # --- end G102 R105 / R106
+        # --- G102 R106 degrade (Nov 22): REALTIME_V3_UNDERLYING_DEGRADE (OFF / RECORD / ON): an invalid value stops the
+        # window service here (never silently OFF).
+        from realtime.advanced_options_underlying_degrade import underlying_degrade_mode
+
+        underlying_degrade_mode()
+        # --- end G102 R106 degrade
     if kind in (AdvancedOptionsProcessKind.MARKET_STATE, AdvancedOptionsProcessKind.FLOW):
         # G102 R102 follow-up (Nov 19 night): REALTIME_V3_RESIDENT_HOLD_RECORD (OFF / RECORD) on the market-state and
         # flow roles: an invalid value stops the role service here (never silently OFF).

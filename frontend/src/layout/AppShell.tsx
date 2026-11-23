@@ -6,7 +6,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, LogIn, Menu, Moon, PanelLeftClo
 import GlobalSearch from './GlobalSearch'
 import { StalenessBanner } from './StalenessBanner'
 import { PageContextSetter, type PageContextValue } from './pageContext'
-import { formatMarketStamp, marketSessionOpen, sessionLabel, useSessionDate } from './sessionDate'
+import { formatMarketStamp, marketSessionOpen, sessionLabel, useMarketSessionClose, useSessionDate } from './sessionDate'
 import {
   BRAND_MARK,
   BRAND_NAME,
@@ -206,12 +206,14 @@ function HeaderMarketPanel({ context, realtimeOnly }: { context: PageContextValu
     : `Newest stored bar across all intervals${dataInterval ? ` (${dataInterval})` : ''}`
   // Nov 12 (user): Real-Time while the market session runs; Session close off hours (the last session's closing data
   // is what is shown) and whenever a past session is picked. The identity poll re-renders this every minute.
-  const open = realtimeOnly && marketSessionOpen(publication)
+  // G102 R80: the exchange calendar's close of today's session ends Real-Time on an early-close day (1:00 PM ET).
+  const sessionClose = useMarketSessionClose(realtimeOnly)
+  const open = realtimeOnly && marketSessionOpen(publication, new Date(), sessionClose)
   const closed = historical || (realtimeOnly && !open)
   const mode = context.mode ?? (closed ? 'Session close' : realtimeOnly ? 'Real-Time' : 'Research')
   const modeTitle = context.modeTitle ?? (historical
     ? 'A past session is selected: its closing data is shown.'
-    : closed ? 'Market closed: the last session\'s closing data is shown. Real-Time from 9:30 AM to 4:00 PM ET on trading days.'
+    : closed ? 'Market closed: the last session\'s closing data is shown. Real-Time from 9:30 AM to 4:00 PM ET on trading days (to 1:00 PM ET on an early-close day).'
       : realtimeOnly ? 'Market open: the newest published data, updated as each window publishes.' : undefined)
   return (
     <div className="tm-market">

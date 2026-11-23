@@ -12,7 +12,7 @@ import {
   type OptionDetectorEvaluationReview, type OptionDetectorAlertReview, type OptionDetectorId, type OptionDetectorSort, type OptionDetectorDatasets, type OptionDetectorRunSummary, type OptionLocalSurfaceObservation, type OptionO3CreditObservation,
 } from '../services/api'
 import { Modal } from './ScreenLibrary'
-import { optionContractExpired, optionFlowPath, optionModelExitView, optionDetectorSort, optionDetectorSortChange, optionPackageStrategyName, detectorAlertColumns, detectorAlertColumnsForView, detectorObservationFieldStates, detectorColumnPresets, detectorViewPreset, readDetectorPresets, writeDetectorPresets, type DetectorViewPreset } from './optionsAlertPresentation'
+import { optionContractExpired, optionFlowPath, optionModelExitView, optionSetupFollowView, optionDetectorSort, optionDetectorSortChange, optionPackageStrategyName, detectorAlertColumns, detectorAlertColumnsForView, detectorObservationFieldStates, detectorColumnPresets, detectorViewPreset, readDetectorPresets, writeDetectorPresets, type DetectorViewPreset } from './optionsAlertPresentation'
 import { emptyOptionAlertForm, optionAlertTabParams, optionCandidateBoardFacts, optionContractSummary, optionCurrentPackagePrice, optionLegMarketValues, optionMarketColumns, optionMarkAge, optionPackagePremium, optionPackagePrice, optionPlanTerms, optionAlertCategoryName, optionAlertTriggerBasis, optionAlertLabel as label, optionAlertMoney as money, optionAlertPercent, optionAlertPreviewRequest, optionAlertTime as time, optionEntryWindow, optionGateTimeframe, optionGateValue, type OptionAlertForm, type OptionAlertView } from './optionsAlertPresentation'
 import { msUntilWindowRead, OPTIONS_FIRST_CHECK_MS, windowTimeMs } from '../utils/refreshTiming'
 import './StockDiscoveryPage.css'
@@ -105,6 +105,18 @@ function ManagementStatus({ value }: { value: OptionDetectorAlertReview['rows'][
   if (value === 'NOT_APPLICABLE') return <div><Status value="NOT_APPLICABLE" /><small>Indicative / no management rule</small></div>
   if (value === 'UNAVAILABLE') return <div><Status value="UNAVAILABLE" /><small>Terminal status storage unavailable</small></div>
   return <div><Status value="OPEN" /><small>No terminal crossing recorded</small></div>
+}
+
+// G106 SP4a: an OS1 / OS2 alert's follow-up status (what the stock did after the breakout), in the Management column.
+function SetupFollowStatus({ follow, triggeredAt }: { follow: DetectorAlertRow['setup_follow']; triggeredAt?: string | null }) {
+  const view = optionSetupFollowView(follow, triggeredAt)
+  if (!view) return null
+  const Icon = view.tone === 'good' ? CheckCircle2 : ShieldAlert
+  return <div><span className={`oa-status oa-status--${view.tone}`}><Icon size={12} aria-hidden="true" />{view.label}</span>
+    <small>{view.detail}{view.at ? ` at ${time(view.at)} ET` : ''}</small>
+    {view.first && <small>First: {view.first.label} at {time(view.first.at)} ET</small>}
+    {view.beforeAlert && <small>Changed before the alert was published</small>}
+    <small>Stock setup status / Not an option exit</small></div>
 }
 
 function Notice({ children, retry }: { children: ReactNode; retry?: () => void }) {
@@ -657,7 +669,7 @@ function DetectorAlertsPanel({ view, params, update, offset, onSessionContext, t
               outcome_status: 'Not connected',
               run: time(row.scheduled_cycle), entry_limit: <>{money(row.entry_limit)}<small>Debit / Not a fill</small></>,
               hit_count: <span title={`Last observed ${time(row.last_seen_at)} ET`}>{row.hit_count}<small>{row.repeat_count} repeats{row.confirmation_timeframes?.length ? ` / ${row.confirmation_timeframes.join(', ')}` : ''}</small></span>,
-              management_status: <ManagementStatus value={row.management_status === 'UNAVAILABLE' && !row.management_policy?.policy_version ? 'NOT_APPLICABLE' : row.management_status} />,
+              management_status: optionSetupFollowView(row.setup_follow) ? <SetupFollowStatus follow={row.setup_follow} triggeredAt={row.triggered_at} /> : <ManagementStatus value={row.management_status === 'UNAVAILABLE' && !row.management_policy?.policy_version ? 'NOT_APPLICABLE' : row.management_status} />,
               entry_window: <><Status value={optionEntryWindow(row.entry_deadline)} /><small>{time(row.entry_deadline)} ET</small></>,
               fitted_iv: 'Not applicable', residual: 'Not applicable', robust_z: 'Not applicable',
               source_cutoff: 'Not applicable', analyzed_at: 'Not applicable',

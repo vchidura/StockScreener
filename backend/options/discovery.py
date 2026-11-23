@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import os
 from datetime import date
-from typing import Literal
+from typing import ClassVar, Literal, Mapping, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -23,16 +24,41 @@ CONTRACT_FILTERS = {
     "day_premium": {"label": "Day premium", "unit": "USD", "minimum": 0},
 }
 DERIVED_CONTRACT_FIELDS = frozenset({"day_premium"})
+# The open interest change since the previous session. Served, filtered and sorted by the realtime Screener only with
+# REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE=ON, so these are kept out of CONTRACT_FILTERS: with the switch off the catalog
+# and the request contract stay exactly as they were.
+OI_CHANGE_CONTRACT_FILTERS = {
+    "open_interest_change": {"label": "OI change", "unit": "contracts", "integer": True},
+    "open_interest_change_fraction": {"label": "Relative OI change", "unit": "fraction"},
+}
+OPTIONS_SCREEN_OI_CHANGE_SWITCH = "REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE"
+
+
+def options_screen_oi_change_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """`REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE`: unset, blank or OFF leaves the Options Screener as it was; ON adds the
+    open interest change per contract, its two fields and its two screens. Anything else raises."""
+    raw = (os.environ if environ is None else environ).get(OPTIONS_SCREEN_OI_CHANGE_SWITCH)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "ON"):
+        raise ValueError(f"{OPTIONS_SCREEN_OI_CHANGE_SWITCH} must be OFF or ON, not {raw!r}")
+    return value == "ON"
+
+
+def contract_filters(*, oi_change: bool = False) -> dict[str, dict]:
+    """The Screener's filter and sort fields; the open interest change fields only when the caller serves them."""
+    return {**CONTRACT_FILTERS, **OI_CHANGE_CONTRACT_FILTERS} if oi_change else CONTRACT_FILTERS
 
 ContractField = Literal[
     "calendar_dte", "model_mark", "spot", "absolute_delta", "local_iv", "local_gamma",
     "local_theta_per_day", "local_vega_per_vol_point", "otm_fraction", "day_volume",
     "open_interest", "volume_open_interest_ratio", "day_premium",
 ]
+OiChangeContractField = Literal[get_args(ContractField) + tuple(OI_CHANGE_CONTRACT_FILTERS)]  # type: ignore[valid-type]
 
 
 class ContractRange(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    specifications: ClassVar[Mapping[str, dict]] = CONTRACT_FILTERS
     field: ContractField
     minimum: float | None = None
     maximum: float | None = None
@@ -43,7 +69,7 @@ class ContractRange(BaseModel):
             raise ValueError("a filter requires at least one bound")
         if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
             raise ValueError("minimum exceeds maximum")
-        specification = CONTRACT_FILTERS[self.field]
+        specification = self.specifications[self.field]
         for value in (self.minimum, self.maximum):
             if value is None:
                 continue
@@ -59,6 +85,8 @@ class ScreenOverrides(BaseModel):
     .customize_screen). Only criteria the screen already has can be changed; `None` removes a criterion."""
     model_config = ConfigDict(extra="forbid")
     minimums: dict[str, float | None] = Field(default_factory=dict, max_length=32)
+    # Nov 22: the same for a screen's upper bounds (`<=` / `<` criteria: delta, DTE, OI change). Empty = unchanged.
+    maximums: dict[str, float | None] = Field(default_factory=dict, max_length=32)
     tier_minimums: dict[str, dict[str, float]] = Field(default_factory=dict, max_length=8)
     exclude_calendar_dte: tuple[int, ...] | None = Field(default=None, max_length=32)
     caps: dict[Literal["per_underlying", "total"], int | None] | None = None
@@ -85,6 +113,18 @@ class EligibleChainQuery(BaseModel):
         if self.screen_overrides is not None and self.screen_id is None:
             raise ValueError("screen overrides need a built-in screen")
         return self
+
+
+class OiChangeContractRange(ContractRange):
+    specifications: ClassVar[Mapping[str, dict]] = contract_filters(oi_change=True)
+    field: OiChangeContractField
+
+
+class OiChangeEligibleChainQuery(EligibleChainQuery):
+    """The realtime Screener's request with REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE=ON: the same query, which may also
+    filter and sort by the open interest change fields."""
+    filters: tuple[OiChangeContractRange, ...] = Field(default=(), max_length=len(OiChangeContractRange.specifications))
+    sort: OiChangeContractField = "day_volume"
 
 
 def contract_filter_sql(request: EligibleChainQuery) -> tuple[str, tuple[object, ...]]:

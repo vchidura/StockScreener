@@ -64,6 +64,12 @@ from .option_source_flow import (
 )
 from .advanced_options_window_snapshot import snapshot_then_write, window_input_snapshot_enabled  # G102 R93
 from .advanced_options_checkpoint_ahead import CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW, checkpoint_ahead_mode  # G102 R102
+from .advanced_options_underlying_degrade import (  # G102 R106 degrade
+    OPTION_UNDERLYING_UNAVAILABLE,
+    OPTION_UNDERLYINGS_DEGRADED,
+    degrade_within_cap,
+    underlying_degrade_mode,
+)
 
 
 ROLLING_PRODUCER_VERSION = "advanced-options-rolling-producer-v1"
@@ -73,6 +79,8 @@ OPTION_EVENT_UNDERLYING_NOT_ALIGNED = "OPTION_EVENT_UNDERLYING_NOT_ALIGNED"
 _TOLERATING_EVIDENCE_KINDS = frozenset({
     "UNRESOLVED_GAPS",
     "EXCLUDED_CONTRACT",
+    # G102 R106 degrade (REALTIME_V3_UNDERLYING_DEGRADE=ON only): a name set aside for the window. No such row otherwise.
+    "DEGRADED_UNDERLYING",
 })
 
 
@@ -1515,6 +1523,7 @@ def _excluded_by_underlying(
     heads_reasons: tuple[str, ...],
     *,
     ticks_judged: bool,
+    degrade_preview: bool | None = None,
 ) -> ExcludedByUnderlying:
     """G102 R104 / R106: the left-out contracts per underlying, named by the underlying's ticker (its security id when
     the scope has no ticker for it). Reads nothing; the same limit as `_market_state`."""
@@ -1541,6 +1550,8 @@ def _excluded_by_underlying(
         over_limit=tuple(sorted(over_limit)),
         heads_reasons=tuple(sorted(set(heads_reasons))),
         ticks_judged=ticks_judged,
+        underlyings=len(contracts_by_underlying),
+        degrade_preview=degrade_preview,
     )
 
 
@@ -1552,10 +1563,14 @@ def _market_state(
     evidence: list[AdvancedOptionsRollingProducerEvidence],
     *,
     diagnostics: list | None = None,
+    degraded_out: list | None = None,
 ) -> tuple[
     tuple[AdvancedOptionsUnderlyingTick | UnderlyingSnapshotTick, ...],
     str,
 ] | None:
+    """`degraded_out` (G102 R106 degrade, REALTIME_V3_UNDERLYING_DEGRADE=ON only): receives one
+    (ticker, contracts left out, contracts, ((reason, contracts), ...)) per name this check set aside; stays empty
+    otherwise."""
     option_ids = tuple(sorted({
         int(row["instrument_id"]) for row in contracts
     }))
@@ -1719,23 +1734,35 @@ def _market_state(
             reasons=(OPTION_CONTRACTS_EXCLUDED, *sorted(contract_reasons)),
         ))
     heads_reasons = tuple(reasons)  # G102 R104 / R106: the heads' reasons that are no single name's
-    for members in contracts_by_underlying.values():
+    limit_reasons: list[str] = []
+    over_limit_ids: list[str] = []
+    for security_id, members in contracts_by_underlying.items():
         out = members.intersection(excluded)
         if excluded_contract_share_exceeded(len(out), len(members)):
-            reasons.append(OPTION_CONTRACTS_EXCLUDED_ABOVE_LIMIT)
-            reasons.extend(
+            over_limit_ids.append(security_id)
+            limit_reasons.append(OPTION_CONTRACTS_EXCLUDED_ABOVE_LIMIT)
+            limit_reasons.extend(
                 reason
                 for instrument_id in sorted(out)
                 for reason in sorted(excluded[instrument_id])
             )
-    if diagnostics is not None:
-        diagnostics.append(_excluded_by_underlying(
-            contracts_by_underlying,
-            excluded,
-            equities,
-            heads_reasons,
-            ticks_judged=not reasons,
-        ))
+    # G102 R106 degrade (REALTIME_V3_UNDERLYING_DEGRADE; read only when a name is above the limit, so a window with
+    # none is the same in every mode). ON: names above the limit, within the cap, not every name, and no other heads
+    # reason -> they are set aside and the check goes on. Otherwise (OFF, RECORD, above the cap): today's block.
+    degrade_mode = underlying_degrade_mode() if over_limit_ids else "OFF"
+    degrade_possible = (
+        bool(over_limit_ids)
+        and not heads_reasons
+        and degrade_within_cap(len(over_limit_ids), len(contracts_by_underlying))
+    )
+    degraded_ids = (
+        tuple(over_limit_ids)
+        if degrade_mode == "ON" and degrade_possible
+        else ()
+    )
+    if not degraded_ids:
+        reasons.extend(limit_reasons)
+    ticks_judged = not reasons
     digest = (
         canonical_sha256({
             "option_heads": tuple(
@@ -1750,10 +1777,13 @@ def _market_state(
             tuple(tuple(row.values()) for row in rows)
         )
     )
-    ticks: list[
-        AdvancedOptionsUnderlyingTick | UnderlyingSnapshotTick
-    ] = []
-    if not reasons:
+
+    def judge_ticks(reasons, set_aside_ids):
+        """The underlying ticks (appends what blocks to `reasons`). `set_aside_ids` (G102 R106 degrade; () = today):
+        a name set aside with no contract left to date its options takes its price's own clock."""
+        ticks: list[
+            AdvancedOptionsUnderlyingTick | UnderlyingSnapshotTick
+        ] = []
         option_time_by_security = {}
         for row in contracts:
             instrument_id = int(row["instrument_id"])
@@ -1778,6 +1808,14 @@ def _market_state(
                 )
                 # After a feed gap the newest option event can predate the price by
                 # more than the limit. That window waits; it must not crash the role (G67).
+                if (
+                    str(equity["security_id"]) in set_aside_ids
+                    and str(equity["security_id"])
+                    not in option_time_by_security
+                ):
+                    option_time_by_security[
+                        str(equity["security_id"])
+                    ] = min(snapshot.market_time, plan.known_at)
                 try:
                     ticks.append(UnderlyingSnapshotTick(
                         instrument_id=instrument_id,
@@ -1797,6 +1835,15 @@ def _market_state(
                 continue
             quote_row = by_key[("Q", instrument_id)]
             trade_row = by_key[("T", instrument_id)]
+            if (
+                str(equity["security_id"]) in set_aside_ids
+                and str(equity["security_id"])
+                not in option_time_by_security
+            ):
+                option_time_by_security[str(equity["security_id"])] = max(
+                    quote_row["event_at"],
+                    trade_row["event_at"],
+                )
             quote = MaterializedQuote(
                 journal_generation=UUID(str(quote_row["journal_generation"])),
                 stream_session_id=UUID(str(quote_row["session_id"])),
@@ -1863,6 +1910,72 @@ def _market_state(
             if tick.availability is not RollingAvailability.READY:
                 reasons.extend(tick.reason_codes)
             ticks.append(tick)
+        return ticks
+
+    ticks: list[
+        AdvancedOptionsUnderlyingTick | UnderlyingSnapshotTick
+    ] = []
+    if not reasons:
+        ticks = judge_ticks(reasons, degraded_ids)
+        if reasons and degraded_ids:
+            # A tick blocks the window anyway: it blocks as today, with today's limit codes beside the tick's.
+            reasons.extend(limit_reasons)
+            degraded_ids = ()
+    degrade_preview = None
+    if degrade_mode == "RECORD" and degrade_possible:
+        # RECORD: would the tick step pass with the names set aside? Reads nothing, changes nothing, never raises.
+        try:
+            preview_reasons: list[str] = []
+            judge_ticks(preview_reasons, tuple(over_limit_ids))
+            degrade_preview = not preview_reasons
+        except Exception:  # noqa: BLE001 - a preview never fails the check
+            degrade_preview = None
+    if diagnostics is not None:
+        diagnostics.append(_excluded_by_underlying(
+            contracts_by_underlying,
+            excluded,
+            equities,
+            heads_reasons,
+            ticks_judged=ticks_judged,
+            degrade_preview=degrade_preview,
+        ))
+    if degraded_ids:
+        ticker_by_security = {
+            str(row["security_id"]): str(row["ticker"])
+            for row in equities
+        }
+        for security_id in sorted(
+            degraded_ids,
+            key=lambda value: ticker_by_security.get(value, value),
+        ):
+            members = contracts_by_underlying[security_id]
+            out = members.intersection(excluded)
+            reason_counts: dict[str, int] = {}
+            for instrument_id in out:
+                for reason in excluded[instrument_id]:
+                    reason_counts[reason] = reason_counts.get(reason, 0) + 1
+            member = (
+                ticker_by_security.get(security_id, security_id),
+                len(out),
+                len(members),
+                tuple(sorted(reason_counts.items())),
+            )
+            evidence.append(_evidence(
+                "DEGRADED_UNDERLYING",
+                member[0],
+                RollingAvailability.READY,
+                member,
+                known_at=plan.known_at,
+                valid_until=plan.valid_until,
+                reasons=(
+                    OPTION_UNDERLYINGS_DEGRADED,
+                    OPTION_UNDERLYING_UNAVAILABLE,
+                    OPTION_CONTRACTS_EXCLUDED_ABOVE_LIMIT,
+                    *reason_counts,
+                ),
+            ))
+            if degraded_out is not None:
+                degraded_out.append(member)
     evidence.append(_evidence(
         "MARKET_STATE_HEADS",
         str(plan.source_flow.journal_generation),
@@ -2213,6 +2326,7 @@ def assemble_advanced_options_rolling_state_cursor(
     checkpoint_hashes = _checkpoints(cursor, plan, evidence)
     _equity_live_head_source(cursor, plan, evidence)
     diagnostics: list[ExcludedByUnderlying] = []  # G102 R104 / R106: the window's log lines only, never hashed
+    degraded_underlyings: list = []  # G102 R106 degrade: the names this check set aside (ON only; empty otherwise)
     market_state = _market_state(
         cursor,
         plan,
@@ -2220,6 +2334,7 @@ def assemble_advanced_options_rolling_state_cursor(
         equities,
         evidence,
         diagnostics=diagnostics,
+        degraded_out=degraded_underlyings,
     )
     excluded_by_underlying = diagnostics[0] if diagnostics else None
     volumes = _volumes(cursor, plan, contracts, evidence)
@@ -2274,11 +2389,17 @@ def assemble_advanced_options_rolling_state_cursor(
             for reason in row.reason_codes
             if row.member_kind == "UNRESOLVED_GAPS"
             or reason == OPTION_CONTRACTS_EXCLUDED
+            or reason == OPTION_UNDERLYINGS_DEGRADED
         })),
         excluded_contracts=tuple(
             (row.member_key, row.reason_codes)
             for row in evidence
             if row.member_kind == "EXCLUDED_CONTRACT"
+        ),
+        **(
+            {"degraded_underlyings": tuple(degraded_underlyings)}
+            if degraded_underlyings
+            else {}
         ),
     )
     evidence.append(_evidence(

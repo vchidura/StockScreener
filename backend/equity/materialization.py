@@ -37,6 +37,9 @@ from .domain import (
     SecurityReferenceRevision,
 )
 from .polygon import canonical_json, sha256_json
+from .plan_switches import plan_stops_beyond_entry
+from .plan_switches import setup_grade_rule
+from .plan_switches import setup_atr_method, setup_rsi_method
 from .setup_composition import (
     compose_setup_confluence,
     compose_setup_direction,
@@ -536,6 +539,8 @@ def materialize_equity_evidence(
         frame,
         interval,
         input_includes_forming_bar=False,
+        rsi_method=setup_rsi_method(),  # TP8: OFF (default) = as before
+        atr_method=setup_atr_method(),
     )
     technical_levels = []
     for price, name, source in (
@@ -640,6 +645,9 @@ def materialize_equity_evidence(
         bearish_bounce=portal_strategies.bearish_bounce,
         fibonacci=portal_strategies.fibonacci,
         directional_brackets=True,
+        # R86: only the page's plan. The forced levels below (read by the Options package context and O3) keep
+        # bracketing the close.
+        stops_beyond_entry=plan_stops_beyond_entry(),
     )
     directional_levels = {}
     if level_directions:
@@ -724,7 +732,9 @@ def materialize_equity_evidence(
         "timing": timing,
         "duration": compose_setup_duration(portal_strategies.moving_average),
         "confluence": compose_setup_confluence(
-            direction_composition.signal_reasons
+            direction_composition.signal_reasons,
+            direction=direction_composition,
+            grade_rule=setup_grade_rule(),  # TP4: OFF (default) = as before
         ),
         "strategy_results": {
             "ma_crossover": ({

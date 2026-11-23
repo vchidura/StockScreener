@@ -16,7 +16,9 @@ if str(BACKEND_DIR) not in sys.path:
 
 from realtime.database_access import RealtimeDatabaseRole  # noqa: E402
 from realtime.database_access_v2 import API_ROLE, V2AccessConfig, V2ConnectionProvider  # noqa: E402
-from realtime.portal_api import build_realtime_portal_repositories, create_realtime_portal_app  # noqa: E402
+from realtime.portal_api import (  # noqa: E402
+    PortalReadCapacityTimeout, build_realtime_portal_repositories, create_realtime_portal_app,
+)
 from realtime.stage_database_v2 import V2WorkerDatabase  # noqa: E402
 
 
@@ -64,7 +66,8 @@ class V2ApiDatabase(V2WorkerDatabase):
             timeout=self._acquire_timeout_seconds
         )
         if not acquired:
-            raise RuntimeError("V2 API database transaction capacity timed out")
+            # R91: still a RuntimeError with the same message; the portal answers it with a 503 that says so.
+            raise PortalReadCapacityTimeout("V2 API database transaction capacity timed out")
         try:
             with self._provider.transaction(
                 API_ROLE,

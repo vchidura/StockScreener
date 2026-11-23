@@ -53,6 +53,10 @@ from realtime.advanced_options_stale_snapshot_wait import (  # noqa: E402
     announce_stale_snapshot_retry_wait,
     stale_snapshot_retry_wait_seconds,
 )
+from realtime.advanced_options_snapshot_underlying_degrade import (  # noqa: E402
+    snapshot_underlying_degrade_mode,
+    start_snapshot_underlying_degrade,
+)
 from realtime.advanced_options_uscan import (  # noqa: E402
     start_uscan,
     uscan_mode,
@@ -111,6 +115,9 @@ def parse_args(argv=None):
     # G102 R107 (Nov 21): an invalid REALTIME_V3_STALE_SNAPSHOT_RETRY_WAIT (only OFF or whole seconds 5..60) stops the
     # scheduler at start as well.
     stale_snapshot_retry_wait_seconds()
+    # G102 R106 (Nov 22): an invalid REALTIME_V3_SNAPSHOT_UNDERLYING_DEGRADE (only OFF or RECORD; ON is refused with
+    # its reason) stops the scheduler at start as well.
+    snapshot_underlying_degrade_mode()
     return args
 
 
@@ -158,6 +165,11 @@ def main(argv=None):
     stale_retry = {} if stale_retry_seconds is None else {
         "stale_retry": StaleSnapshotRetryWait(stale_retry_seconds, sleep=stop.wait),
     }
+    # G102 R106: OFF (unset) passes nothing and logs nothing, so the cycle call is the same as before; RECORD passes the
+    # recorder (log lines only).
+    snapshot_degrade_record = start_snapshot_underlying_degrade()
+    if snapshot_degrade_record is not None:
+        stale_retry = {**stale_retry, "snapshot_degrade": snapshot_degrade_record}
     planner = AdvancedEquityLifecyclePlanner()
     # G74: Equity windows whose Options snapshot was stale; never retried in this process (bounded, newest kept).
     skipped = deque(maxlen=256)

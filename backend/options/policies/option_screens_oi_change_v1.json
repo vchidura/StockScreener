@@ -1,0 +1,36 @@
+{
+  "schema_version": "options-screen-catalog-v1",
+  "purpose": "Options Screener definitions over the day-over-day open interest change. Listed and run only with REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE=ON: the rows carry the change only then. The thresholds (1000 contracts and 25% of the previous open interest) are those of the scheduler's open interest change record (realtime/advanced_options_oi_change.py).",
+  "screens": [
+    {
+      "schema_version": "options-screen-v1",
+      "id": "oi-change-opened",
+      "version": 1,
+      "name": "Open interest change: positions opened",
+      "summary": "Contracts whose open interest rose by at least 1000 and at least 25% from the previous session. The chain's open interest is the prior settlement, so the change shown is what was opened during the PREVIOUS session; it does not say who traded or in which direction. Activity information only, not a trade recommendation.",
+      "rule": {"all": [
+        {"field": "open_interest_change", "op": ">=", "value": 1000},
+        {"field": "open_interest_change_fraction", "op": ">=", "value": 0.25}
+      ]},
+      "sort": "open_interest_change",
+      "descending": true,
+      "caps": {"per_underlying": 5, "total": 40},
+      "source": "Open interest of the chain capture minus the previous session's close snapshot (rt.option_breadth_daily), matched per contract"
+    },
+    {
+      "schema_version": "options-screen-v1",
+      "id": "oi-change-closed",
+      "version": 1,
+      "name": "Open interest change: positions closed",
+      "summary": "Contracts whose open interest fell by at least 1000 and at least 25% from the previous session. The chain's open interest is the prior settlement, so the change shown is what was closed during the PREVIOUS session; it does not say who traded or in which direction. Activity information only, not a trade recommendation.",
+      "rule": {"all": [
+        {"field": "open_interest_change", "op": "<=", "value": -1000},
+        {"field": "open_interest_change_fraction", "op": "<=", "value": -0.25}
+      ]},
+      "sort": "open_interest_change",
+      "descending": false,
+      "caps": {"per_underlying": 5, "total": 40},
+      "source": "Open interest of the chain capture minus the previous session's close snapshot (rt.option_breadth_daily), matched per contract"
+    }
+  ]
+}

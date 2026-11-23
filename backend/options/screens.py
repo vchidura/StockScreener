@@ -7,7 +7,8 @@ definition for every row it serves (published and breadth). A later natural-lang
 nothing else, so it is checked by the same schema before it runs (docs/OPTIONS_SCREENS_FUTURE_DESIGN.md).
 
 Built-in screens live in `options/policies/option_screens_v1.json`; each is identified by its id, version and the hash
-of its canonical document.
+of its canonical document. The open interest change screens (`option_screens_oi_change_v1.json`) exist only with
+`REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE=ON`.
 """
 from __future__ import annotations
 
@@ -20,15 +21,19 @@ from typing import Literal, Mapping, Sequence, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from options.discovery import CONTRACT_FILTERS
+from options.discovery import CONTRACT_FILTERS, OI_CHANGE_CONTRACT_FILTERS
 
 SCREEN_SCHEMA_VERSION = "options-screen-v1"
 BUILTIN_SCREENS_PATH = Path(__file__).resolve().parent / "policies" / "option_screens_v1.json"
+# The screens over the open interest change: a file of their own, listed and run only with
+# REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE=ON (the rows carry the change only then).
+OI_CHANGE_SCREENS_PATH = Path(__file__).resolve().parent / "policies" / "option_screens_oi_change_v1.json"
 # Fields a rule may read: the published contract fields plus the values the evaluator derives for every row.
 DERIVED_FIELDS = {
     "day_premium": "Day volume x option mark x 100 (USD); unavailable without both",
 }
-SCREEN_FIELDS = tuple(sorted(set(CONTRACT_FILTERS) | set(DERIVED_FIELDS)))
+_FIELD_SPECIFICATIONS = {**CONTRACT_FILTERS, **OI_CHANGE_CONTRACT_FILTERS}
+SCREEN_FIELDS = tuple(sorted(set(_FIELD_SPECIFICATIONS) | set(DERIVED_FIELDS)))
 ScreenField = Literal[SCREEN_FIELDS]  # type: ignore[valid-type]
 ScreenOperator = Literal[">=", ">", "<=", "<", "==", "!=", "in", "not_in"]
 _ID = r"^[a-z0-9][a-z0-9-]{0,63}$"
@@ -152,6 +157,21 @@ def derive_screen_fields(row: Mapping[str, object]) -> dict[str, object]:
     return {"day_premium": None if premium is None else format(premium.quantize(Decimal("0.01")), "f")}
 
 
+def open_interest_change_fields(row: Mapping[str, object], previous: Mapping[str, object]) -> dict[str, object]:
+    """One row's open interest beside the previous session's (`previous`: contract ticker -> open interest). The chain's
+    open interest is the prior settlement, so the change is what was opened or closed during the previous session.
+    Every key is always present; a value is None when it cannot be computed (no previous row, or a previous of 0 for
+    the fraction)."""
+    before = _number(previous.get(str(row.get("contract_ticker"))))
+    today = _number(row.get("open_interest"))
+    change = None if before is None or today is None else today - before
+    return {
+        "open_interest_previous": None if before is None else int(before),
+        "open_interest_change": None if change is None else int(change),
+        "open_interest_change_fraction": None if change is None or before <= 0 else round(float(change / before), 6),
+    }
+
+
 def _holds(rule, row: Mapping[str, object], parameters: Mapping[str, float]) -> bool:
     if isinstance(rule, AllOf):
         return all(_holds(child, row, parameters) for child in rule.all)
@@ -213,20 +233,38 @@ def evaluate_screen(
     }
 
 
-@lru_cache(maxsize=1)
-def builtin_screens() -> dict[str, ScreenDefinition]:
-    document = json.loads(BUILTIN_SCREENS_PATH.read_text(encoding="utf-8"))
+def _load_screens(path: Path) -> dict[str, ScreenDefinition]:
+    document = json.loads(path.read_text(encoding="utf-8"))
     screens = [ScreenDefinition.model_validate(item) for item in document["screens"]]
     if len({screen.id for screen in screens}) != len(screens):
         raise ValueError("built-in screen ids must be unique")
     return {screen.id: screen for screen in screens}
 
 
+@lru_cache(maxsize=1)
+def builtin_screens() -> dict[str, ScreenDefinition]:
+    return _load_screens(BUILTIN_SCREENS_PATH)
+
+
+@lru_cache(maxsize=1)
+def oi_change_screens() -> dict[str, ScreenDefinition]:
+    screens = _load_screens(OI_CHANGE_SCREENS_PATH)
+    if set(screens) & set(builtin_screens()):
+        raise ValueError("built-in screen ids must be unique")
+    return screens
+
+
+def available_screens(*, oi_change: bool = False) -> dict[str, ScreenDefinition]:
+    """The screens a request may name: the built-in ones, and the open interest change screens when the caller serves
+    the open interest change (off: not listed, and their ids are unknown like any other)."""
+    return {**builtin_screens(), **oi_change_screens()} if oi_change else builtin_screens()
+
+
 def rule_labels(rule, parameters: TierParameters | None = None) -> list[str]:
     """Plain lines describing a rule (the page shows them; per-tier values are spelled out)."""
     def label(node) -> str:
         if isinstance(node, Comparison):
-            field = CONTRACT_FILTERS.get(node.field, {}).get("label") or node.field.replace("_", " ")
+            field = _FIELD_SPECIFICATIONS.get(node.field, {}).get("label") or node.field.replace("_", " ")
             if node.parameter is not None and parameters is not None:
                 values = ", ".join(
                     f"{tier} {values[node.parameter]:g}" for tier, values in sorted(parameters.values.items())
@@ -250,6 +288,8 @@ def customize_screen(definition: ScreenDefinition, overrides) -> ScreenDefinitio
     the criteria it has; the result is validated as a screen like any other."""
     leaves = definition.rule.all if isinstance(definition.rule, AllOf) else (definition.rule,)
     rule_fields = set()
+    maximum_fields = set()
+    maximums = getattr(overrides, "maximums", None) or {}
     kept = []
     tier_parameters = {}
     for leaf in leaves:
@@ -273,8 +313,17 @@ def customize_screen(definition: ScreenDefinition, overrides) -> ScreenDefinitio
                 if minimum is None:
                     continue
                 document = {**document, "value": float(minimum)}
+        elif not negated and node.op in ("<=", "<") and node.value is not None and not isinstance(node.value, tuple):
+            # Nov 22: an upper bound of the screen (delta <= 0.30, DTE <= 45, OI change <= -1000) is editable too.
+            maximum_fields.add(node.field)
+            if node.field in maximums:
+                maximum = maximums[node.field]
+                if maximum is None:
+                    continue
+                document = {**document, "value": float(maximum)}
         kept.append(document)
     unknown = set(overrides.minimums) - rule_fields
+    unknown |= {f"{field} (maximum)" for field in set(maximums) - maximum_fields}
     unknown |= set(overrides.tier_minimums) - set(tier_parameters)
     if overrides.exclude_calendar_dte is not None and "exclude_calendar_dte" not in rule_fields:
         unknown.add("exclude_calendar_dte")
@@ -321,7 +370,7 @@ def screen_criteria(rule, parameters: TierParameters | None) -> list[dict[str, o
     return criteria
 
 
-def builtin_screen_catalog() -> list[dict[str, object]]:
+def builtin_screen_catalog(*, oi_change: bool = False) -> list[dict[str, object]]:
     return [
         {
             "id": screen.id, "version": screen.version, "sha256": screen.sha256, "name": screen.name,
@@ -331,6 +380,8 @@ def builtin_screen_catalog() -> list[dict[str, object]]:
             "criteria": screen_criteria(screen.rule, screen.parameters),
             "tiers": None if screen.parameters is None else screen.parameters.underlying_tiers,
             "source": screen.source,
+            # Nov 22: this API applies `screen_overrides.maximums`; the page sends them only when it sees this.
+            "maximums_editable": True,
         }
-        for screen in builtin_screens().values()
+        for screen in available_screens(oi_change=oi_change).values()
     ]

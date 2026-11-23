@@ -292,8 +292,28 @@ export const greekName = (greek: string) => GREEK_NAMES[greek] ?? greek
 export const SCOPE_LABELS: Record<string, string> = { '0dte': '0 DTE', '7d': '≤ 7 days', all: 'All captured' }
 export const WEIGHT_LABELS: Record<string, string> = { oi: 'Open interest', oi_volume: 'OI + today’s volume (est.)' }
 
+/** When contracts expiring on a regular session stop trading; the text used whenever the API's close is not known. */
+export const REGULAR_EXPIRY_CLOSE_LABEL = '4:00 PM ET'
+
+/**
+ * G102 R80 (Nov 22): the time today's expiries stop trading, for the 0 DTE texts: the exchange calendar's close of the
+ * read's session from the API ("1:00 PM ET" on an early-close day). The regular "4:00 PM ET" when the close is absent,
+ * unreadable or belongs to another session than the read's.
+ */
+export function expiryCloseLabel(sessionClose?: string | null, sessionDate?: string | null): string {
+  const close = sessionClose ? Date.parse(sessionClose) : NaN
+  if (!Number.isFinite(close) || !sessionDate) return REGULAR_EXPIRY_CLOSE_LABEL
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit', hour: 'numeric', minute: '2-digit',
+    hour12: true,
+  }).formatToParts(new Date(close)).map(part => [part.type, part.value]))
+  if (`${parts.year}-${parts.month}-${parts.day}` !== sessionDate) return REGULAR_EXPIRY_CLOSE_LABEL
+  return `${parts.hour}:${parts.minute} ${parts.dayPeriod} ET`
+}
+
 /** What an unavailable read means for the reader, with the scope to try instead when there is one. */
-export function unavailableText(reason: string | null | undefined, underlyer: string, scope: string): { title: string; detail: string; tryScope?: string } {
+export function unavailableText(reason: string | null | undefined, underlyer: string, scope: string,
+  closeLabel: string = REGULAR_EXPIRY_CLOSE_LABEL): { title: string; detail: string; tryScope?: string } {
   switch (reason) {
     case 'NO_CHAIN_CAPTURE':
       return { title: 'No chain capture yet', detail: `No stored option chain for ${underlyer} in this session yet. Chains are captured every 5 minutes during the session.` }
@@ -304,7 +324,7 @@ export function unavailableText(reason: string | null | undefined, underlyer: st
         ? { title: 'Nothing expires today', detail: `No ${underlyer} expiry in the captured chain ends today.`, tryScope: '7d' }
         : { title: 'No contracts in this range', detail: `The captured ${underlyer} chain has no expiry in ${SCOPE_LABELS[scope] ?? scope}.`, tryScope: 'all' }
     case 'SCOPE_EXPIRED':
-      return { title: 'Today’s expiries have closed', detail: 'Contracts expiring today stopped trading at 4:00 PM ET; this capture has no live 0 DTE contract.', tryScope: 'all' }
+      return { title: 'Today’s expiries have closed', detail: `Contracts expiring today stopped trading at ${closeLabel}; this capture has no live 0 DTE contract.`, tryScope: 'all' }
     case 'NO_EXPOSURE_IN_SCOPE':
       return { title: 'No exposure in this range', detail: 'No contract in this range has both a weight and a Greek.', tryScope: scope === 'all' ? undefined : 'all' }
     default:
@@ -424,8 +444,11 @@ function sideOfSpot(fraction: number): string {
  * time in ET, marked stale when older than 10 minutes while the market is open. No advice; it always ends with
  * "Context, not a trade signal." Levels are gamma levels in every Greek view; the expiring share is the shown Greek's.
  * `marketOpen` is whether the read's session is today's and the clock is in regular hours (the caller decides).
+ * `expiryCloseLabel` (G102 R80) is when today's expiries stop trading; "4:00 PM ET" when the caller gives none.
  */
-export function exposureSummary(read: SummaryRead, context: { nowMs: number; marketOpen: boolean }): ExposureSummary {
+export function exposureSummary(read: SummaryRead,
+  context: { nowMs: number; marketOpen: boolean; expiryCloseLabel?: string }): ExposureSummary {
+  const closeLabel = context.expiryCloseLabel ?? REGULAR_EXPIRY_CLOSE_LABEL
   const tokens: SummaryToken[] = []
   const say = (text: string, extra: Omit<SummaryToken, 'text'> = {}) => { tokens.push({ text, ...extra }) }
   const underlyer = read.underlyer
@@ -474,7 +497,7 @@ export function exposureSummary(read: SummaryRead, context: { nowMs: number; mar
     const greek = greekName(read.greek).toLowerCase()
     const share = read.expiring_today_share
     say(share != null && share > 0
-      ? `${formatPercent(share)} of captured ${greek} exposure (gross) expires today at 4:00 PM ET. `
+      ? `${formatPercent(share)} of captured ${greek} exposure (gross) expires today at ${closeLabel}. `
       : `No captured ${greek} exposure expires today. `)
   }
 

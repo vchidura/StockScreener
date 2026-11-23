@@ -17,6 +17,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from equity.plan_switches import validate_plan_switches  # noqa: E402
 from options.calendar import OptionExchangeCalendar  # noqa: E402
 from realtime.advanced_ingress_runtime_profile import (  # noqa: E402
     load_advanced_ingress_runtime_catalog,
@@ -476,6 +477,8 @@ def main(
     clock: Callable[[], datetime] | None = None,
 ) -> int:
     args = parse_args(argv)
+    # R86: an invalid plan switch refuses the start (the projection would otherwise fail at its first window).
+    validate_plan_switches()
     args.report_directory.mkdir(parents=True, exist_ok=True)
     config = RealtimeV2PipelineConfig.from_mapping(
         os.environ,

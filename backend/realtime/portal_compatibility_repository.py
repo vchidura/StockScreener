@@ -134,6 +134,19 @@ def options_alert_valuation_enabled() -> bool:
     return os.environ.get(OPTIONS_ALERT_VALUATION_SWITCH, "OFF").strip().upper() == "ON"
 
 
+# A stored close snapshot's open interest does not change: the previous session's values are kept per session, previous
+# session and names (two sessions at most are read at a time).
+_SCREEN_PREVIOUS_OPEN_INTEREST = BoundedCache(4)
+
+
+def _options_screen_oi_change() -> bool:
+    """`REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE=ON` adds the day-over-day open interest change to the Options Screener's
+    rows; unset, blank or OFF (the default) reads as before, with no extra SQL. Anything else raises."""
+    from options.discovery import options_screen_oi_change_enabled
+
+    return options_screen_oi_change_enabled()
+
+
 def _options_pages_before_first_window() -> bool:
     """Nov 21 (`options_pages_before_first_window`): `REALTIME_V2_OPTIONS_PAGES_BEFORE_FIRST_WINDOW=ON` answers current
     Flow / Activity / Screener reads from the session's stored rows between the open and its first Options release;
@@ -888,6 +901,72 @@ def _option_breadth(cursor, publication, *, cutoff):
         return None
 
 
+def _previous_open_interest(cursor, *, session_date: date, underlyings) -> dict[str, int] | None:
+    """The previous session's open interest per contract from the close snapshots (`rt.option_breadth_daily`: the
+    newest session before `session_date`), for the Screener's open interest change. An empty map when no earlier
+    session is stored; None when it cannot be read: the rows are then served with the change null, and the caller says
+    so (INV-9). A savepoint keeps a failed read from aborting the read's transaction."""
+    names = tuple(sorted({str(item) for item in underlyings}))
+    saved = False
+    try:
+        cursor.execute("SAVEPOINT options_screen_oi_change")
+        saved = True
+        cursor.execute(
+            "SELECT max(session_date) AS previous_session FROM rt.option_breadth_daily WHERE session_date<%s",
+            (session_date,),
+        )
+        found = cursor.fetchone()
+        previous = None if found is None else found["previous_session"] if isinstance(found, Mapping) else found[0]
+        result: dict[str, int] | None = {}
+        if previous is not None:
+            key = (session_date, previous, names)
+            result = _SCREEN_PREVIOUS_OPEN_INTEREST.get(key)
+            if result is None:
+                cursor.execute(
+                    "SELECT contract_ticker,open_interest FROM rt.option_breadth_daily "
+                    "WHERE session_date=%s AND underlying=ANY(%s)",
+                    (previous, list(names)),
+                )
+                result = {}
+                for values in cursor.fetchall():
+                    ticker, open_interest = (
+                        (values["contract_ticker"], values["open_interest"]) if isinstance(values, Mapping) else values
+                    )
+                    if open_interest is not None:
+                        result[str(ticker)] = int(open_interest)
+                if result:
+                    _SCREEN_PREVIOUS_OPEN_INTEREST.put(key, result)
+        cursor.execute("RELEASE SAVEPOINT options_screen_oi_change")
+        return result
+    except Exception:  # noqa: BLE001
+        if saved:
+            try:
+                cursor.execute("ROLLBACK TO SAVEPOINT options_screen_oi_change")
+            except Exception:  # noqa: BLE001
+                _log_optional_read_failure("Options open interest change savepoint rollback failed")
+        _log_optional_read_failure("Options open interest change unavailable; serving the rows without it")
+        return None
+
+
+def _open_interest_change_read(previous) -> dict:
+    return _optional_read(
+        "screener_open_interest_change", served=previous is not None, source="CLOSE_SNAPSHOT",
+        fallback_source="NOT_SERVED", reason_code="OPEN_INTEREST_CHANGE_UNAVAILABLE",
+    )
+
+
+def _option_previous_open_interest(cursor, publication) -> dict[str, int] | None:
+    """`_previous_open_interest` for a release's session and names (the scope `_option_breadth` reads)."""
+    payload = getattr(publication, "_payload", None) or {}
+    try:
+        session_date = date.fromisoformat(str(payload["session_date"]))
+        underlyings = tuple(str(item) for item in payload["underlyers"])
+    except (KeyError, TypeError, ValueError):
+        _log_optional_read_failure("Options open interest change scope missing from the release; serving without it")
+        return None
+    return _previous_open_interest(cursor, session_date=session_date, underlyings=underlyings)
+
+
 class RealtimeOptionScreenerRepository(_RealtimeCompatibilityRepository):
     def eligible_chain(
         self,
@@ -975,6 +1054,8 @@ class RealtimeOptionScreenerRepository(_RealtimeCompatibilityRepository):
                             if active["provider_tier"] == "MASSIVE_ADVANCED"
                             else None
                         )
+                        oi_change = active["provider_tier"] == "MASSIVE_ADVANCED" and _options_screen_oi_change()
+                        previous = _option_previous_open_interest(cursor, publication) if oi_change else None
                         result = publication.query(
                             request,
                             cohort_id=cohort_id,
@@ -983,6 +1064,8 @@ class RealtimeOptionScreenerRepository(_RealtimeCompatibilityRepository):
                             **({} if breadth is None else {
                                 "breadth_rows": breadth[0], "breadth_coverage": breadth[1],
                             }),
+                            # A failed read still serves the keys, null on every row.
+                            **({"open_interest_previous": previous or {}} if oi_change else {}),
                         )
                         if active["provider_tier"] != "MASSIVE_ADVANCED":
                             return result
@@ -992,6 +1075,7 @@ class RealtimeOptionScreenerRepository(_RealtimeCompatibilityRepository):
                                 "screener_breadth", served=breadth is not None, source="BREADTH",
                                 fallback_source="RELEASE_ROWS", reason_code="BREADTH_UNAVAILABLE",
                             ),
+                            *((_open_interest_change_read(previous),) if oi_change else ()),
                         )
         requested = [request.underlyer] if request.underlyer else []
         return {

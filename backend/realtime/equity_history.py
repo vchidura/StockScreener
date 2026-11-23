@@ -405,7 +405,12 @@ def load_equity_history_cursor(
         "AND NOT EXISTS (SELECT 1 FROM ref.corporate_action_revisions AS prior "
         "WHERE prior.security_id=action.security_id "
         "AND prior.source=action.source AND prior.source_key=action.source_key "
-        "AND prior.payload_sha256=action.payload_sha256 "
+        # R84c (Nov 22): a split re-sent with fields added has a new payload hash but the same content (effective
+        # date, from, to), as R84b for the drift rule: it does not make the bars adjusted before it stale.
+        "AND (prior.payload_sha256=action.payload_sha256 "
+        "OR (prior.action_type='SPLIT' AND prior.effective_date=action.effective_date "
+        "AND prior.split_from IS NOT DISTINCT FROM action.split_from "
+        "AND prior.split_to IS NOT DISTINCT FROM action.split_to)) "
         "AND prior.received_at<=revision.observed_at)) "
         "AS stale_adjustment_lineage "
         "FROM rt.bar_revisions AS revision "

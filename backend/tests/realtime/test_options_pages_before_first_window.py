@@ -539,3 +539,204 @@ def test_routes_off_carry_no_marker(monkeypatch, release):
 
     assert flow.status_code == 200 and "phase" not in flow.json()
     assert flow.json()["data"]["session_date"] == PREVIOUS.isoformat()
+
+
+# --- Open interest change in the Screener (REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE, Nov 21) --------------------------------
+
+OI_SWITCH = "REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE"
+OI_FIELDS = ("open_interest_previous", "open_interest_change", "open_interest_change_fraction")
+# The previous session's close snapshot: the call had 200 open (300 today), the put none (900 today).
+DAILY = [
+    {"contract_ticker": "O:SPY261125C00610000", "open_interest": 200},
+    {"contract_ticker": "O:SPY261125P00590000", "open_interest": 0},
+]
+
+
+class _OiCursor(_Cursor):
+    def __init__(self, *, daily=DAILY, names=("QQQ", "SPY"), **arguments):
+        super().__init__(**arguments)
+        self.daily, self.names = daily, list(names)
+
+    def _answer(self, statement, parameters):
+        if "FROM rt.option_breadth_daily" in statement:
+            if "max(session_date)" in statement:
+                assert parameters == (SESSION,)
+                return [{"previous_session": PREVIOUS}]
+            assert parameters == (PREVIOUS, self.names)
+            return [dict(row) for row in self.daily]
+        return super()._answer(statement, parameters)
+
+    def oi_reads(self):
+        return [statement for statement in self.statements
+                if "option_breadth_daily" in statement or "options_screen_oi_change" in statement]
+
+
+@pytest.fixture
+def oi_change(monkeypatch):
+    from realtime import portal_compatibility_repository as repository
+
+    repository._SCREEN_PREVIOUS_OPEN_INTEREST._items.clear()
+    monkeypatch.setenv(OI_SWITCH, "ON")
+    yield
+    repository._SCREEN_PREVIOUS_OPEN_INTEREST._items.clear()
+
+
+def _oi(result):
+    return {row["contract_ticker"][-9:-8]: tuple(row[key] for key in OI_FIELDS) for row in result["data"]["rows"]}
+
+
+@pytest.mark.parametrize("value", (None, "", "OFF", "off"))
+def test_oi_change_off_reads_nothing_more_and_serves_the_rows_as_before(monkeypatch, release, value):
+    from realtime.advanced_options_breadth import breadth_screener_row
+
+    monkeypatch.setenv(SWITCH, "ON")
+    monkeypatch.delenv(OI_SWITCH, raising=False)
+    before = _OiCursor()
+    expected = _screener(before)
+    if value is not None:
+        monkeypatch.setenv(OI_SWITCH, value)
+    cursor = _OiCursor()
+
+    result = _screener(cursor)
+
+    assert result == expected and cursor.statements == before.statements and cursor.oi_reads() == []
+    # The served row is the chain capture's row and its day premium: no key of the open interest change.
+    assert [set(row) for row in result["data"]["rows"]] == [
+        set(breadth_screener_row(row)) | {"day_premium"} for row in BREADTH_ROWS]
+    assert [read["read"] for read in result["data"]["optional_reads"]] == ["screener_breadth"]
+    # The release path the same: the page is asked exactly as before.
+    asked = {}
+    monkeypatch.delenv(SWITCH)
+    monkeypatch.setattr(
+        "realtime.advanced_options_projection.AdvancedOptionsScreenerPagePublication.query",
+        lambda _self, _request, **arguments: asked.update(arguments) or {"available": True, "data": {"rows": []}},
+    )
+    released = _OiCursor()
+    _release_screener(monkeypatch, released)
+    assert set(asked) == {"cohort_id", "provider_tier", "scope_sha256", "breadth_rows", "breadth_coverage"}
+    assert released.oi_reads() == []
+
+
+def test_oi_change_on_since_open_rows_carry_the_change(monkeypatch, release, oi_change):
+    from options.discovery import OiChangeEligibleChainQuery
+
+    monkeypatch.setenv(SWITCH, "ON")
+    cursor = _OiCursor()
+
+    result = _screener(cursor, OiChangeEligibleChainQuery(sort="open_interest_change"))
+
+    assert result["phase"] == since_open.PHASE
+    # Sorted by the change: the put (0 -> 900, no fraction of 0) before the call (200 -> 300, +50%).
+    assert _oi(result) == {"P": (0, 900, None), "C": (200, 100, 0.5)}
+    assert [row["contract_type"] for row in result["data"]["rows"]] == ["PUT", "CALL"]
+    assert {read["read"]: read["status"] for read in result["data"]["optional_reads"]} == {
+        "screener_breadth": "AVAILABLE", "screener_open_interest_change": "AVAILABLE",
+    }
+    assert cursor.oi_reads() == [
+        "SAVEPOINT options_screen_oi_change",
+        "SELECT max(session_date) AS previous_session FROM rt.option_breadth_daily WHERE session_date<%s",
+        "SELECT contract_ticker,open_interest FROM rt.option_breadth_daily WHERE session_date=%s AND underlying=ANY(%s)",
+        "RELEASE SAVEPOINT options_screen_oi_change",
+    ]
+    filtered = _screener(_OiCursor(), OiChangeEligibleChainQuery(
+        filters=({"field": "open_interest_change_fraction", "minimum": 0.25},)))
+    assert _oi(filtered) == {"C": (200, 100, 0.5)}
+    # Neither contract moved by 1000: the screen is known and selects nothing.
+    screened = _screener(_OiCursor(), OiChangeEligibleChainQuery(screen_id="oi-change-opened"))
+    assert screened["data"]["rows"] == [] and screened["data"]["screen"]["id"] == "oi-change-opened"
+
+
+@pytest.mark.parametrize("fail", ("max(session_date)", "SELECT contract_ticker,open_interest"))
+def test_oi_change_read_failure_serves_the_rows_with_the_fields_null(monkeypatch, release, oi_change, fail):
+    monkeypatch.setenv(SWITCH, "ON")
+    cursor = _OiCursor(fail=(fail,))
+
+    result = _screener(cursor)
+
+    assert result["phase"] == since_open.PHASE and result["available"] is True
+    assert _oi(result) == {"C": (None, None, None), "P": (None, None, None)}
+    reads = {read["read"]: read for read in result["data"]["optional_reads"]}
+    assert reads["screener_breadth"]["status"] == "AVAILABLE"
+    assert reads["screener_open_interest_change"] == {
+        "read": "screener_open_interest_change", "status": "FALLBACK",
+        "reason_code": "OPEN_INTEREST_CHANGE_UNAVAILABLE", "serving_source": "NOT_SERVED",
+    }
+    assert cursor.oi_reads()[-1] == "ROLLBACK TO SAVEPOINT options_screen_oi_change"
+    assert "ROLLBACK TO SAVEPOINT options_pages_since_open_read" not in cursor.statements
+
+
+def test_oi_change_with_no_earlier_close_snapshot_serves_nulls_as_available(monkeypatch, release, oi_change):
+    monkeypatch.setenv(SWITCH, "ON")
+
+    result = _screener(_Cursor())  # this cursor answers the unknown statement with no row
+
+    assert _oi(result) == {"C": (None, None, None), "P": (None, None, None)}
+    assert {read["read"]: read["status"] for read in result["data"]["optional_reads"]} == {
+        "screener_breadth": "AVAILABLE", "screener_open_interest_change": "AVAILABLE",
+    }
+
+
+def _release_screener(monkeypatch, cursor, request=None):
+    """The Screener over a pinned release of the session (after its first window): the release's own page."""
+    from realtime import advanced_options_projection as projection
+
+    monkeypatch.setattr(projection, "_validate_page_identity", lambda *_a, **_k: None)
+    publication = projection.AdvancedOptionsScreenerPagePublication({
+        "provider_tier": ProviderTier.MASSIVE_ADVANCED.value, "scope_sha256": "a" * 64,
+        "session_date": SESSION.isoformat(), "underlyers": ["SPY"], "filter_values": {},
+        "rows": [{
+            "contract_ticker": "O:SPY261125C00600000", "underlying": "SPY", "contract_type": "CALL", "calendar_dte": 2,
+            "day_volume": 50, "open_interest": 4000, "mark": "3.00", "model_mark": "3.00", "contract_id": 7,
+            "volume_open_interest_ratio": "0.0125", "expiration_date": "2026-11-25", "strike": "600",
+        }],
+        "coverage": [{"underlying": "SPY", "market_time": CAPTURED.isoformat(), "observed_time": CAPTURED.isoformat()}],
+        "published_at": NOW.isoformat(), "policy_sha256": "p" * 64,
+    })
+    release = {
+        "release_id": str(RELEASE), "cutoff": PREVIOUS_CUTOFF, "scope_sha256": "a" * 64,
+        "retained_session_date": SESSION.isoformat(), "valid_until": None, "checked_at": None, "stale": False,
+        "staleness_seconds": 0, "serving_latest_available": False,
+    }
+    monkeypatch.setattr(
+        "realtime.advanced_options_projection.load_advanced_options_page_release_cursor",
+        lambda _cursor, **_arguments: (publication, release),
+    )
+    return _screener(cursor, request)
+
+
+def test_oi_change_on_release_rows_published_and_chain_carry_the_change(monkeypatch, release, oi_change):
+    from options.discovery import OiChangeEligibleChainQuery
+
+    daily = [*DAILY, {"contract_ticker": "O:SPY261125C00600000", "open_interest": 2500}]
+    cursor = _OiCursor(daily=daily, names=("SPY",))
+
+    result = _release_screener(monkeypatch, cursor, OiChangeEligibleChainQuery(sort="open_interest_change"))
+
+    assert "phase" not in result and result["release_id"] == str(RELEASE)
+    rows = {row["contract_ticker"]: tuple(row[key] for key in OI_FIELDS) for row in result["data"]["rows"]}
+    assert rows == {
+        "O:SPY261125C00600000": (2500, 1500, 0.6),   # the release's published row
+        "O:SPY261125P00590000": (0, 900, None),      # chain rows
+        "O:SPY261125C00610000": (200, 100, 0.5),
+    }
+    assert list(rows)[0] == "O:SPY261125C00600000"
+    assert {read["read"]: read["status"] for read in result["data"]["optional_reads"]} == {
+        "screener_breadth": "AVAILABLE", "screener_open_interest_change": "AVAILABLE",
+    }
+    screened = _release_screener(monkeypatch, _OiCursor(daily=daily, names=("SPY",)),
+                                 OiChangeEligibleChainQuery(screen_id="oi-change-opened"))
+    assert [row["contract_ticker"] for row in screened["data"]["rows"]] == ["O:SPY261125C00600000"]
+    failed = _release_screener(monkeypatch, _OiCursor(daily=daily, names=("SPY",), fail=("max(session_date)",)))
+    assert all(row[key] is None for row in failed["data"]["rows"] for key in OI_FIELDS)
+    assert len(failed["data"]["rows"]) == 3
+    assert {read["read"]: read["status"] for read in failed["data"]["optional_reads"]} == {
+        "screener_breadth": "AVAILABLE", "screener_open_interest_change": "FALLBACK",
+    }
+
+
+def test_oi_change_switch_with_another_value_raises(monkeypatch, release):
+    monkeypatch.setenv(OI_SWITCH, "RECORD")
+    with pytest.raises(ValueError, match=OI_SWITCH):
+        _screener(_Cursor())
+    with pytest.raises(ValueError, match=OI_SWITCH):
+        _client(_Cursor())

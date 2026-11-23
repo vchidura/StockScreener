@@ -40,6 +40,14 @@ from .option_portal_repository import (
 )
 from .option_source_flow import OptionSourceFlowIdentity
 from .advanced_options_window_snapshot import snapshot_then_write, window_input_snapshot_enabled  # G102 R93
+from .advanced_options_underlying_degrade import (  # G102 R106 degrade
+    OPTION_UNDERLYING_UNAVAILABLE,
+    RULE_MARKS,
+    RULE_ROLLING_HEADS,
+    degrade_within_cap,
+    degraded_names,
+    underlying_degrade_mode,
+)
 
 
 ADVANCED_NBBO_MARK_PLAN_VERSION = "advanced-options-nbbo-mark-plan-v1"
@@ -207,6 +215,10 @@ class AdvancedOptionsMarkPreflight:
     # G102 R104 / R106 (Nov 21): the contracts left unmarked (not quiet) per underlying, for the window's log lines only.
     # Never compared, never hashed (`preflight_sha256` is built from the fields above); None when not built.
     excluded_by_underlying: ExcludedByUnderlying | None = field(default=None, compare=False, repr=False)
+    # G102 R106 degrade (REALTIME_V3_UNDERLYING_DEGRADE=ON only): the names this check gave no mark, each
+    # (underlyer, contracts unmarked for a non-quiet reason, contracts, ((reason, contracts), ...), rule). For the
+    # window's log line; never compared, never hashed (the evidence rows above carry it). () otherwise.
+    degraded_underlyings: tuple = field(default=(), compare=False, repr=False)
 
     @property
     def reason_codes(self) -> tuple[str, ...]:
@@ -807,6 +819,52 @@ def assemble_advanced_options_marks_cursor(
         for underlyer, count in broken.items()
         if excluded_contract_share_exceeded(count, totals[underlyer])
     }
+    # G102 R106 degrade (REALTIME_V3_UNDERLYING_DEGRADE; read only when a name is above the limit or the rolling state
+    # set one aside, so any other window is the same in every mode). ON: those names, within the cap and not every
+    # name, get no mark (OPTION_UNDERLYING_UNAVAILABLE on each of their contracts) and the others keep theirs.
+    # Otherwise (OFF, RECORD, above the cap): today's block below.
+    rolling_degraded = set(degraded_names(plan.rolling_state)) & set(totals)
+    degraded: set = set()
+    if (over_limit or rolling_degraded) and underlying_degrade_mode() == "ON":
+        candidates = over_limit | rolling_degraded
+        if degrade_within_cap(len(candidates), len(totals)):
+            degraded = candidates
+    degraded_outcomes = ()
+    if degraded:
+        marks = [
+            mark for mark in marks
+            if underlyer_by_id[mark.instrument_id] not in degraded
+        ]
+        evidence_rows = [
+            replace(
+                row,
+                status=AdvancedOptionsMarkStatus.BLOCKED,
+                reason_codes=(
+                    *row.reason_codes,
+                    OPTION_UNDERLYING_UNAVAILABLE,
+                    *(
+                        (OPTION_CONTRACTS_EXCLUDED_ABOVE_LIMIT,)
+                        if row.reason_codes
+                        and underlyer_by_id[row.instrument_id] in over_limit
+                        else ()
+                    ),
+                ),
+            )
+            if underlyer_by_id[row.instrument_id] in degraded
+            else row
+            for row in evidence_rows
+        ]
+        degraded_outcomes = tuple(sorted(
+            (
+                str(underlyer),
+                broken.get(underlyer, 0),
+                totals[underlyer],
+                tuple(sorted(broken_reasons.get(underlyer, {}).items())),
+                RULE_ROLLING_HEADS if underlyer in rolling_degraded else RULE_MARKS,
+            )
+            for underlyer in degraded
+        ))
+        over_limit = set()
     if over_limit:
         marks = []
         evidence_rows = [
@@ -857,7 +915,9 @@ def assemble_advanced_options_marks_cursor(
             )),
             over_limit=tuple(sorted(str(underlyer) for underlyer in over_limit)),
             ticks_judged=True,
+            underlyings=len(totals),
         ),
+        degraded_underlyings=degraded_outcomes,
     )
     if (
         plan.expected_marks_sha256 is not None

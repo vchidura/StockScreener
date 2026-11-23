@@ -318,7 +318,7 @@ export function OptionsChainResults({ catalog, params, setParams, sessionDate, r
     if (value == null || value === '' || !Number.isFinite(Number(value))) return 'Unavailable'
     if (key === 'spot') return optionAlertMoney(value)
     if (key === 'model_mark') return <span className="os-option-price">{optionAlertMoney(value)}</span>
-    if (key === 'local_iv' || key === 'otm_fraction') return optionAlertPercent(value)
+    if (key === 'local_iv' || key === 'otm_fraction' || key === 'open_interest_change_fraction') return optionAlertPercent(value)
     const formatted = Number(value).toLocaleString('en-US', { maximumFractionDigits: ['day_volume', 'open_interest', 'calendar_dte'].includes(key) ? 0 : key === 'volume_open_interest_ratio' ? 2 : 4 })
     const displayed = key === 'volume_open_interest_ratio' ? `${formatted}x` : formatted
     return ['local_delta', 'local_theta_per_day', 'local_vega_per_vol_point', 'local_rho_per_rate_point'].includes(key)

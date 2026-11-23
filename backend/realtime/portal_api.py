@@ -7,11 +7,19 @@ from decimal import Decimal
 from typing import Callable, Literal
 from uuid import UUID
 import logging
+import os
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.gzip import GZipMiddleware
 from equity.calendar import market_notification_window
-from options.discovery import CONTRACT_FILTERS, EligibleChainQuery
+from equity.plan_switches import setup_grade_rule
+from equity.setup_composition import regrade_stored_setups
+from options.discovery import (
+    CONTRACT_FILTERS, EligibleChainQuery, OiChangeEligibleChainQuery, contract_filters,
+    options_screen_oi_change_enabled,
+)
 from options.strategies.registry import build_discovery_catalog
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from research.screening import Query as ScreeningQuery, SnapshotRowRequest, GapDetailRequest
@@ -72,6 +80,31 @@ class RealtimePortalRepositories:
         AdvancedEquityPreparationStatusRepository | None
     ) = None
     portal_identity: PortalIdentityRepository | None = None
+
+
+# R89: response compression by the API itself. Unset, blank or OFF adds nothing (the responses stay byte for byte as
+# they were); ON compresses bodies of API_GZIP_MINIMUM_BYTES and more for clients that send Accept-Encoding: gzip.
+API_GZIP_SWITCH = "REALTIME_V2_API_GZIP"
+API_GZIP_MINIMUM_BYTES = 1024
+API_GZIP_LEVEL = 6
+
+
+def api_gzip_enabled(environ=None) -> bool:
+    """`REALTIME_V2_API_GZIP`: unset, blank or OFF leaves the API's responses as they were; ON adds gzip. Anything
+    else raises."""
+    raw = (os.environ if environ is None else environ).get(API_GZIP_SWITCH)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "ON"):
+        raise ValueError(f"{API_GZIP_SWITCH} must be OFF or ON, not {raw!r}")
+    return value == "ON"
+
+
+class PortalReadCapacityTimeout(RuntimeError):
+    """R91: a portal read waited the whole acquire timeout for one of the API's database transaction slots."""
+
+
+PORTAL_READ_CAPACITY_DETAIL = "Realtime portal is busy: no database read slot became free in time; retry shortly"
+PORTAL_READ_CAPACITY_RETRY_AFTER_SECONDS = 5
 
 
 # Routes that never read a publication, so they need no current cohort.
@@ -395,6 +428,12 @@ def create_realtime_portal_app(
     )
     app.state.database_target = database_target
     app.state.canonical_fallback = False
+    # REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE, read once: a value other than OFF / ON refuses to start.
+    screen_oi_change = options_screen_oi_change_enabled()
+    # REALTIME_V2_API_GZIP, read once: a value other than OFF / ON refuses to start; OFF adds no middleware.
+    setup_grade_v2 = setup_grade_rule() == "V2"  # TP4: an invalid value refuses the start
+    if api_gzip_enabled():
+        app.add_middleware(GZipMiddleware, minimum_size=API_GZIP_MINIMUM_BYTES, compresslevel=API_GZIP_LEVEL)
 
     def cutoff() -> datetime:
         value = clock()
@@ -402,11 +441,21 @@ def create_realtime_portal_app(
             raise RuntimeError("realtime portal clock must be timezone-aware")
         return value.astimezone(timezone.utc)
 
+    capacity_headers = {"Retry-After": str(PORTAL_READ_CAPACITY_RETRY_AFTER_SECONDS)}
+
     def unavailable(error: Exception) -> HTTPException:
+        if isinstance(error, PortalReadCapacityTimeout):
+            # R91: say what happened and when to retry, instead of "projection unavailable: RuntimeError".
+            return HTTPException(503, PORTAL_READ_CAPACITY_DETAIL, headers=capacity_headers)
         return HTTPException(
             status_code=503,
             detail=f"Realtime portal projection unavailable: {type(error).__name__}",
         )
+
+    @app.exception_handler(PortalReadCapacityTimeout)
+    async def read_capacity_timed_out(request: Request, error: PortalReadCapacityTimeout):
+        # R91: the routes that do not turn every error into a 503 answered this with a bare 500.
+        return JSONResponse({"detail": PORTAL_READ_CAPACITY_DETAIL}, status_code=503, headers=capacity_headers)
 
     @app.middleware("http")
     async def serve_current_publication(request: Request, call_next):
@@ -424,6 +473,9 @@ def create_realtime_portal_app(
                     repositories.portal_identity.current,
                     available_by=cutoff(),
                 )
+            except PortalReadCapacityTimeout:
+                # R91: the route's own read would wait for a slot all over again; answer now.
+                return JSONResponse({"detail": PORTAL_READ_CAPACITY_DETAIL}, status_code=503, headers=capacity_headers)
             except DatabaseError:
                 # The route itself reports the unavailable read.
                 logging.getLogger(__name__).exception(
@@ -857,7 +909,9 @@ def create_realtime_portal_app(
 
     @app.get("/api/stock/{ticker}/trade-setup/multi")
     def ticker_multi(ticker: str, refresh: bool = False, cohort_id: UUID | None = None, snapshot_id: UUID | None = None, read_mode: Literal["current", "retained", "session_close"] = "current"):
-        return ticker_read(ticker, "multi", cohort_id, snapshot_id=snapshot_id, read_mode=read_mode)
+        result = ticker_read(ticker, "multi", cohort_id, snapshot_id=snapshot_id, read_mode=read_mode)
+        # TP4: with REALTIME_V2_SETUP_GRADE=V2 on the API, setups stored under the old grade rule read with the V2 grade.
+        return regrade_stored_setups(result) if setup_grade_v2 else result
 
     @app.get("/api/equity/security/{ticker}")
     def ticker_profile(ticker: str, report_limit: int = Query(12, ge=0, le=100), cohort_id: UUID | None = None, snapshot_id: UUID | None = None, read_mode: Literal["current", "retained", "session_close"] = "current"):
@@ -954,11 +1008,15 @@ def create_realtime_portal_app(
             raise HTTPException(422, "Options Screener requires an explicit realtime cohort")
         from options.screens import builtin_screen_catalog
 
+        if screen_oi_change:
+            return {
+                **build_discovery_catalog(), "contract_filters": contract_filters(oi_change=True),
+                "screens": builtin_screen_catalog(oi_change=True),
+            }
         return {**build_discovery_catalog(), "contract_filters": CONTRACT_FILTERS, "screens": builtin_screen_catalog()}
 
-    @app.post("/api/options/eligible-chain/query")
     def option_eligible_chain(
-        request: EligibleChainQuery,
+        request,
         cohort_id: UUID | None = None,
         session_date: date | None = None,
     ):
@@ -981,6 +1039,13 @@ def create_realtime_portal_app(
         except Exception as error:
             logging.getLogger(__name__).exception("Realtime Options Screener stored read failed")
             raise unavailable(error) from error
+
+    # The request contract is fixed when the app is built: the open interest change fields can be filtered and sorted
+    # only with the switch ON; off, the route takes EligibleChainQuery exactly as before.
+    option_eligible_chain.__annotations__["request"] = (
+        OiChangeEligibleChainQuery if screen_oi_change else EligibleChainQuery
+    )
+    app.post("/api/options/eligible-chain/query")(option_eligible_chain)
 
     def option_alert_page_read(contract, cohort_id, **params):
         if repositories.option_alert_views is None:

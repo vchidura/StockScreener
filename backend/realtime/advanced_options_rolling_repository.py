@@ -271,6 +271,16 @@ def decode_advanced_options_rolling_state(
             (str(key), tuple(reasons))
             for key, reasons in document.get("excluded_contracts", ())
         ),
+        # G102 R106 degrade: absent from every state of today.
+        degraded_underlyings=tuple(
+            (
+                str(name),
+                int(out),
+                int(total),
+                tuple((str(reason), int(count)) for reason, count in reasons),
+            )
+            for name, out, total, reasons in document.get("degraded_underlyings", ())
+        ),
     )
 
 

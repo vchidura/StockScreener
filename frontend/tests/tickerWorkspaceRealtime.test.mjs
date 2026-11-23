@@ -64,7 +64,7 @@ test('both deployment modes route every ticker view to the original workspace', 
   assert.doesNotMatch(detail, /aria-label="Run details"|tk-analysis-provenance/)
   assert.doesNotMatch(detail, /tk-analysis-meta|Confirmed against|relativeAge\(tradeSetup.computed_at\)/)
   assert.match(detail, /onAnalysisIntervalChange\?\.\(setupInterval as SetupTimeframe\)/)
-  assert.match(detail, /onAnalysisSetupChange\?\.\(tradeSetup\)/)
+  assert.match(detail, /onAnalysisSetupChange\?\.\(setupFromPreviousWindow \? null : tradeSetup\)/)
   assert.match(entityRail, /<details className="tk-analysis-provenance" aria-label="Run details">\s*<summary>Run details<\/summary>/)
   assert.doesNotMatch(entityRail, /<details className="tk-analysis-provenance"[^>]*\bopen\b/)
   assert.ok(entityRail.indexOf('Upcoming events') < entityRail.indexOf('aria-label="Run details"'))

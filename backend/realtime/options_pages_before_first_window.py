@@ -436,7 +436,10 @@ def since_open_screener_cursor(
 def _since_open_screener(cursor, request, *, cohort_id, release_session_date, cutoff):
     from .advanced_options_breadth import load_breadth_screener_rows_cursor
     from .advanced_options_projection import AdvancedOptionsScreenerPagePublication
-    from .portal_compatibility_repository import _optional_read, _with_optional_reads
+    from .portal_compatibility_repository import (
+        _open_interest_change_read, _optional_read, _options_screen_oi_change, _previous_open_interest,
+        _with_optional_reads,
+    )
     from .preflight import ProviderTier
 
     since = session_before_first_window_cursor(
@@ -454,6 +457,8 @@ def _since_open_screener(cursor, request, *, cohort_id, release_session_date, cu
     if not rows:
         # No COMPLETE capture of the session yet: the previous session's release, as before.
         return None
+    oi_change = _options_screen_oi_change()
+    previous = _previous_open_interest(cursor, session_date=session, underlyings=underlyings) if oi_change else None
     retained = {underlying: 0 for underlying in underlyings}
     for row in rows:
         retained[str(row["underlying"])] = retained.get(str(row["underlying"]), 0) + 1
@@ -494,6 +499,7 @@ def _since_open_screener(cursor, request, *, cohort_id, release_session_date, cu
         scope_sha256=scope_sha256,
         breadth_rows=rows,
         breadth_coverage=captures,
+        **({"open_interest_previous": previous or {}} if oi_change else {}),
     )
     chain_captured_at = _newest(*(
         label.get("breadth_observed_at") for label in captures.values() if label.get("breadth_state") == "COMPLETE"
@@ -509,6 +515,7 @@ def _since_open_screener(cursor, request, *, cohort_id, release_session_date, cu
             "screener_breadth", served=True, source="BREADTH", fallback_source="RELEASE_ROWS",
             reason_code="BREADTH_UNAVAILABLE",
         ),
+        *((_open_interest_change_read(previous),) if oi_change else ()),
     )
 
 

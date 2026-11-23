@@ -8,7 +8,7 @@ from typing import Mapping
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from options.discovery import EligibleChainQuery
+from options.discovery import OI_CHANGE_CONTRACT_FILTERS, EligibleChainQuery
 from options.domain import ContractType, OptionContractSnapshot
 
 
@@ -40,7 +40,10 @@ def query_stored_eligible_chain(
     request: EligibleChainQuery, *, rows: tuple[Mapping, ...], coverage: tuple[Mapping, ...],
     underlyers: tuple[str, ...], filter_values: Mapping[str, Mapping] | None = None,
 ) -> dict:
-    request = EligibleChainQuery.model_validate(request.model_dump())
+    # The request is checked again as what it is: the realtime Screener's query with the open interest change fields
+    # (OiChangeEligibleChainQuery) is not narrowed back to the base contract.
+    contract = type(request) if isinstance(request, EligibleChainQuery) else EligibleChainQuery
+    request = contract.model_validate(request.model_dump())
     from options.screens import derive_screen_fields
 
     # Derived fields (day premium) exist for every stored row, whichever producer stored it.
@@ -56,7 +59,8 @@ def query_stored_eligible_chain(
 
     def numeric_value(row, field):
         exact = (filter_values or {}).get(str(row.get("snapshot_id")), {})
-        value = exact.get(field, row[field])
+        # A row from a producer that does not compare with the previous session has no open interest change: no value.
+        value = exact.get(field, row.get(field) if field in OI_CHANGE_CONTRACT_FILTERS else row[field])
         return Decimal(str(value)) if value is not None else None
 
     filtered = []

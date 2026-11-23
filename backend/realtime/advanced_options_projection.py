@@ -313,13 +313,17 @@ def _flow_event_contract_rows(
 
 def _time_to_expiration_years(expiration: date, cutoff: datetime) -> float | None:
     """Whole days, as the production valuation counts them. A contract expiring today has
-    no whole day left, so it counts the time to that day's close instead."""
+    no whole day left, so it counts the time to that day's close instead: the exchange calendar's close of the
+    expiration session (G102 R80: 13:00 New York on an early-close day; 16:00 New York on every regular session, as
+    before, and when the calendar has no such session)."""
     days = (expiration - cutoff.date()).days
     if days > 0:
         return days / 365.0
     if days < 0:
         return None
-    close = datetime.combine(expiration, clock_time(16), _EXCHANGE_TIME_ZONE)
+    from .option_expiry_close import expiry_close
+
+    close = expiry_close(expiration)
     remaining = (close - cutoff).total_seconds()
     return remaining / (365.0 * 86400.0) if remaining > 0 else None
 
@@ -1766,12 +1770,36 @@ def _candidate_detail(evaluation, policy_sha256: str):
     }
 
 
-def _run_summary(cycle, cutoff: datetime):
+def _run_summary(cycle, cutoff: datetime, *, unavailable=None, underlyers=()):
+    """`unavailable` (G102 R106 degrade, REALTIME_V3_UNDERLYING_DEGRADE=ON only): {ticker: reason codes} of the names
+    this window set aside, with the window's `underlyers`; None or empty = the summary as it is."""
     evaluations = cycle.evaluations
     selected = sum(
         row.selection_status == "SELECTED" for row in evaluations
     )
     statuses = Counter(row.selection_status for row in evaluations)
+    if unavailable:
+        return {
+            "run_id": str(cycle.dataset_id),
+            "scheduled_cycle": cutoff.isoformat(),
+            "selected_at": cutoff.isoformat(),
+            "published_at": cutoff.isoformat(),
+            "market_time": cutoff.isoformat(),
+            "observed_time": max(
+                (row.observed_at for row in evaluations),
+                default=cutoff,
+            ).isoformat(),
+            "expected_underlyings": len(set(underlyers) | set(unavailable)),
+            "covered_underlyings": len(set(underlyers) - set(unavailable)),
+            "coverage_status": "PARTIAL",
+            "unavailable_underlyers": {
+                str(name): sorted(str(code) for code in codes)
+                for name, codes in sorted(unavailable.items())
+            },
+            "selection_counts": dict(statuses),
+            "rejections": {},
+            "selected": selected,
+        }
     return {
         "run_id": str(cycle.dataset_id),
         "scheduled_cycle": cutoff.isoformat(),
@@ -1987,7 +2015,16 @@ def _build_advanced_options_page_payloads(
             )
         ) is not None
     ])
-    run = _run_summary(cycle, generated_at)
+    # G102 R106 degrade (REALTIME_V3_UNDERLYING_DEGRADE=ON only): the names this window's checks set aside, noted by the
+    # window's attempt before its stages ({} for every other window: the summary as it is).
+    from .advanced_options_underlying_degrade import window_unavailable_underlyers
+
+    unavailable_underlyers = window_unavailable_underlyers(control_plane.cohort_id, generated_at)
+    run = (
+        _run_summary(cycle, generated_at, unavailable=unavailable_underlyers, underlyers=underlyers)
+        if unavailable_underlyers
+        else _run_summary(cycle, generated_at)
+    )
     alerts = {
         "contract": OPTIONS_PAGE_CONTRACTS["ALERTS"],
         "artifact_kind": "ALERTS",
@@ -2078,9 +2115,13 @@ class AdvancedOptionsScreenerPagePublication:
         scope_sha256: str,
         breadth_rows=(),
         breadth_coverage=None,
+        open_interest_previous=None,
     ) -> dict[str, object]:
         """G75: `breadth_rows` are the chain's other contracts (read at the page's time, not published); a contract in
-        the publication keeps its published row. Each underlying's coverage carries its breadth capture label."""
+        the publication keeps its published row. Each underlying's coverage carries its breadth capture label.
+        `open_interest_previous` (contract ticker -> the previous session's open interest) is given only with
+        `REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE=ON`: every row then carries its open interest change (null where there is
+        no previous value) and the open interest change screens can be named. None (the default) reads as before."""
         from options.analytics.eligible_chain_projection import (
             query_stored_eligible_chain,
         )
@@ -2091,19 +2132,23 @@ class AdvancedOptionsScreenerPagePublication:
             provider_tier=provider_tier,
             scope_sha256=scope_sha256,
         )
-        from options.screens import builtin_screens, customize_screen, derive_screen_fields, evaluate_screen
+        from options.screens import (
+            available_screens, customize_screen, derive_screen_fields, evaluate_screen, open_interest_change_fields,
+        )
 
+        oi_change = open_interest_previous is not None
         published = tuple(self._payload["rows"])
         known = {str(row.get("contract_ticker")) for row in published}
         rows = tuple(
-            {**row, **derive_screen_fields(row)}
+            {**row, **derive_screen_fields(row),
+             **(open_interest_change_fields(row, open_interest_previous) if oi_change else {})}
             for row in published + tuple(
                 row for row in breadth_rows if str(row["contract_ticker"]) not in known
             )
         )
         screen_note = None
         if getattr(request, "screen_id", None):
-            definition = builtin_screens().get(request.screen_id)
+            definition = available_screens(oi_change=oi_change).get(request.screen_id)
             if definition is None:
                 raise ValueError(f"Unknown Options screen: {request.screen_id}")
             overrides = getattr(request, "screen_overrides", None)
@@ -2423,7 +2468,14 @@ class AdvancedOptionsAlertsPagePublication:
             "version": "option_detector_alert_review_v2",
             "dataset_id": self.dataset_id,
             "scope": request.scope,
-            "status": "COMPLETE",
+            # G102 R106 degrade: PARTIAL only for a run stored with names set aside (coverage_status PARTIAL and its
+            # `unavailable_underlyers`); every run of today reads COMPLETE as before.
+            "status": (
+                "PARTIAL"
+                if stored["run"].get("coverage_status") == "PARTIAL"
+                and stored["run"].get("unavailable_underlyers")
+                else "COMPLETE"
+            ),
             "as_of": stored["published_at"],
             "latest_run_id": stored["run"]["run_id"],
             "run": deepcopy(stored["run"]),
@@ -3385,6 +3437,15 @@ def persist_advanced_options_projection_cursor(
 
     if pending_o1_episode_blocks():
         apply_pending_o1_episode_blocks_cursor(cursor, cutoff=batch.cycle.receipt.cutoff)
+    # G106 SP4a (Nov 22): REALTIME_V3_OS_ALERT_FOLLOW (OFF = returns at once, no SQL). RECORD / ON: the follow-up status
+    # of the session's OS1 / OS2 alerts from the stock's 5m bars (ACTIVE / FADED / STOPPED / REVERSED / TARGET_REACHED);
+    # ON writes it on the alerts as `setup_follow`. After the session alerts, same transaction, under a savepoint. Never
+    # raises.
+    if alerts is not None:
+        from .advanced_options_os_alert_follow import apply_os_alert_follow_cursor
+
+        apply_os_alert_follow_cursor(cursor, cohort_id=alerts["cohort_id"], session_date=alerts["session_date"],
+                                     cutoff=batch.cycle.receipt.cutoff)
 
 
 OPTIONS_SESSION_ALERT_NAMESPACE = uuid5(NAMESPACE_URL, "stockscreener:options-session-alert:v1")

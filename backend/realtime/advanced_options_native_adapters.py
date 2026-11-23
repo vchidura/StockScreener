@@ -678,6 +678,16 @@ def build_advanced_o1_executor(
 
         record_o1_print_quality(context.cutoff, evaluations, inputs)
         # --- end G106 OP3 ---
+        # --- G106 SP7 / O1 review F1 (Nov 21): REALTIME_V3_O1_ACTIVITY_OBSERVATION (OFF = no object: today's path, byte
+        # for byte). After every O1 gate and record, before F0DTE: RECORD logs O1_ACTIVITY_OBSERVATION_RECORD (the
+        # shadow rows); ON also makes every SELECTED O1 event an OBSERVATION without a package (O1 is activity context,
+        # not a trade). Never raises; an invalid value raises here (the window service refuses to start with one). ---
+        from .advanced_options_o1_activity_observation import O1ActivityObservationRun
+
+        activity_observation = O1ActivityObservationRun.for_window()
+        if activity_observation is not None:
+            evaluations = activity_observation.apply(evaluations, context.cutoff)
+        # --- end G106 SP7 ---
         # --- G106 D5 F0DTE BEGIN (REALTIME_V3_F0DTE=ON): this window's 0DTE alerts ride the O1 lane (the cycle's
         # detector set is fixed by the control plane). OFF / RECORD: nothing is added. An UNAVAILABLE O1 lane cannot
         # carry evaluations, so F0DTE adds none then. Never raises.

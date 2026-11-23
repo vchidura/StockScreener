@@ -40,6 +40,13 @@ def _row(values, names):
 
 def _expiry_close(expiration: date) -> datetime:
     # Standard US equity options stop trading at 16:00 New York; 21:00 UTC is a fixed, slightly late proxy in winter.
+    # G102 R80 (Nov 22): on an early-close day (13:00 New York) the exchange calendar's close; every other date keeps
+    # the fixed 21:00 UTC exactly as before (under daylight time that is still one hour after the 16:00 close).
+    from .option_expiry_close import early_expiry_close
+
+    early = early_expiry_close(expiration)
+    if early is not None:
+        return early
     return datetime(expiration.year, expiration.month, expiration.day, 21, tzinfo=timezone.utc)
 
 

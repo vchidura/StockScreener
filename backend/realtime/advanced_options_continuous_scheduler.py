@@ -151,9 +151,13 @@ def _finish_capture_request(
 
 def _capture(
     provider, *, state, receipt, budget, api_key, clock, transport_factory, deadline, stale_retry=None,
+    snapshot_degrade=None,
 ):
     """`stale_retry`: G102 R107 (`advanced_options_stale_snapshot_wait.StaleSnapshotRetryWait`), None when
-    REALTIME_V3_STALE_SNAPSHOT_RETRY_WAIT is OFF: then a stale attempt goes to the next one at once, as before."""
+    REALTIME_V3_STALE_SNAPSHOT_RETRY_WAIT is OFF: then a stale attempt goes to the next one at once, as before.
+    `snapshot_degrade`: G102 R106 (`advanced_options_snapshot_underlying_degrade.SnapshotUnderlyingDegradeRecord`),
+    None when REALTIME_V3_SNAPSHOT_UNDERLYING_DEGRADE is OFF; RECORD only logs each attempt's decision next to what the
+    per-underlying rule would give (it never raises, calls no clock and changes nothing here)."""
     acquisition = state.load_acquisition_binding()
     batches = _contract_batches(acquisition.contract_tickers)
     stale_waits = []
@@ -246,9 +250,19 @@ def _capture(
                 combined = combine_exact_contract_captures(
                     tuple(captures), contract_tickers=acquisition.contract_tickers,
                 )
+                if snapshot_degrade is not None:
+                    snapshot_degrade.observe(
+                        receipt=receipt, attempt=attempt, captures=tuple(captures), fresh_today=True,
+                        stop=acquisition.authority.acquisition_stop,
+                    )
                 if stale_retry is not None and stale_waits:
                     stale_retry.recovered(receipt=receipt, attempt=attempt, waits=stale_waits, capture=combined)
                 return combined
+            if snapshot_degrade is not None:
+                snapshot_degrade.observe(
+                    receipt=receipt, attempt=attempt, captures=tuple(captures), fresh_today=False,
+                    stop=acquisition.authority.acquisition_stop,
+                )
             if stale_retry is not None and attempt + 1 < ATTEMPTS_PER_INTERVAL:
                 # G102 R107 ON: a stale answer (not a request error, which raised above) waits before the next attempt,
                 # bounded to end DEADLINE_MARGIN before this window's snapshot deadline.
@@ -280,8 +294,11 @@ def run_continuous_options_schedule_cycle(
     uscan=None,
     vskew=None,
     stale_retry=None,
+    snapshot_degrade=None,
 ):
-    """`skipped_receipts`: Equity INPUT_READY receipt ids this process already skipped as stale (G74); the cycle
+    """`snapshot_degrade`: the G102 R106 per-underlying snapshot record
+    (`advanced_options_snapshot_underlying_degrade.start_snapshot_underlying_degrade`), None when its switch is OFF.
+    `skipped_receipts`: Equity INPUT_READY receipt ids this process already skipped as stale (G74); the cycle
     waits for the next Equity window instead of replaying them. `slot_rotation`: the G106 AL10 recorder
     (`advanced_options_slot_rotation.start_slot_rotation`), None when the switch is OFF. `levels`: the G106 levels
     recorder (`advanced_options_levels.start_options_levels`), None when the switch is OFF. `oi_change`: the G106 D8
@@ -303,6 +320,7 @@ def run_continuous_options_schedule_cycle(
             skipped_receipts=frozenset(skipped_receipts), slot_rotation=slot_rotation, levels=levels,
             oi_change=oi_change, uscan=uscan, vskew=vskew,
             **({} if stale_retry is None else {"stale_retry": stale_retry}),
+            **({} if snapshot_degrade is None else {"snapshot_degrade": snapshot_degrade}),
         )
 
 
@@ -315,7 +333,7 @@ def _stale_skip(receipt, reason):
 
 def _run_schedule_cycle(
     provider, *, session_date, api_key, clock, transport_factory, skipped_receipts=frozenset(), slot_rotation=None,
-    levels=None, oi_change=None, uscan=None, vskew=None, stale_retry=None,
+    levels=None, oi_change=None, uscan=None, vskew=None, stale_retry=None, snapshot_degrade=None,
 ):
     from scripts.run_advanced_options_v3_production import _authorize_window
 
@@ -375,8 +393,12 @@ def _run_schedule_cycle(
             provider, state=state, receipt=receipt, budget=budget, api_key=api_key,
             clock=clock, transport_factory=transport_factory, deadline=deadline,
             **({} if stale_retry is None else {"stale_retry": stale_retry}),
+            **({} if snapshot_degrade is None else {"snapshot_degrade": snapshot_degrade}),
         )
     except OptionsSnapshotStale:
+        if snapshot_degrade is not None:
+            # G102 R106 RECORD: one line saying whether the per-underlying rule would have avoided this skip.
+            snapshot_degrade.skipped(receipt=receipt, reason="OPTIONS_SNAPSHOT_RETRY_BUDGET_EXHAUSTED")
         return _stale_skip(receipt, "OPTIONS_SNAPSHOT_RETRY_BUDGET_EXHAUSTED")
     except Timeout:
         # R63 open item (Nov 13): past this Equity window's snapshot deadline the outcome cannot change (the

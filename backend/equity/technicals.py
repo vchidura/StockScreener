@@ -63,8 +63,18 @@ class TradeSetupTechnicals:
     range_high: float
     range_position_pct: float
     trend_consistency: float
+    rsi_method: str = "OFF"
+    atr_method: str = "OFF"
 
     def payload(self) -> dict[str, Any]:
+        # TP8: the method is stored only when it is not the default, so a default payload is unchanged.
+        methods = {
+            key: value for key, value in (("rsi_method", self.rsi_method), ("atr_method", self.atr_method))
+            if value != "OFF"
+        }
+        return {**self._payload(), **methods}
+
+    def _payload(self) -> dict[str, Any]:
         return {
             "rsi": self.rsi,
             "rsi_state": self.rsi_state,
@@ -318,6 +328,7 @@ def exponential_moving_average(values: np.ndarray, span: int) -> np.ndarray:
 
 
 _WILDER_PERIOD = 14
+SETUP_SMOOTHING_METHODS = ("OFF", "WILDER")  # TP8: the setup RSI and ATR, one switch each
 _INTRADAY_INTERVALS = frozenset({"5m", "15m", "30m", "1h"})
 _SLOT_SESSIONS = 20
 _SLOT_MINIMUM_SESSIONS = 5
@@ -377,7 +388,14 @@ def compute_trade_setup_technicals(
     interval: str,
     *,
     input_includes_forming_bar: bool = True,
+    rsi_method: str = "OFF",
+    atr_method: str = "OFF",
 ) -> TradeSetupTechnicals:
+    """`rsi_method` / `atr_method` (G102 TP8): OFF = the simple 14-bar averages, as before; WILDER = Wilder's
+    smoothing. Each is independent of the other; the caller passes the switch (`equity.plan_switches`)."""
+    for name, method in (("rsi_method", rsi_method), ("atr_method", atr_method)):
+        if method not in SETUP_SMOOTHING_METHODS:
+            raise ValueError(f"{name} must be one of {SETUP_SMOOTHING_METHODS}, not {method!r}")
     if frame is None or len(frame) < 2:
         raise ValueError("at least two price bars are required")
     missing = {"close", "high", "low"} - set(frame.columns)
@@ -449,8 +467,14 @@ def compute_trade_setup_technicals(
     delta = np.diff(close)
     gain = np.where(delta > 0, delta, 0.0)
     loss = np.where(delta < 0, -delta, 0.0)
-    average_gain = np.mean(gain[-14:])
-    average_loss = np.mean(loss[-14:])
+    if rsi_method == "WILDER" and len(delta) >= _WILDER_PERIOD:
+        # TP8: Wilder's RSI(14), seeded with the mean of the first 14 changes. With fewer changes there is no seed
+        # yet and the value is the mean of what exists, as under OFF.
+        average_gain = _wilder_smooth(gain)[-1]
+        average_loss = _wilder_smooth(loss)[-1]
+    else:
+        average_gain = np.mean(gain[-14:])
+        average_loss = np.mean(loss[-14:])
     rsi = (
         round(100 - 100 / (1 + average_gain / average_loss), 1)
         if average_loss > 0 else 100.0
@@ -470,10 +494,13 @@ def compute_trade_setup_technicals(
         high[1:] - low[1:],
         np.maximum(np.abs(high[1:] - close[:-1]), np.abs(low[1:] - close[:-1])),
     )
-    atr14 = (
-        float(np.mean(true_range[-14:]))
-        if len(true_range) >= 14 else float(np.mean(true_range))
-    )
+    if atr_method == "WILDER" and len(true_range) >= _WILDER_PERIOD:
+        atr14 = float(_wilder_smooth(true_range)[-1])  # TP8: Wilder's ATR(14), seeded with the first 14 true ranges
+    else:
+        atr14 = (
+            float(np.mean(true_range[-14:]))
+            if len(true_range) >= 14 else float(np.mean(true_range))
+        )
     atr_pct = round(atr14 / last_close * 100, 2)
 
     if len(close) >= 17:
@@ -704,6 +731,7 @@ def compute_trade_setup_technicals(
         volume_pressure=volume_pressure, range_low=range_low,
         range_high=range_high, range_position_pct=range_position_pct,
         trend_consistency=trend_consistency,
+        rsi_method=rsi_method, atr_method=atr_method,
     )
 
 

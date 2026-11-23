@@ -78,9 +78,32 @@ def session_date_at(now: datetime):
     return now.astimezone(NEW_YORK).date()
 
 
-def in_session(now: datetime) -> bool:
+_EXCHANGE_CALENDAR = None
+
+
+def _exchange_calendar():
+    global _EXCHANGE_CALENDAR
+    if _EXCHANGE_CALENDAR is None:
+        from options.calendar import OptionExchangeCalendar
+
+        _EXCHANGE_CALENDAR = OptionExchangeCalendar("XNYS")
+    return _EXCHANGE_CALENDAR
+
+
+def in_session(now: datetime, calendar=None) -> bool:
+    """G102 R80 (Nov 22): the exchange session by its calendar, so a holiday is not a session and an early close
+    (Nov 27 and Dec 24 2026, 13:00 New York) ends it. With the fixed 09:30-16:00 weekday rule the three hours after an
+    early close read as in session (STREAM_STALE ERROR / STREAM_LAG for the ended streams), and so did a holiday.
+    Without a calendar (the import fails) the fixed rule is kept."""
     local = now.astimezone(NEW_YORK)
-    return local.weekday() < 5 and time(9, 30) <= local.time() <= time(16, 0)
+    try:
+        calendar = calendar or _exchange_calendar()
+        day = local.date()
+        if calendar.session_on_or_after(day) != day:
+            return False
+        return calendar.session_open(day) <= now <= calendar.session_close(day)
+    except Exception:  # noqa: BLE001 - a check must not fail on the calendar: the regular hours
+        return local.weekday() < 5 and time(9, 30) <= local.time() <= time(16, 0)
 
 
 def attribute_feature(reasons: str) -> str | None:

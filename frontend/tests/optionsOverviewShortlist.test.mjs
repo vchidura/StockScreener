@@ -112,6 +112,19 @@ test('summary line: spot against the flip, regime, walls, today\'s share, captur
   assert.match(summary.text, /^SPY 758\.59 is 0\.47% above the flip \(755\); positive gamma at spot\. /)
   assert.match(summary.text, /Call wall 770 is 1\.50% above spot; put wall 750 is 1\.13% below spot\. /)
   assert.match(summary.text, /16\.0% of captured gamma exposure \(gross\) expires today at 4:00 PM ET\. /)
+  // G102 R80: on an early-close day the API's close names the expiry time; absent, it stays 4:00 PM ET.
+  const plainLabel = text => text.replace(/ /g, ' ')
+  assert.equal(model.expiryCloseLabel(undefined, '2026-11-27'), '4:00 PM ET')
+  assert.equal(model.expiryCloseLabel(null, '2026-11-27'), '4:00 PM ET')
+  assert.equal(model.expiryCloseLabel('not a time', '2026-11-27'), '4:00 PM ET')
+  assert.equal(plainLabel(model.expiryCloseLabel('2026-11-27T18:00:00+00:00', '2026-11-27')), '1:00 PM ET')
+  assert.equal(plainLabel(model.expiryCloseLabel('2026-11-25T21:00:00+00:00', '2026-11-25')), '4:00 PM ET')
+  assert.equal(plainLabel(model.expiryCloseLabel('2026-07-01T20:00:00+00:00', '2026-07-01')), '4:00 PM ET')
+  assert.equal(model.expiryCloseLabel('2026-11-27T18:00:00+00:00', '2026-11-25'), '4:00 PM ET')  // another session's read
+  assert.equal(model.expiryCloseLabel('2026-11-27T18:00:00+00:00', undefined), '4:00 PM ET')
+  const early = model.exposureSummary(spy, { ...open, expiryCloseLabel: '1:00 PM ET' })
+  assert.match(early.text, /16\.0% of captured gamma exposure \(gross\) expires today at 1:00 PM ET\. /)
+  assert.equal(model.exposureSummary(spy, { ...open, expiryCloseLabel: '4:00 PM ET' }).text, summary.text)
   assert.match(summary.text, /Chain captured Nov 12, 2:02\sPM ET\. Context, not a trade signal\.$/)
   assert.equal(summary.stale, false)
   assert.deepEqual(summary.tokens.filter(token => token.term).map(token => [token.term, token.text]),
@@ -164,7 +177,12 @@ test('page wiring: Overlay view, legend rows, 0 DTE parts, level definitions eve
   assert.match(page, /\{ value: 'split', label: 'Calls vs puts' \}/)
   // Summary line before the controls, on the data page and the unavailable state.
   assert.equal(page.match(/<SummaryLine data=\{data\} \/>\n\s+\{controls\}/g)?.length, 2)
-  assert.match(page, /marketSessionOpen\(\{ session_date: data\.session_date \}, new Date\(now\)\)/)
+  // G102 R80: the API's exchange close reaches the stale mark and the 0 DTE texts.
+  assert.match(page, /marketSessionOpen\(\{ session_date: data\.session_date \}, new Date\(now\), sessionClose\)/)
+  assert.match(page, /expiryCloseLabel: expiryCloseLabel\(sessionClose, data\.session_date\)/)
+  assert.match(page, /const closeLabel = expiryCloseLabel\(marketSessionClose, data\?\.session_date\)/)
+  assert.match(page, /unavailableText\(data\.reason, data\.underlyer, data\.scope, closeLabel\)/)
+  assert.match(page, /0 DTE expires today at \{closeLabel\}; later = every later expiry in range/)
   // Tooltips: cards, chart markers, Largest levels tags and the summary line's terms.
   assert.match(page, /<LevelTerm kind="call_wall">Call wall<\/LevelTerm>/)
   assert.match(page, /<LevelTerm kind="put_wall">Put wall<\/LevelTerm>/)

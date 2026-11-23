@@ -849,6 +849,8 @@ class OSParticipationLaneRecord:
     stock_arm: object | None = field(default=None, compare=False)
     # G106 DQ1: REALTIME_V3_OS_SETUP_REVALIDATION (OFF adds nothing to the lines).
     setup_mode: str = "OFF"
+    # G106 DQ2 / DQ3: REALTIME_V3_OS_EXPRESSION_CATALOG=RECORD only (the record document); None adds nothing.
+    expression_catalog: object | None = field(default=None, compare=False)
 
 
 def v1_signal_outcomes(evaluations) -> dict[str, dict]:
@@ -1009,6 +1011,10 @@ def log_os_participation(record: OSParticipationLaneRecord | None, evaluations) 
             "contract": "os-participation-window-v1", "mode": record.mode.value, "detector": record.detector,
             "status": "RECORD_FAILED", "reason": f"{type(error).__name__}: {error}"[:200],
         }, sort_keys=True), file=sys.stderr, flush=True)
+    if record.expression_catalog is not None:  # G106 DQ2 / DQ3: one OS_EXPRESSION_CATALOG_RECORD line (never raises)
+        from .advanced_options_os_expression_record import log_os_expression_catalog
+
+        log_os_expression_catalog(record)
     if record.stock_arm is not None:  # G106 FU3: one OS_STOCK_ARM_RECORD line (never raises)
         from .advanced_options_os_stock_arm import log_os_stock_arm
 

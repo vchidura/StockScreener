@@ -56,15 +56,49 @@ ADVANCED_OPTIONS_JOURNAL_STATUSES = frozenset({
 _MAXIMUM_DERIVED_CONNECTION_ATTEMPTS = 256
 
 
+# --- G102 R100c unique attempt ids (Nov 22 2026). Attempt N streams under uuid5(bound session, "connection-attempt:N")
+# (reuse 0, today's id). When the attempt counter was set back (Nov 18) that id can already hold committed messages and
+# the journal refuses the new message 0. With REALTIME_V3_ACQUISITION_UNIQUE_ATTEMPT_IDS=ON the acquisition then
+# streams attempt N under the first id of this series that the journal does not hold yet:
+#   reuse 0: "connection-attempt:N"            (today's id, still used whenever it is unused in the journal)
+#   reuse k: "connection-attempt:N:reuse:k"    for k = 1..MAXIMUM_ATTEMPT_ID_REUSE
+# Readers have NO switch: they accept the whole series always, so acquisition and readers cannot disagree. Every id
+# is still uuid5 under a bound session, so only ids derived from the bound session match (as before); with the
+# acquisition switch OFF no reuse id is ever written and the wider set changes no read.
+MAXIMUM_ATTEMPT_ID_REUSE = 8
+
+
+def attempt_stream_session_id(
+    stream_session_id: UUID,
+    attempt: int,
+    reuse: int = 0,
+) -> UUID:
+    """The stream session id of connection attempt `attempt`; `reuse` 0 is the id used since the first version."""
+    if (
+        type(attempt) is not int
+        or attempt <= 0
+        or type(reuse) is not int
+        or not 0 <= reuse <= MAXIMUM_ATTEMPT_ID_REUSE
+    ):
+        raise ValueError("Advanced Options connection attempt id is invalid")
+    if reuse == 0:
+        return uuid5(stream_session_id, f"connection-attempt:{attempt}")
+    return uuid5(
+        stream_session_id,
+        f"connection-attempt:{attempt}:reuse:{reuse}",
+    )
+
+
 @lru_cache(maxsize=8)
 def _journal_session_ids(
     stream_session_ids: tuple[UUID, ...],
 ) -> frozenset[UUID]:
-    """The bound sessions and the per-attempt ids acquisition derives from them."""
+    """The bound sessions and the per-attempt ids acquisition derives from them (R100c: every reuse of each)."""
     return frozenset(stream_session_ids) | frozenset(
-        uuid5(session_id, f"connection-attempt:{attempt}")
+        attempt_stream_session_id(session_id, attempt, reuse)
         for session_id in stream_session_ids
         for attempt in range(1, _MAXIMUM_DERIVED_CONNECTION_ATTEMPTS + 1)
+        for reuse in range(MAXIMUM_ATTEMPT_ID_REUSE + 1)
     )
 
 

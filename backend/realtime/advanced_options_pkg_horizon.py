@@ -274,15 +274,9 @@ def entry_prices(legs: Sequence[HorizonLeg]) -> tuple[Decimal | None, Decimal | 
     return conservative, midpoint
 
 
-@lru_cache(maxsize=512)
-def expiry_close(expiration: date) -> datetime:
-    """The expiry session's close (exchange calendar; early closes included), else 16:00 New York."""
-    try:
-        from options.calendar import OptionExchangeCalendar
-
-        return OptionExchangeCalendar().session_close(expiration)
-    except Exception:  # noqa: BLE001 - not a session on the calendar: the standard close
-        return datetime.combine(expiration, clock_time(16), EXCHANGE_TIME_ZONE).astimezone(UTC)
+# G102 R80 (Nov 22): the rule moved unchanged to `option_expiry_close` so every same-day expiry reader shares it (the
+# expiry session's calendar close, early closes included, else 16:00 New York).
+from .option_expiry_close import expiry_close  # noqa: E402
 
 
 def years_to_expiry(expiration: date, at: datetime) -> float:

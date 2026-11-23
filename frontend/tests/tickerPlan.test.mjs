@@ -93,3 +93,21 @@ test('current stock pages no longer request legacy discovery or cross-sectional 
   const dashboard = readFileSync(new URL('../src/pages/Dashboard.tsx', import.meta.url), 'utf8')
   assert.doesNotMatch(dashboard, /Market Discovery|Validated Signal/)
 })
+
+test('the confluence check names the direction and, under grade rule V2, the points for and against', () => {
+  const plan = buildTradePlan(setup)
+  const line = (confluence, source = setup) => evaluatePlan(buildTradePlan(source), { ...source, confluence }, 100, context).tooltip.split(String.fromCharCode(10)).find(item => item.includes('Signal confluence'))
+  assert.equal(line({ grade: 'A', count: 3 }), '✓ Signal confluence — Grade A long · 3 signals')
+  assert.equal(line({ grade: 'C', count: 9, rule: 'V2', supporting: 5, opposing: 4, net: 1 }), '✗ Signal confluence — Grade C long · 5 for, 4 against')
+  const short = { ...setup, direction: { bias: 'Bearish' } }
+  assert.equal(line({ grade: 'A+', count: 8, rule: 'V2', supporting: 9, opposing: 0, net: 9 }, short), '✓ Signal confluence — Grade A+ short · 9 for, 0 against')
+  assert.ok(plan)
+})
+
+test('the setup-quality line names the direction the grade applies to', () => {
+  const shared = readFileSync(new URL('../src/pages/ticker/tickerShared.tsx', import.meta.url), 'utf8')
+  const page = readFileSync(new URL('../src/pages/TickerDetail.tsx', import.meta.url), 'utf8')
+  assert.match(page, /sub=\{gradeDetail\(tradeSetup\.confluence, tradeSetup\.direction\.bias\)\}/)
+  assert.match(shared, /value === 'bullish' \? 'Long' : value === 'bearish' \? 'Short' : ''/)
+  assert.match(shared, /reason === 'CONFLICTED' \? `Inputs conflict: \$\{points\}` : `\$\{lead\}\$\{points\}`/)
+})

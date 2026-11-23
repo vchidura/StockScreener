@@ -51,13 +51,16 @@ _YEAR_SECONDS = 365.0 * 86400.0
 
 def time_to_expiration_years(expiration: date, at: datetime) -> float | None:
     """The production convention (`advanced_options_projection._time_to_expiration_years`): whole days / 365; a
-    contract expiring that day counts the time to its 16:00 ET close; None once expired."""
+    contract expiring that day counts the time to its session close (16:00 ET; 13:00 ET on an early-close day, G102
+    R80, `option_expiry_close`); None once expired."""
     days = (expiration - at.astimezone(EXCHANGE_TIME_ZONE).date()).days
     if days > 0:
         return days / 365.0
     if days < 0:
         return None
-    close = datetime.combine(expiration, clock_time(16), EXCHANGE_TIME_ZONE)
+    from .option_expiry_close import expiry_close
+
+    close = expiry_close(expiration)
     remaining = (close - at).total_seconds()
     return remaining / _YEAR_SECONDS if remaining > 0 else None
 
