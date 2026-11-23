@@ -1,0 +1,26 @@
+name: alphaprocreener-edge
+
+services:
+  caddy:
+    image: caddy:2.10.2-alpine
+    container_name: alphaprocreener-edge
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ${CADDYFILE_PATH:?set CADDYFILE_PATH}:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - application
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  application:
+    external: true
+    name: ${REALTIME_V2_APPLICATION_NETWORK_NAME:-alpha-research-realtime-v2-application}
