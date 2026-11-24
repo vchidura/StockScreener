@@ -152,6 +152,59 @@ def adjusted_period_listed(
     return equity_history_coordinates(calendar, interval, session)[-1][1].date() >= listing_date
 
 
+# G86 first-trade gap (Nov 23): the provider's listing date can precede its first bar. SNDK is listed 2025-02-13
+# (when-issued) and its first regular bar is 2025-02-24 (the weeks ending Feb 14 and Feb 21 have no bar); SPCX is listed
+# 2026-06-12 and its first bar in the legacy history is 2026-06-15. A listed period that ends within this many sessions
+# after the listing may have no provider bar; nothing is filled, the period is recorded as having no trades.
+MAXIMUM_LISTING_GAP_SESSIONS = 10
+
+
+def listing_gap_period(
+    calendar: OptionExchangeCalendar,
+    interval: str,
+    session: date,
+    listing_date: date | None,
+) -> bool:
+    """Whether a listed adjusted period (ending at `session`) ends within MAXIMUM_LISTING_GAP_SESSIONS sessions of the
+    listing, so the provider may hold no bar for it (trading began after the listing date)."""
+    if listing_date is None or not adjusted_period_listed(calendar, interval, session, listing_date):
+        return False
+    limit = calendar.session_on_or_after(listing_date)
+    for _ in range(MAXIMUM_LISTING_GAP_SESSIONS):
+        limit = calendar.next_session_date(limit)
+    return session <= limit
+
+
+def listed_history_matches(
+    calendar: OptionExchangeCalendar,
+    interval: str,
+    plan_sessions,
+    stored_sessions,
+    listing_date: date | None,
+) -> bool:
+    """G86 (Nov 15 / Nov 23): stored adjusted periods are complete when they are the plan's periods, or, for a member
+    listed inside the depth, its listed periods; the listed periods may start with first-trade gap periods
+    (`listing_gap_period`) that have no bar. Without a listing date inside the depth only the plan's periods match."""
+    plan_sessions = tuple(plan_sessions)
+    stored_sessions = tuple(stored_sessions)
+    if stored_sessions == plan_sessions:
+        return True
+    if listing_date is None or not plan_sessions:
+        return False
+    listed = tuple(
+        session for session in plan_sessions
+        if adjusted_period_listed(calendar, interval, session, listing_date)
+    )
+    if not listed or not stored_sessions:
+        return False
+    for skipped in range(len(listed)):
+        if listed[skipped:] == stored_sessions:
+            return True
+        if not listing_gap_period(calendar, interval, listed[skipped], listing_date):
+            return False
+    return False
+
+
 def _history_scope_cursor(cursor, cohort_id: UUID):
     cursor.execute(
         "SELECT profile.provider_tier AS target_provider_tier,"

@@ -30,8 +30,12 @@ from .advanced_equity_preparation import (
     EquityPreparationSource,
     EquityPreparationSourceError,
     EquityPreparationStage,
+    TICKER_CHANGE_CURRENT,
     advanced_equity_live_priority_cursor,
+    load_ticker_changes_cursor,
     reconcile_equity_preparation_provider_requests_cursor,
+    ticker_change_side,
+    ticker_rename_history_enabled,
 )
 from .advanced_realtime_desired_state import DesiredMemberKind
 from .advanced_realtime_desired_state_repository import (
@@ -50,6 +54,7 @@ from .equity_bar_repository import persist_realtime_equity_bars_cursor
 from .equity_history import (
     adjusted_period_listed,
     equity_history_coordinates,
+    listing_gap_period,
     load_equity_history_cursor,
 )
 from .equity_portal_history import build_realtime_equity_portal_history_plan
@@ -234,6 +239,7 @@ def _missing_sessions_cursor(
     adjustments_through: date,
     calendar: OptionExchangeCalendar,
     maximum_facts_per_chunk: int,
+    listing_date: date | None = None,
 ) -> tuple[date, ...]:
     history = load_equity_history_cursor(
         cursor,
@@ -256,6 +262,16 @@ def _missing_sessions_cursor(
         and (rows[0]["bar_start"], rows[0]["bar_end"])
         == equity_history_coordinates(calendar, interval, session)[0]
     }
+    if listing_date is not None and by_session:
+        # G86 first-trade gap (Nov 23): listed periods before the member's first stored bar that end right after the
+        # listing (SNDK's when-issued weeks, SPCX's listing day) have no provider bar; preparation recorded them, so
+        # they are not refetched. A stored bar (stale or not) keeps its period in the plan as before.
+        first_stored = min(by_session)
+        sessions = tuple(
+            session for session in sessions
+            if session >= first_stored
+            or not listing_gap_period(calendar, interval, session, listing_date)
+        )
     missing = []
     for session in sessions:
         if session in present:
@@ -317,6 +333,7 @@ def plan_equity_rollover_cursor(
     checked_at: datetime,
     calendar: OptionExchangeCalendar,
     maximum_facts_per_chunk: int = 1000,
+    ticker_rename_history: bool = False,
 ) -> EquityRolloverPlan | None:
     """Read-only. Requires a dictionary cursor."""
     if not 1 <= maximum_facts_per_chunk <= 1000:
@@ -341,6 +358,13 @@ def plan_equity_rollover_cursor(
     portal_plan = build_realtime_equity_portal_history_plan(completed)
     references = latest_security_reference_cursor(
         cursor, {member.security_id for member in members},
+    )
+    # G86 rename (Nov 23): a member whose ticker changed inside the depth (META <- FB) keeps the periods before and
+    # holding the change as preparation built them; the provider's history under the ticker before the change is
+    # another security, so the rollover never asks for it.
+    ticker_changes = (
+        load_ticker_changes_cursor(cursor, {member.security_id for member in members})
+        if ticker_rename_history else {}
     )
     work = []
     for member in members:
@@ -379,11 +403,15 @@ def plan_equity_rollover_cursor(
                 sessions=tuple(
                     session for session in candidates
                     if adjusted_period_listed(calendar, interval, session, listing_date)
+                    and ticker_change_side(
+                        calendar, interval, session, ticker_changes.get(member.security_id),
+                    ) == TICKER_CHANGE_CURRENT
                 ),
                 checked_at=checked,
                 adjustments_through=completed,
                 calendar=calendar,
                 maximum_facts_per_chunk=maximum_facts_per_chunk,
+                listing_date=listing_date,
             )
             if missing:
                 work.append(EquityRolloverWork(member, action, missing))
@@ -407,6 +435,7 @@ class AdvancedEquityRolloverResident:
         limits: EquityPreparationLimits = EquityPreparationLimits(),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         calendar: OptionExchangeCalendar | None = None,
+        ticker_rename_history: bool | None = None,
     ) -> None:
         self.provider = provider
         self.source = source
@@ -414,6 +443,9 @@ class AdvancedEquityRolloverResident:
         self.limits = limits
         self.clock = clock
         self.calendar = calendar or OptionExchangeCalendar("XNYS")
+        self.ticker_rename_history = (
+            ticker_rename_history_enabled() if ticker_rename_history is None else bool(ticker_rename_history)
+        )
         if not 10 <= limits.lease_seconds <= 3600:
             raise ValueError("rollover lease duration must be within 10-3600 seconds")
         self.planner = AdvancedEquityLifecyclePlanner(
@@ -432,6 +464,7 @@ class AdvancedEquityRolloverResident:
                 checked_at=checked_at,
                 calendar=self.calendar,
                 maximum_facts_per_chunk=self.limits.maximum_facts_per_chunk,
+                ticker_rename_history=self.ticker_rename_history,
             )
 
     def run_once(self) -> EquityRolloverResult:
@@ -526,6 +559,7 @@ class AdvancedEquityRolloverResident:
                     fresh = plan_equity_rollover_cursor(
                         cursor, checked_at=checked, calendar=self.calendar,
                         maximum_facts_per_chunk=self.limits.maximum_facts_per_chunk,
+                        ticker_rename_history=self.ticker_rename_history,
                     )
                 if fresh is None or work not in fresh.work:
                     return EquityRolloverResult(

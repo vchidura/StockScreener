@@ -2125,6 +2125,12 @@ def assemble_advanced_options_native_inputs_cursor(
             cursor, plan, {DetectorFamily.OS1: os1, DetectorFamily.OS2: os2}, o1_vertical=o1_vertical,
         )
         os1, os2 = attached[DetectorFamily.OS1], attached[DetectorFamily.OS2]
+    # G106 DIRECTIONAL_DEBIT_SPREAD (Nov 23): REALTIME_V3_OS_CHAIN_VERTICAL (OFF = returns at once: nothing read, nothing
+    # kept). RECORD: each OS signal's chain debit vertical, kept for the window's OS_CHAIN_VERTICAL_RECORD line; the lanes
+    # and every identity are untouched; the DQ2 catalog read is shared (savepoint, own timeout); never raises.
+    from .advanced_options_os_chain_vertical import attach_os_chain_verticals
+
+    attach_os_chain_verticals(cursor, plan, {DetectorFamily.OS1: os1, DetectorFamily.OS2: os2})
     o3, o3_identity, o3_accepted_unavailable = _load_o3(
         cursor,
         plan,

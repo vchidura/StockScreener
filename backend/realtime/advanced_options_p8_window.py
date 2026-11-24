@@ -88,6 +88,8 @@ from .advanced_options_rolling_producer import (
 )
 from .advanced_options_f0dte import is_f0dte_payload, run_f0dte_window  # G106 D5 F0DTE
 from .advanced_options_vterm import record_vterm  # G106 D11 V-TERM (Nov 18 night)
+from .advanced_options_gsqueeze import record_gsqueeze  # G106 G-SQUEEZE (Nov 23)
+from .advanced_options_sweep_cluster import record_sweep_clusters  # G106 F-SWEEP (D3) / F-BLOCK (D4) (Nov 23)
 from .advanced_options_o1dv_mark_tolerance import (  # G106 AL2 follow-up (Nov 19)
     o1dv_mark_tolerance_mode,
     publish_o1dv_window_quotes,
@@ -1134,6 +1136,11 @@ def build_and_run_p8_serial_window(
     ).produce()
     _stop_checkpoint(stop_requested, "MARKS")
     marked = {row.instrument_id for row in marks}
+    # G106 F0DTE management (REALTIME_V3_F0DTE_MANAGEMENT): OFF keeps nothing; RECORD / ON keep this cutoff's marks in
+    # memory for the management step of the projection transaction. Never raises.
+    from .advanced_options_f0dte_management import remember_f0dte_management_marks
+
+    remember_f0dte_management_marks(cutoff, marks)
     unmarked_instrument_ids = tuple(sorted(
         row.instrument_id
         for row in binding.enrollment.activity_selection.contracts
@@ -1434,6 +1441,27 @@ def build_and_run_p8_serial_window(
 
     record_pkg_horizon(cutoff=cutoff, window_id=str(binding.window_id))
     # --- end G106 FU4 ---
+    # --- G106 G-SQUEEZE (Nov 23): REALTIME_V3_GSQUEEZE (OFF = nothing, returns at once). RECORD: after the run, one
+    # GSQUEEZE_RECORD line per window (0-5 DTE OTM call clusters bought at the ask, stock move, call-wall context), the
+    # journal read bounded to 8 contracts and 1 s; never raises (GSQUEEZE_RECORD_FAILED). No alert, no write. ---
+    record_gsqueeze(provider=reads, binding=binding, rolling=rolling, marks=marks, reference=reference,
+                    flow_environment=flow_environment, barrier_offset=barrier_offset, cutoff=cutoff,
+                    window_id=str(binding.window_id))
+    # --- end G106 G-SQUEEZE ---
+    # --- G106 F-SWEEP (D3) / F-BLOCK (D4) (Nov 23): REALTIME_V3_SWEEP_CLUSTER (OFF = nothing, returns at once).
+    # RECORD: after G-SQUEEZE, one SWEEP_CLUSTER_RECORD line per window (multi-exchange call / put clusters and large
+    # single prints at or through the ask / bid, every streamed DTE), one journal pass bounded to 8 contracts and 0.5 s;
+    # never raises (SWEEP_CLUSTER_RECORD_FAILED). No alert, no write. ---
+    record_sweep_clusters(provider=reads, binding=binding, rolling=rolling, marks=marks, reference=reference,
+                          flow_environment=flow_environment, barrier_offset=barrier_offset, cutoff=cutoff,
+                          window_id=str(binding.window_id))
+    # --- end G106 F-SWEEP / F-BLOCK ---
+    # --- G106 DIRECTIONAL_DEBIT_SPREAD (Nov 23): REALTIME_V3_OS_CHAIN_VERTICAL (OFF = returns at once). RECORD: one
+    # OS_CHAIN_VERTICAL_RECORD line with the chain debit verticals the native input assembly kept; no read here. ---
+    from .advanced_options_os_chain_vertical import record_os_chain_verticals
+
+    record_os_chain_verticals(cutoff=cutoff, window_id=str(binding.window_id))
+    # --- end G106 DIRECTIONAL_DEBIT_SPREAD ---
     if started.enabled != frozenset(runners):
         raise RuntimeError("P8 serial stage membership changed")
     return {

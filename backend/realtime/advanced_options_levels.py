@@ -398,6 +398,13 @@ class OptionsLevelsRecorder:
         # and then nothing below changes.
         self._stable = stable
         self._regime = regime
+        # G106 I-LEVEL (REALTIME_V3_ILEVEL, Nov 23): None unless the I-LEVEL recorder attached itself; then it receives
+        # each recorded window's levels documents, chains and regime document (no extra SQL, nothing else changes).
+        self._observer = None
+
+    def attach_observer(self, observer: Callable[..., object]) -> None:
+        """G106 I-LEVEL: `observer(head, documents, chains, regime)` after each recorded window (never fails it)."""
+        self._observer = observer
 
     def start(self) -> None:
         """The start lines (RECORD and ON only). Never raises."""
@@ -467,6 +474,7 @@ class OptionsLevelsRecorder:
         if self._stable is not None:
             self._stable_begin(session_date)
         regime_documents: dict[str, Mapping[str, object]] = {}
+        observed: dict[str, Mapping[str, object]] = {}
         for name in sorted(read.chains):
             name_started = time.monotonic()
             try:
@@ -484,6 +492,8 @@ class OptionsLevelsRecorder:
             else:
                 unavailable[name] = str(document.get("reason"))
             self._emit(LEVELS_RECORD_EVENT, document)
+            if self._observer is not None:
+                observed[name] = document
             if self._stable is not None:
                 self._record_stable(head, name, read.chains[name], document)
             if self._regime is not None:
@@ -507,8 +517,14 @@ class OptionsLevelsRecorder:
         self._emit(LEVELS_WINDOW_EVENT, summary)
         if self._stable is not None:
             self._record_stable_window(head)
+        regime_document = None
         if self._regime is not None:
-            self._record_regime(provider, head, session_date, regime_documents, read.chains)
+            regime_document = self._record_regime(provider, head, session_date, regime_documents, read.chains)
+        if self._observer is not None:
+            try:
+                self._observer(head, observed, dict(read.chains), regime_document)
+            except Exception:  # noqa: BLE001 - an observer never fails the levels lines or the window
+                pass
         if failed:
             self._safe_fault(
                 kind="OPTIONS_LEVELS_NAME_FAILED", severity="DEGRADED", recoverable=True, action="SKIP_NAME",
@@ -551,7 +567,7 @@ class OptionsLevelsRecorder:
             summary = {"error": f"{type(error).__name__}: {error}"[:200]}
         self._safe_emit(STABLE_WINDOW_EVENT, {**head, "mode": "RECORD", "levels_mode": self.mode.value, **summary})
 
-    def _record_regime(self, provider, head, session_date, documents, chains) -> None:
+    def _record_regime(self, provider, head, session_date, documents, chains) -> Mapping[str, object] | None:
         """G106 D16 (only with a recorder): the window's regime line; never fails the levels lines or the window."""
         from .advanced_options_regime import REGIME_RECORD_EVENT, VERSION as REGIME_VERSION
 
@@ -562,6 +578,7 @@ class OptionsLevelsRecorder:
             document = {**head, "mode": "RECORD", "version": REGIME_VERSION, "status": "FAILED",
                         "error": f"{type(error).__name__}: {error}"[:200]}
         self._safe_emit(REGIME_RECORD_EVENT, {**document, "levels_mode": self.mode.value})
+        return document
 
     def _failed(self, reason, detail, *, session_date, equity_cutoff, window_id) -> None:
         cutoff = _moment(equity_cutoff)

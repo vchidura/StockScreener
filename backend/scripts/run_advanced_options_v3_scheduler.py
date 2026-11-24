@@ -61,6 +61,14 @@ from realtime.advanced_options_uscan import (  # noqa: E402
     start_uscan,
     uscan_mode,
 )
+from realtime.advanced_options_vcrush import (  # noqa: E402
+    start_vcrush,
+    vcrush_mode,
+)
+from realtime.advanced_options_ilevel import (  # noqa: E402
+    ilevel_mode,
+    start_ilevel,
+)
 from realtime.advanced_options_vskew import (  # noqa: E402
     start_vskew,
     vskew_mode,
@@ -107,6 +115,12 @@ def parse_args(argv=None):
     # or RECORD; USCAN=ON is refused) stops the scheduler at start as well.
     uscan_mode()
     vskew_mode()
+    # G106 V-CRUSH (Nov 23): an invalid REALTIME_V3_VCRUSH (only OFF or RECORD; ON is refused) stops the scheduler at
+    # start as well.
+    vcrush_mode()
+    # G106 I-LEVEL (Nov 23): an invalid REALTIME_V3_ILEVEL (only OFF or RECORD; ON is refused) stops the scheduler at
+    # start as well.
+    ilevel_mode()
     # G106 OP11 (Nov 20): an invalid REALTIME_V3_BREADTH_STALE_DAY_VOLUME (only OFF, RECORD or ON) stops the scheduler
     # at start as well.
     from realtime.options_breadth_stale_day_volume import stale_day_volume_mode
@@ -118,6 +132,11 @@ def parse_args(argv=None):
     # G102 R106 (Nov 22): an invalid REALTIME_V3_SNAPSHOT_UNDERLYING_DEGRADE (only OFF or RECORD; ON is refused with
     # its reason) stops the scheduler at start as well.
     snapshot_underlying_degrade_mode()
+    # Nov 23 (Options underlyings 16 -> 25): an invalid REALTIME_V3_BREADTH_SESSION_REQUEST_CEILING (only a whole number
+    # of requests in [1,000, 32,000]; unset = 12,000) stops the scheduler at start as well.
+    from realtime.advanced_options_breadth import session_request_ceiling as breadth_session_request_ceiling
+
+    breadth_session_request_ceiling()
     return args
 
 
@@ -154,8 +173,19 @@ def main(argv=None):
         key: value for key, value in (
             ("uscan", start_uscan(uscan_mode())),
             ("vskew", start_vskew(vskew_mode())),
+            # G106 V-CRUSH (Nov 23): None when OFF, and then not passed (the cycle call is the same as before).
+            ("vcrush", start_vcrush(vcrush_mode())),
         ) if value is not None
     }
+    # G106 I-LEVEL (Nov 23): None when OFF (nothing attached, no line, not passed: the cycle call is the same as before);
+    # RECORD attaches to the levels recorder (and V-CRUSH when on) and is passed to the cycle.
+    ilevel = start_ilevel(ilevel_mode(), levels=levels, vcrush=observations.get("vcrush"))
+    if ilevel is not None:
+        observations["ilevel"] = ilevel
+    # Nov 23: the breadth scope's request ceiling; one setting line only when the key is set (unset = 12,000, silent).
+    from realtime.advanced_options_breadth import announce_session_request_ceiling as announce_breadth_request_ceiling
+
+    announce_breadth_request_ceiling()
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGTERM, lambda *_: stop.set())

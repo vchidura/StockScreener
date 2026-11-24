@@ -21,6 +21,7 @@ if str(BACKEND_DIR) not in sys.path:
 from realtime.advanced_equity_preparation import (  # noqa: E402
     BoundedPolygonEquityPreparationClient,
     MassiveEquityPreparationSource,
+    ticker_rename_history_enabled,
 )
 from realtime.advanced_equity_rollover import (  # noqa: E402
     AdvancedEquityRolloverResident,
@@ -149,12 +150,17 @@ def main(argv=None) -> int:
         process=RealtimeV2Process.EQUITY_PREPARATION,
     )
     provider, pool = _provider(config)
+    # G86 rename (Nov 23): the same switch as the preparation service (the rollover never re-reads the history before
+    # a recorded ticker change); the rollover's own REFERENCE refresh never asks for ticker events.
+    ticker_rename = ticker_rename_history_enabled({**file_environment, **os.environ})
     resident = AdvancedEquityRolloverResident(
         provider,
         MassiveEquityPreparationSource(
-            BoundedPolygonEquityPreparationClient(config.massive_api_key)
+            BoundedPolygonEquityPreparationClient(config.massive_api_key),
+            ticker_events=ticker_rename,
         ),
         owner_id=uuid4(),
+        ticker_rename_history=ticker_rename,
     )
     try:
         checked_at = datetime.now(UTC)

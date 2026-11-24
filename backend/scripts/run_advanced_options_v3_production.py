@@ -531,6 +531,17 @@ def _docker_service_main(argv) -> int | None:
         from realtime.advanced_options_os_alert_follow import os_alert_follow_mode
 
         os_alert_follow_mode()
+        # G106 F0DTE management (Nov 23): REALTIME_V3_F0DTE_MANAGEMENT (OFF / RECORD / ON), the management status of F0DTE
+        # alerts from the window's cutoff marks: an invalid value stops the window service here; RECORD / ON load the
+        # rule's modules here.
+        from realtime.advanced_options_f0dte_management import prepare_f0dte_management
+
+        prepare_f0dte_management()
+        # G106 item 5 (Nov 23): REALTIME_V3_ALERT_LEG_MARKET_DATA (OFF / ON), the day volume and open interest of each
+        # alert leg from the window's contract facts: an invalid value stops the window service here.
+        from realtime.advanced_options_alert_leg_market_data import prepare_alert_leg_market_data
+
+        prepare_alert_leg_market_data()
         # G106 O1 tuning (Nov 18): REALTIME_V3_O1_AGGRESSOR_POLICY (STRICT / CONTRADICTION_ONLY) is read by
         # o1_aggressor_side_policy() above; REALTIME_V3_OPTIONS_ALERT_CONTEXT (OFF / RECORD), RECORD loads the page's
         # exposure modules here.
@@ -549,6 +560,24 @@ def _docker_service_main(argv) -> int | None:
         f0dte_mode()
         f0dte_policy()
         # --- G106 D5 F0DTE END
+        # --- G106 G-SQUEEZE (Nov 23): REALTIME_V3_GSQUEEZE (OFF / RECORD; ON is refused): an invalid value stops the
+        # window service here (never silently OFF); RECORD loads the lane's modules here and the service logs one
+        # GSQUEEZE_SETTING line (not the health check).
+        from realtime.advanced_options_gsqueeze import log_gsqueeze_setting, prepare_gsqueeze
+
+        gsqueeze = prepare_gsqueeze()
+        if service_mode:
+            log_gsqueeze_setting(gsqueeze)
+        # --- end G106 G-SQUEEZE
+        # --- G106 F-SWEEP (D3) / F-BLOCK (D4) (Nov 23): REALTIME_V3_SWEEP_CLUSTER (OFF / RECORD; ON is refused): an
+        # invalid value stops the window service here (never silently OFF); RECORD loads the lane's modules here and
+        # the service logs one SWEEP_CLUSTER_SETTING line (not the health check).
+        from realtime.advanced_options_sweep_cluster import log_sweep_cluster_setting, prepare_sweep_cluster
+
+        sweep_cluster = prepare_sweep_cluster()
+        if service_mode:
+            log_sweep_cluster_setting(sweep_cluster)
+        # --- end G106 F-SWEEP / F-BLOCK
         # --- G106 FU1 (Nov 19): REALTIME_V3_LANE_FUNNEL (OFF / RECORD): an invalid value stops the window service here.
         from realtime.advanced_options_lane_funnel import lane_funnel_mode
 
@@ -567,6 +596,17 @@ def _docker_service_main(argv) -> int | None:
         prepare_vterm()
         os_debit_vertical_mode()
         # --- end Nov 18 night
+        # --- G106 DIRECTIONAL_DEBIT_SPREAD (Nov 23): REALTIME_V3_OS_CHAIN_VERTICAL (OFF / RECORD; ON is refused): an
+        # invalid value stops the window service here; RECORD logs one OS_CHAIN_VERTICAL_SETTING line (service mode).
+        from realtime.advanced_options_os_chain_vertical import (
+            log_os_chain_vertical_setting,
+            prepare_os_chain_vertical,
+        )
+
+        os_chain_vertical = prepare_os_chain_vertical()
+        if service_mode:
+            log_os_chain_vertical_setting(os_chain_vertical)
+        # --- end G106 DIRECTIONAL_DEBIT_SPREAD
         # --- G106 O3 refill (Nov 19): REALTIME_V3_O3_REFILL (OFF / RECORD / ON): an invalid value stops the window
         # service here (never silently OFF).
         from realtime.advanced_options_o3_refill import o3_refill_mode

@@ -295,6 +295,8 @@ def run_continuous_options_schedule_cycle(
     vskew=None,
     stale_retry=None,
     snapshot_degrade=None,
+    vcrush=None,
+    ilevel=None,
 ):
     """`snapshot_degrade`: the G102 R106 per-underlying snapshot record
     (`advanced_options_snapshot_underlying_degrade.start_snapshot_underlying_degrade`), None when its switch is OFF.
@@ -306,7 +308,9 @@ def run_continuous_options_schedule_cycle(
     `uscan` / `vskew`: the G106 D17 U-SCAN and D12 V-SKEW observation recorders (`advanced_options_uscan.start_uscan`,
     `advanced_options_vskew.start_vskew`), None when their switch is OFF. `stale_retry`: the G102 R107 wait after a
     stale snapshot attempt (`advanced_options_stale_snapshot_wait.StaleSnapshotRetryWait`), None when its switch is
-    OFF."""
+    OFF. `vcrush`: the G106 V-CRUSH strategy recorder (`advanced_options_vcrush.start_vcrush`), None when its switch is
+    OFF, and then not passed on (the inner call is the same as before). `ilevel`: the G106 I-LEVEL recorder
+    (`advanced_options_ilevel.start_ilevel`, CR2 / CR3 / BF1), None when its switch is OFF, and then not passed on."""
     with provider.transaction(APP_ROLE) as unit:
         unit.cursor.execute(
             "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))",
@@ -321,6 +325,8 @@ def run_continuous_options_schedule_cycle(
             oi_change=oi_change, uscan=uscan, vskew=vskew,
             **({} if stale_retry is None else {"stale_retry": stale_retry}),
             **({} if snapshot_degrade is None else {"snapshot_degrade": snapshot_degrade}),
+            **({} if vcrush is None else {"vcrush": vcrush}),
+            **({} if ilevel is None else {"ilevel": ilevel}),
         )
 
 
@@ -333,7 +339,8 @@ def _stale_skip(receipt, reason):
 
 def _run_schedule_cycle(
     provider, *, session_date, api_key, clock, transport_factory, skipped_receipts=frozenset(), slot_rotation=None,
-    levels=None, oi_change=None, uscan=None, vskew=None, stale_retry=None, snapshot_degrade=None,
+    levels=None, oi_change=None, uscan=None, vskew=None, stale_retry=None, snapshot_degrade=None, vcrush=None,
+    ilevel=None,
 ):
     from scripts.run_advanced_options_v3_production import _authorize_window
 
@@ -512,6 +519,20 @@ def _run_schedule_cycle(
         )
         if skewed is not None:
             result["vskew"] = skewed
+    if vcrush is not None:
+        crushed = _record_vcrush(
+            vcrush, provider, acquisition=acquisition, equity_cutoff=receipt[1], window_id=target_window_id,
+            breadth=breadth,
+        )
+        if crushed is not None:
+            result["vcrush"] = crushed
+    if ilevel is not None:
+        located = _record_ilevel(
+            ilevel, provider, acquisition=acquisition, equity_cutoff=receipt[1], window_id=target_window_id,
+            breadth=breadth,
+        )
+        if located is not None:
+            result["ilevel"] = located
     return result
 
 
@@ -571,6 +592,33 @@ def _record_vskew(recorder, provider, *, acquisition, equity_cutoff, window_id, 
     """G106 D12 V-SKEW (RECORD only): the 7 / 30 day 25-delta put-call skew per name from the capture just stored,
     against the name's daily history (one short read-only transaction; the session's first window also reads the
     history), logged. It never changes the window and never fails the cycle."""
+    try:
+        return recorder.record_window(
+            provider, session_date=acquisition.authority.session_date, equity_cutoff=equity_cutoff,
+            window_id=str(window_id), breadth=breadth,
+        )
+    except Exception as error:  # noqa: BLE001 - the recorder never raises; this only guards the call itself
+        return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
+
+
+def _record_vcrush(recorder, provider, *, acquisition, equity_cutoff, window_id, breadth):
+    """G106 V-CRUSH (RECORD only): per name the ATM IV against HV20 / HV30, its own closing history and SPY, the
+    option volume against its daily average and the earnings dates, from the capture just stored (one short read-only
+    transaction; the session's first window also reads the session context), logged with a candidate iron condor. It
+    never changes the window and never fails the cycle."""
+    try:
+        return recorder.record_window(
+            provider, session_date=acquisition.authority.session_date, equity_cutoff=equity_cutoff,
+            window_id=str(window_id), breadth=breadth,
+        )
+    except Exception as error:  # noqa: BLE001 - the recorder never raises; this only guards the call itself
+        return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
+
+
+def _record_ilevel(recorder, provider, *, acquisition, equity_cutoff, window_id, breadth):
+    """G106 I-LEVEL (RECORD only): CR2 credit verticals at the ex-0DTE walls, CR3 iron condors and BF1 butterflies from
+    this window's levels (observed, no extra SQL) and one bounded legs read; logged, never applied, never fails the
+    cycle."""
     try:
         return recorder.record_window(
             provider, session_date=acquisition.authority.session_date, equity_cutoff=equity_cutoff,

@@ -8,6 +8,7 @@ analysis or provenance identity (not a speed-up) alters them, regenerate with
 `python -B backend/tests/realtime/test_ticker_projection_golden.py` from the repository root and review the diff.
 """
 import json
+import os
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -16,6 +17,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from realtime.contracts import canonical_sha256  # noqa: E402
+from realtime.pattern_watch_live import LIVE_PRICE_SWITCH  # noqa: E402
 from realtime.ticker_projection import (  # noqa: E402
     produce_realtime_pattern_watch_publication, produce_realtime_ticker_workspace_summary,
 )
@@ -97,7 +99,17 @@ def fingerprint(projection, inputs):
         for row in result.materialization.evidence:
             evidence.setdefault(row.ticker, []).append((str(row.evidence_id), row.payload_sha256))
     summary = produce_realtime_ticker_workspace_summary(inputs, projection.snapshots, projection.summary_charts)
-    pattern = produce_realtime_pattern_watch_publication(inputs, projection.snapshots)
+    # Nov 23: the pinned digest is today's completed-bar publication (live-price switch OFF); ON only adds row keys,
+    # which test_pattern_watch_live_nov23 checks against this same fixture.
+    previous = os.environ.get(LIVE_PRICE_SWITCH)
+    os.environ[LIVE_PRICE_SWITCH] = "OFF"
+    try:
+        pattern = produce_realtime_pattern_watch_publication(inputs, projection.snapshots)
+    finally:
+        if previous is None:
+            os.environ.pop(LIVE_PRICE_SWITCH, None)
+        else:
+            os.environ[LIVE_PRICE_SWITCH] = previous
     generation = projection.screening_generation
     return dict(
         # The screening generation the workspaces name: its rows and the compact lineage heads and input identity

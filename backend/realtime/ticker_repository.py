@@ -52,6 +52,7 @@ from .ticker_projection import (
 from .ticker_projection import TICKER_WORKSPACE_SUMMARY_VERSION, produce_realtime_ticker_workspace_summary
 from .ticker_projection_shards import shard_pool
 from .ticker_projection import PATTERN_WATCH_PUBLICATION_VERSION, produce_realtime_pattern_watch_publication
+from .pattern_watch_live import hold_mode as pattern_watch_hold_mode, live_fields, load_hold_source_cursor
 from .ticker_references import (
     BarLineageChanged, chart_group_ranges, chart_points, compose_charts, evidence_expectations,
 )
@@ -363,10 +364,20 @@ def _project_ticker_cycle(
             should_stop=should_stop,
             unavailable_details=projection.unavailable_members,
         )
+        # Nov 23 (user): REALTIME_V2_PATTERN_WATCH_HOLD keeps a pattern listed for a few sessions after it was last
+        # detected; its state is carried in the publication and read back here (one bounded read, never fails).
+        hold_source = (
+            load_hold_source_cursor(cursor, inputs, snapshot_relation=SNAPSHOT_RELATION,
+                                    identity_relation=SNAPSHOT_IDENTITY_RELATION,
+                                    snapshot_type=PATTERN_WATCH_PUBLICATION_VERSION)
+            if pattern_watch_hold_mode() != "OFF" else None
+        )
         pattern_publication = produce_realtime_pattern_watch_publication(
             inputs,
             snapshots,
             should_stop=should_stop,
+            hold_source=hold_source,
+            forming=getattr(projection, "pattern_forming", None),
         )
         _projection_checkpoint(should_stop)
     return inputs, projection, summary, pattern_publication
@@ -1366,6 +1377,11 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 ) for item in refs), security_id=UUID(str(reference["security_id"])), known_by=cutoff)
         result = deepcopy(view)
         result["results"] = result["results"][:limit]
+        forming_view = (row["payload"].get("forming_views") or {}).get(interval)
+        if forming_view is not None:
+            # Nov 23: REALTIME_V2_PATTERN_WATCH_FORMING_BAR=ON - the same frame measured with today's developing bar,
+            # beside (never instead of) the completed-bar rows.
+            result["forming_bar_view"] = deepcopy(forming_view)
         result.update(status=state["status"], read_source=PATTERN_WATCH_PUBLICATION_VERSION,
                       provider_fetch_performed=False, publication=dict(
                           cohort_id=str(cohort_id), snapshot_id=str(row["snapshot_id"]),
@@ -1822,6 +1838,11 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 provider_tier,
             )
             result = self._chart(payload, interval) if by_reference else values[interval]
+            if contract == "patterns":
+                # Nov 23 (user): the price at the window cutoff beside the completed-bar analysis (additive keys;
+                # `last_close` keeps its meaning). Built from the same workspace, never stored.
+                live = live_fields(None, payload, interval)
+                return dict(result, **live) if live else result
             if contract != "chart":
                 return result
             if period not in PERIOD_DAYS:
@@ -1873,6 +1894,10 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                     )
             result = deepcopy(payload["cross_patterns"])
             result["results"] = [row for row in result["results"] if row["interval"] in PATTERN_WATCH_INTERVALS]
+            for row in result["results"]:
+                # Nov 23 (user): the cross-frame rows carry the live price and the distances from it (additive).
+                if "last_price" not in row:
+                    row.update(live_fields(row, payload, row["interval"]))
             result["matched_tickers"] = 1 if result["results"] else 0
             result["cross_frame"] = summarize_cross_frame_patterns(result["results"])
             result["missing_intervals"] = [frame for frame in result.get("missing_intervals", ()) if frame in PATTERN_WATCH_INTERVALS]

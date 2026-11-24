@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -62,6 +63,59 @@ MAXIMUM_PAGES_PER_UNDERLYING = 40
 RESPONSE_BYTE_CEILING = 4_000_000
 ACCOUNTED_RESPONSE_BYTE_CEILING = RESPONSE_BYTE_CEILING + 1
 SESSION_REQUEST_CEILING = 12_000
+# Nov 23 (user: Options underlyings 16 -> 25 from Nov 24): the breadth scope's per-session request ceiling, settable on
+# the Options scheduler (the only role that captures breadth). Unset / blank = SESSION_REQUEST_CEILING: the scope, its
+# sha256 and every reservation exactly as before. Otherwise a whole number in [MINIMUM, MAXIMUM]; anything else stops
+# the scheduler at start. The decoded-byte ceiling follows (requests x ACCOUNTED_RESPONSE_BYTE_CEILING) as before; the
+# provider account ceilings (`provider_budget`, 64,000 requests / 512 GiB) are not changed. The scope's sha256 includes
+# its ceiling, so a value changed mid-session starts a new breadth scope count (the requests already made still count
+# against the account ceiling): set it before the first window.
+SESSION_REQUEST_CEILING_ENV = "REALTIME_V3_BREADTH_SESSION_REQUEST_CEILING"
+SESSION_REQUEST_CEILING_SETTING_EVENT = "OPTIONS_BREADTH_REQUEST_CEILING_SETTING"
+MINIMUM_SESSION_REQUEST_CEILING = 1_000
+# Half of MASSIVE_ADVANCED_ACCOUNT_REQUEST_CEILING: every other scope of the session keeps at least 32,000 requests.
+MAXIMUM_SESSION_REQUEST_CEILING = 32_000
+
+
+def session_request_ceiling(environ=None) -> int:
+    """The breadth scope's request ceiling from REALTIME_V3_BREADTH_SESSION_REQUEST_CEILING (unset or blank = 12,000);
+    a value that is not a whole number in [1,000, 32,000] raises."""
+    raw = (os.environ if environ is None else environ).get(SESSION_REQUEST_CEILING_ENV)
+    text = str(raw or "").strip()
+    if not text:
+        return SESSION_REQUEST_CEILING
+    if not (text.isascii() and text.isdigit()) or not (
+        MINIMUM_SESSION_REQUEST_CEILING <= int(text) <= MAXIMUM_SESSION_REQUEST_CEILING
+    ):
+        raise ValueError(
+            f"{SESSION_REQUEST_CEILING_ENV} must be a whole number of requests in "
+            f"[{MINIMUM_SESSION_REQUEST_CEILING}, {MAXIMUM_SESSION_REQUEST_CEILING}], not {raw!r}"
+        )
+    return int(text)
+
+
+def announce_session_request_ceiling(environ=None) -> int:
+    """The scheduler's start: validate (an invalid value raises here) and log one setting line only when the key is set,
+    so unset stays silent as before."""
+    environment = os.environ if environ is None else environ
+    ceiling = session_request_ceiling(environment)
+    if str(environment.get(SESSION_REQUEST_CEILING_ENV) or "").strip():
+        print(
+            f"{SESSION_REQUEST_CEILING_SETTING_EVENT} "
+            + json.dumps(
+                {
+                    "setting": SESSION_REQUEST_CEILING_ENV,
+                    "request_ceiling": ceiling,
+                    "default": SESSION_REQUEST_CEILING,
+                    "decoded_byte_ceiling": ceiling * ACCOUNTED_RESPONSE_BYTE_CEILING,
+                    "account_request_ceiling": MASSIVE_ADVANCED_ACCOUNT_REQUEST_CEILING,
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+    return ceiling
 
 
 class BreadthPageError(ValueError):
@@ -463,15 +517,19 @@ def persist_breadth_cursor(
     return capture_id
 
 
-def breadth_budget(*, session_date: date, authorization_reference: str, authorized_until: datetime) -> ProviderBudgetScope:
+def breadth_budget(
+    *, session_date: date, authorization_reference: str, authorized_until: datetime, environ=None,
+) -> ProviderBudgetScope:
+    # Unset REALTIME_V3_BREADTH_SESSION_REQUEST_CEILING = SESSION_REQUEST_CEILING: the same scope as before.
+    request_ceiling = session_request_ceiling(environ)
     return ProviderBudgetScope(
         account_alias="MASSIVE_ADVANCED",
         session_date=session_date,
         authorization_reference=f"{authorization_reference}:BREADTH",
         provider_authorization_reference=authorization_reference,
         expected_cost="G75 option chain breadth snapshots at each Options window",
-        request_ceiling=SESSION_REQUEST_CEILING,
-        decoded_byte_ceiling=SESSION_REQUEST_CEILING * ACCOUNTED_RESPONSE_BYTE_CEILING,
+        request_ceiling=request_ceiling,
+        decoded_byte_ceiling=request_ceiling * ACCOUNTED_RESPONSE_BYTE_CEILING,
         account_request_ceiling=MASSIVE_ADVANCED_ACCOUNT_REQUEST_CEILING,
         account_decoded_byte_ceiling=MASSIVE_ADVANCED_ACCOUNT_DECODED_BYTE_CEILING,
         lanes=frozenset({ProviderRequestLane.OPTIONS_CHAIN}),

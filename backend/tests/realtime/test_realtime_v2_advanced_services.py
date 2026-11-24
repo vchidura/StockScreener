@@ -192,7 +192,8 @@ def test_equity_preparation_waits_the_poll_only_without_completed_work(
     monkeypatch.setattr(
         equity_preparation,
         "MassiveEquityPreparationSource",
-        lambda _client: object(),
+        # G86 (Nov 23): the service passes `ticker_events=` (REALTIME_V2_TICKER_RENAME_HISTORY) to the source.
+        lambda _client, **_kwargs: object(),
     )
     monkeypatch.setattr(
         equity_preparation,

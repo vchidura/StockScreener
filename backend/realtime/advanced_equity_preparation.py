@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from enum import Enum
 from typing import Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
+from zoneinfo import ZoneInfo
 
 import requests
 from psycopg2.extras import Json
@@ -59,6 +62,7 @@ from .equity_history import (
     EquityHistoryIdentityError,
     adjusted_period_listed,
     equity_history_coordinates,
+    listing_gap_period,
     load_equity_history_cursor,
 )
 from .preflight import ProviderTier
@@ -169,6 +173,202 @@ def provider_empty_minutes(
 
 class EquityPreparationUnavailableError(EquityPreparationSourceError):
     pass
+
+
+# ---- G86 rename part (Nov 23): a member whose ticker changed inside the weekly / monthly depth ----------------------
+# Before 2022-06-09 the provider's META is another security (the Roundhill Metaverse ETF until early 2022, then
+# nothing): META's preparation stalled on its monthly history (ADJUSTED_HISTORY_COVERAGE_INCOMPLETE, Nov 12) and
+# "accept shorter coverage" would have kept ETF prices. With the switch ON the REFERENCE stage asks the provider's
+# ticker events (one request, `GET /vX/reference/tickers/{composite FIGI}/events?types=ticker_change`); for a member
+# with a predecessor ticker (META <- FB on 2022-06-09) the adjusted periods that end before the change come from the
+# predecessor, the period holding the change is built from both tickers' daily bars, and every bar is stored under the
+# member's security and ticker with the source ticker recorded. OFF (default): no request, no change for any member.
+TICKER_RENAME_HISTORY_SETTING = "REALTIME_V2_TICKER_RENAME_HISTORY"
+TICKER_EVENTS_REFERENCE_SLOTS = 4
+TICKER_CHANGE_PREDECESSOR = "PREDECESSOR"
+TICKER_CHANGE_BOUNDARY = "BOUNDARY"
+TICKER_CHANGE_CURRENT = "CURRENT"
+# The last predecessor close and the first new-ticker open must be on one adjusted basis; an unapplied split (a 2:1 is
+# 0.5 or 2.0) or another security's prices (the ETF at ~$12 against ~$195) fall far outside.
+TICKER_CHANGE_CONTINUITY_MINIMUM = Decimal("0.75")
+TICKER_CHANGE_CONTINUITY_MAXIMUM = Decimal("1.3334")
+_NEW_YORK = ZoneInfo("America/New_York")
+
+
+def ticker_rename_history_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """True when REALTIME_V2_TICKER_RENAME_HISTORY is ON; False when unset, blank or OFF; raises otherwise."""
+    raw = (os.environ if environ is None else environ).get(TICKER_RENAME_HISTORY_SETTING, "")
+    value = str(raw or "").strip().upper()
+    if value in ("", "OFF"):
+        return False
+    if value == "ON":
+        return True
+    raise ValueError(f"{TICKER_RENAME_HISTORY_SETTING} must be OFF or ON, not {raw!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class TickerChange:
+    """The member's ticker took effect on `change_date` (its first session); before it the same security traded as
+    `predecessor`. `chain_before`: the predecessor's own start when it was itself a rename (an older ticker)."""
+
+    ticker: str
+    predecessor: str
+    change_date: date
+    chain_before: date | None = None
+    source_id: str | None = None
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "ticker": self.ticker,
+            "predecessor": self.predecessor,
+            "change_date": self.change_date.isoformat(),
+            "chain_before": None if self.chain_before is None else self.chain_before.isoformat(),
+            "source_id": self.source_id,
+        }
+
+    @classmethod
+    def from_payload(cls, value: Mapping[str, object]) -> TickerChange:
+        chain = value.get("chain_before")
+        return cls(
+            ticker=str(value["ticker"]).upper(),
+            predecessor=str(value["predecessor"]).upper(),
+            change_date=date.fromisoformat(str(value["change_date"])[:10]),
+            chain_before=None if chain in (None, "") else date.fromisoformat(str(chain)[:10]),
+            source_id=None if value.get("source_id") is None else str(value["source_id"]),
+        )
+
+
+def ticker_change_from_events(
+    ticker: str,
+    results: Mapping[str, object] | None,
+    *,
+    source_id: str | None = None,
+) -> tuple[TickerChange | None, list[list[str]]]:
+    """The member's rename from the provider's ticker events (newest last): the run of events naming the member's
+    ticker at the end starts on the change date, and the event before that run names the predecessor. A single event
+    (the listing) or a newest event naming another ticker is no rename. Returns the change and the events read."""
+    symbol = ticker.strip().upper()
+    raw = (results or {}).get("events") or ()
+    events: list[tuple[date, str]] = []
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        for event in raw:
+            if not isinstance(event, Mapping) or event.get("type") != "ticker_change":
+                continue
+            change = event.get("ticker_change")
+            if not isinstance(change, Mapping) or not change.get("ticker") or not event.get("date"):
+                continue
+            events.append((date.fromisoformat(str(event["date"])[:10]), str(change["ticker"]).strip().upper()))
+    events.sort()
+    read = [[day.isoformat(), name] for day, name in events]
+    if not events or events[-1][1] != symbol:
+        return None, read
+    start = len(events) - 1
+    while start > 0 and events[start - 1][1] == symbol:
+        start -= 1
+    if start == 0:
+        return None, read
+    predecessor = events[start - 1][1]
+    first = start - 1
+    while first > 0 and events[first - 1][1] == predecessor:
+        first -= 1
+    return TickerChange(
+        ticker=symbol,
+        predecessor=predecessor,
+        change_date=events[start][0],
+        chain_before=events[first][0] if first > 0 else None,
+        source_id=source_id,
+    ), read
+
+
+def adjusted_period_sessions(
+    calendar: OptionExchangeCalendar,
+    interval: str,
+    session: date,
+) -> tuple[date, ...]:
+    """The sessions of the adjusted period that ends at `session` (a day, its ISO week so far, its month so far)."""
+    if interval == "1d":
+        return (session,)
+    start = session - timedelta(days=session.weekday()) if interval == "1wk" else session.replace(day=1)
+    day = calendar.session_on_or_after(start)
+    days = []
+    while day <= session:
+        days.append(day)
+        day = calendar.next_session_date(day)
+    return tuple(days)
+
+
+def ticker_change_side(
+    calendar: OptionExchangeCalendar,
+    interval: str,
+    session: date,
+    change: TickerChange | None,
+) -> str:
+    """PREDECESSOR: every session of the period is before the change; BOUNDARY: the period holds the first session
+    under the new ticker; CURRENT: after it (and every period when there is no change)."""
+    if change is None:
+        return TICKER_CHANGE_CURRENT
+    days = adjusted_period_sessions(calendar, interval, session)
+    if change.change_date < days[0] - timedelta(days=14):
+        # Nov 23 (live): a rename years before the period (MS: MWD -> MS on 2006-01-17) leaves every session of the
+        # period under the current ticker. The exchange calendar starts 20 years back (2006-11-24), so looking such a
+        # date up raised DateOutOfBounds and crash-looped preparation. Same answer as before for every in-range date.
+        return TICKER_CHANGE_CURRENT
+    first_new = calendar.session_on_or_after(change.change_date)
+    if days[-1] < first_new:
+        return TICKER_CHANGE_PREDECESSOR
+    if days[0] <= first_new:
+        return TICKER_CHANGE_BOUNDARY
+    return TICKER_CHANGE_CURRENT
+
+
+def load_ticker_changes_cursor(cursor, security_ids) -> dict[UUID, TickerChange]:
+    """The rename the newest completed REFERENCE stage recorded per security (only stages run with the switch ON record
+    ticker events). Works with a tuple or a dictionary cursor."""
+    ids = sorted({str(value) for value in security_ids if value is not None})
+    if not ids:
+        return {}
+    cursor.execute(
+        "SELECT DISTINCT ON (security_id) security_id::text AS security_id,"
+        "coverage->'ticker_events'->'ticker_change' AS ticker_change "
+        "FROM rt.realtime_equity_preparation_work "
+        "WHERE security_id=ANY(%s::uuid[]) AND stage='REFERENCE' AND status='COMPLETE' "
+        "AND coverage->'ticker_events' IS NOT NULL "
+        "ORDER BY security_id,completed_at DESC NULLS LAST,updated_at DESC",
+        (ids,),
+    )
+    changes = {}
+    for row in cursor.fetchall():
+        values = dict(row) if hasattr(row, "keys") else dict(zip(("security_id", "ticker_change"), row))
+        payload = values["ticker_change"]
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if isinstance(payload, Mapping):
+            changes[UUID(str(values["security_id"]))] = TickerChange.from_payload(payload)
+    return changes
+
+
+def adjusted_daily_chunk_slots(
+    claim: EquityPreparationClaim,
+    change: TickerChange | None,
+    calendar: OptionExchangeCalendar,
+) -> int:
+    """Provider requests the next ADJUSTED_DAILY chunk can make: two for the period holding a ticker change (both
+    tickers' daily bars), otherwise one."""
+    if change is None:
+        return 1
+    interval_sessions = _json_object(claim.target.get("interval_sessions", {}), "adjusted interval sessions")
+    intervals = tuple(interval_sessions)
+    interval_index = int(claim.watermark.get("interval_index", 0))
+    session_index = int(claim.watermark.get("session_index", 0))
+    if interval_index >= len(intervals):
+        return 1
+    sessions = tuple(interval_sessions[intervals[interval_index]])
+    if session_index >= len(sessions):
+        return 1
+    side = ticker_change_side(
+        calendar, intervals[interval_index], date.fromisoformat(str(sessions[session_index])), change,
+    )
+    return 2 if side == TICKER_CHANGE_BOUNDARY else 1
 
 
 def _utc(value: datetime, name: str) -> datetime:
@@ -283,6 +483,8 @@ class EquityPreparationFetchRequest:
     before_provider_request: Callable[[float], None] | None = None
     # G86 (Nov 15): the provider's listing date for the member; adjusted history before it does not exist.
     listing_date: date | None = None
+    # G86 rename (Nov 23): the member's recorded ticker change (switch ON only); None keeps every period on the ticker.
+    ticker_change: TickerChange | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -553,8 +755,18 @@ def reserve_equity_preparation_provider_requests_cursor(
     *,
     checked_at: datetime,
     limits: EquityPreparationLimits,
+    slots: int | None = None,
 ) -> tuple[ProviderRequestReservation, ...]:
-    slots = _preparation_provider_request_slots(claim.stage)
+    # G86 rename (Nov 23): the resident passes 4 for REFERENCE (ticker events) and 2 for a ticker-change period.
+    if slots is None:
+        slots = _preparation_provider_request_slots(claim.stage)
+    elif (
+        type(slots) is not int
+        or slots < 1
+        or slots > limits.maximum_requests_per_chunk
+        or _preparation_provider_request_slots(claim.stage) == 0
+    ):
+        raise ValueError("preparation provider request slots are invalid")
     if slots == 0:
         return ()
     checked = _utc(
@@ -1209,6 +1421,7 @@ def _advanced_rest_facts(
     revisions,
     *,
     claim: EquityPreparationClaim,
+    quality_codes: tuple[str, ...] = (),
 ) -> tuple[RealtimeEquityBarFact, ...]:
     if claim.security_id is None or claim.instrument_id is None:
         raise EquityPreparationUnavailableError(
@@ -1231,11 +1444,43 @@ def _advanced_rest_facts(
                 quality_codes=tuple(dict.fromkeys((
                     *revision.quality_codes,
                     "EXPLICIT_ADVANCED_REST_REPAIR_V1",
+                    # G86 rename (Nov 23): provenance of a bar built from the predecessor ticker (PREDECESSOR_TICKER:FB)
+                    # or from both tickers' daily bars (TICKER_CHANGE_BOUNDARY_FROM_DAILY_V1); none otherwise.
+                    *quality_codes,
                 ))),
             ),
         )
         for revision in revisions
     )
+
+
+def _listing_gap_sessions(
+    calendar: OptionExchangeCalendar,
+    interval: str,
+    selected: tuple[date, ...],
+    revisions,
+    listing_date: date | None,
+) -> tuple[date, ...] | None:
+    """G86 first-trade gap (Nov 23): the leading selected periods the provider has no bar for, accepted when the bars
+    returned are exactly the remaining periods on their coordinates and every missing period ends within
+    MAXIMUM_LISTING_GAP_SESSIONS sessions after the listing (SNDK's when-issued weeks, SPCX's listing day). None: the
+    rule does not apply (the chunk stays incomplete as before)."""
+    if listing_date is None:
+        return None
+    returned = tuple(revision.session_date for revision in revisions)
+    skipped = len(selected) - len(returned)
+    if (
+        skipped <= 0
+        or returned != selected[skipped:]
+        or not all(listing_gap_period(calendar, interval, session, listing_date) for session in selected[:skipped])
+        or any(
+            (revision.bar_start, revision.bar_end)
+            != equity_history_coordinates(calendar, interval, revision.session_date)[0]
+            for revision in revisions
+        )
+    ):
+        return None
+    return selected[:skipped]
 
 
 ROLLOVER_CLAIM_CONTRACT = "advanced-equity-rollover-v1"
@@ -1356,12 +1601,17 @@ class MassiveEquityPreparationSource:
         client: PolygonEquityClient,
         *,
         adjusted_daily_sessions_per_chunk: int = 20,
+        ticker_events: bool | None = None,
     ) -> None:
         if not 1 <= adjusted_daily_sessions_per_chunk <= 50:
             raise ValueError("adjusted daily preparation chunk is invalid")
         self.client = client
         self.adjusted_daily_sessions_per_chunk = (
             adjusted_daily_sessions_per_chunk
+        )
+        # G86 rename (Nov 23): a new member's REFERENCE stage also reads the provider's ticker events (switch).
+        self.ticker_events = (
+            ticker_rename_history_enabled() if ticker_events is None else bool(ticker_events)
         )
 
     def fetch(
@@ -1567,14 +1817,39 @@ class MassiveEquityPreparationSource:
             }),
             "response_sha256": generation.generation_sha256,
         }
+        events_requests = events_bytes = 0
+        if self.ticker_events and claim.target.get("contract") != ROLLOVER_CLAIM_CONTRACT:
+            # G86 rename (Nov 23): one request for the provider's ticker events of this security (by composite FIGI,
+            # the identity that survives a rename; the ticker when the record has none). A 404 is no event.
+            identifier = str(security_values.get("composite_figi") or claim.ticker)
+            events_requests = 1
+            status = "OK"
+            try:
+                results = self.client.fetch_ticker_events(identifier)
+            except requests.HTTPError as error:
+                if getattr(getattr(error, "response", None), "status_code", None) != 404:
+                    raise
+                results, status = None, "NOT_FOUND"
+            events_bytes = len(json.dumps(results, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8"))
+            change, events = ticker_change_from_events(claim.ticker, results, source_id=identifier)
+            coverage["ticker_events"] = {
+                "checked": True,
+                "id": identifier,
+                "status": status,
+                "events": events,
+                "response_sha256": canonical_sha256(results or {}),
+                "ticker_change": None if change is None else change.payload(),
+            }
+            lineage["endpoint_classes"] = [*lineage["endpoint_classes"], "TICKER_EVENTS"]
+            lineage["ticker_events_sha256"] = canonical_sha256(coverage["ticker_events"])
         return EquityPreparationChunk(
             stage=claim.stage,
             watermark_after={"complete": True},
             coverage_after=coverage,
             source_lineage=lineage,
             complete=True,
-            provider_requests=generation.provider_requests,
-            response_bytes=generation.response_bytes,
+            provider_requests=generation.provider_requests + events_requests,
+            response_bytes=generation.response_bytes + events_bytes,
             reference_facts=generation.facts,
         )
 
@@ -1625,6 +1900,43 @@ class MassiveEquityPreparationSource:
             raise EquityPreparationBlockedError(
                 "ADJUSTED_HISTORY_WATERMARK_EXHAUSTED"
             )
+        # G86 rename (Nov 23): with a recorded ticker change the chunk keeps to one side of it.
+        change = request.ticker_change
+        source_ticker = claim.ticker
+        provenance: tuple[str, ...] = ()
+        if change is not None:
+            sides = tuple(ticker_change_side(calendar, interval, session, change) for session in selected)
+            if any(side != TICKER_CHANGE_CURRENT for side in sides):
+                if request.history_sessions or request.revalidate_weekly_history:
+                    # Never re-read the old ticker's provider history (another security before the change) outside
+                    # a new member's preparation; the rollover plan leaves these periods out.
+                    raise EquityPreparationBlockedError(
+                        f"TICKER_CHANGE_HISTORY_REQUIRES_PREPARATION:{change.predecessor}:{change.change_date}"
+                    )
+                if sides[0] == TICKER_CHANGE_BOUNDARY:
+                    return self._ticker_change_boundary(
+                        request,
+                        change=change,
+                        interval=interval,
+                        intervals=intervals,
+                        sessions=sessions,
+                        interval_index=interval_index,
+                        session_index=session_index,
+                        calendar=calendar,
+                    )
+                run = 1
+                while run < len(sides) and sides[run] == sides[0]:
+                    run += 1
+                selected = selected[:run]
+                if change.chain_before is not None and any(
+                    adjusted_period_sessions(calendar, interval, session)[0] < change.chain_before
+                    for session in selected
+                ):
+                    raise EquityPreparationBlockedError(
+                        f"TICKER_CHANGE_CHAIN_INSIDE_HISTORY:{change.predecessor}:{change.chain_before}"
+                    )
+                source_ticker = change.predecessor
+                provenance = (f"PREDECESSOR_TICKER:{change.predecessor}",)
         progressed_sessions = len(selected)
         if request.revalidate_weekly_history:
             if (
@@ -1646,7 +1958,7 @@ class MassiveEquityPreparationSource:
         elif interval == "1mo":
             request_start = selected[0].replace(day=1)
         rows = self.client.fetch_native_bars(
-            claim.ticker,
+            source_ticker,
             interval,
             request_start,
             request_end,
@@ -1656,7 +1968,8 @@ class MassiveEquityPreparationSource:
             NAMESPACE_URL,
             "advanced-equity-preparation:"
             f"{claim.revision_id}:{claim.ticker}:{interval}:adjusted:"
-            f"{selected[0]}:{selected[-1]}",
+            f"{selected[0]}:{selected[-1]}"
+            + (f":source:{source_ticker}" if source_ticker != claim.ticker else ""),
         )
         revisions = normalize_native_bars(
             claim.security_id,
@@ -1681,31 +1994,58 @@ class MassiveEquityPreparationSource:
         coordinates = [
             (revision.bar_start, revision.bar_end) for revision in revisions
         ]
+        gap_sessions: tuple[date, ...] = ()
         if (
             actual != set(selected)
             or len(coordinates) != len(expected_coordinates)
             or set(coordinates) != expected_coordinates
         ):
-            raise EquityPreparationUnavailableError(
-                "ADJUSTED_HISTORY_COVERAGE_INCOMPLETE"
+            gap = (
+                None
+                if request.history_sessions or request.revalidate_weekly_history
+                else _listing_gap_sessions(calendar, interval, selected, revisions, request.listing_date)
             )
+            if gap is None:
+                raise EquityPreparationUnavailableError(
+                    "ADJUSTED_HISTORY_COVERAGE_INCOMPLETE"
+                )
+            gap_sessions = gap
         next_session_index = session_index + progressed_sessions
         next_interval_index = interval_index
         if next_session_index == len(sessions):
             next_interval_index += 1
             next_session_index = 0
         response_sha = canonical_sha256(rows)
+        key = f"{interval}:ADJUSTED"
+        coverage_after = _coverage_with_count(
+            claim.coverage,
+            key,
+            progressed_sessions - len(gap_sessions),
+        )
+        if gap_sessions:
+            # G86 first-trade gap (Nov 23): listed periods with no provider bar (trading began after the listing).
+            gaps = {
+                str(name): int(count)
+                for name, count in dict(coverage_after.get("listing_gap_periods") or {}).items()
+            }
+            gaps[key] = gaps.get(key, 0) + len(gap_sessions)
+            coverage_after["listing_gap_periods"] = gaps
+            coverage_after["listing_date"] = request.listing_date.isoformat()
+        if source_ticker != claim.ticker:
+            predecessor = {
+                str(name): int(count)
+                for name, count in dict(coverage_after.get("predecessor_periods") or {}).items()
+            }
+            predecessor[key] = predecessor.get(key, 0) + progressed_sessions
+            coverage_after["predecessor_periods"] = predecessor
+            coverage_after["ticker_change"] = change.payload()
         return EquityPreparationChunk(
             stage=claim.stage,
             watermark_after={
                 "interval_index": next_interval_index,
                 "session_index": next_session_index,
             },
-            coverage_after=_coverage_with_count(
-                claim.coverage,
-                f"{interval}:ADJUSTED",
-                progressed_sessions,
-            ),
+            coverage_after=coverage_after,
             source_lineage={
                 "provider": "MASSIVE",
                 "endpoint_class": (
@@ -1717,19 +2057,193 @@ class MassiveEquityPreparationSource:
                     "start": request_start,
                     "end": request_end,
                     "adjusted": True,
+                    **({"source_ticker": source_ticker} if source_ticker != claim.ticker else {}),
                 }),
                 "response_sha256": response_sha,
                 **({
                     "coordinate_contract": "MASSIVE_WEEK_SUNDAY_START_V2",
                     "whole_interval_revalidated": request.revalidate_weekly_history,
                 } if interval == "1wk" else {}),
+                **({
+                    "source_ticker": source_ticker,
+                    "ticker_change": change.payload(),
+                } if source_ticker != claim.ticker else {}),
+                **({
+                    "listing_gap_sessions": [session.isoformat() for session in gap_sessions],
+                } if gap_sessions else {}),
             },
             complete=next_interval_index == len(intervals),
             provider_requests=1,
             response_bytes=len(
                 json.dumps(rows, sort_keys=True).encode("utf-8")
             ),
-            bars=_advanced_rest_facts(revisions, claim=claim),
+            bars=_advanced_rest_facts(revisions, claim=claim, quality_codes=provenance),
+        )
+
+    def _ticker_change_boundary(
+        self,
+        request: EquityPreparationFetchRequest,
+        *,
+        change: TickerChange,
+        interval: str,
+        intervals: tuple[str, ...],
+        sessions: tuple[date, ...],
+        interval_index: int,
+        session_index: int,
+        calendar: OptionExchangeCalendar,
+    ) -> EquityPreparationChunk:
+        """G86 rename (Nov 23): the adjusted period holding the first session under the new ticker (META's week and
+        month of 2022-06-09; the day itself for 1d), built from the predecessor's daily bars before the change and the
+        member's daily bars from it (two requests). The predecessor's last session is read too: its close and the first
+        new open must be on one adjusted basis (no unapplied split, no other security), else the stage is BLOCKED."""
+        claim = request.claim
+        session = sessions[session_index]
+        period = adjusted_period_sessions(calendar, interval, session)
+        first_new = calendar.session_on_or_after(change.change_date)
+        previous = calendar.previous_session_date(first_new)
+        before = tuple(day for day in period if day < first_new)
+        after = tuple(day for day in period if day >= first_new)
+        predecessor_start = before[0] if before else previous
+        predecessor_rows = self.client.fetch_native_bars(
+            change.predecessor, "1d", predecessor_start, previous, adjusted=True,
+        )
+        current_rows = self.client.fetch_native_bars(
+            claim.ticker, "1d", first_new, session, adjusted=True,
+        )
+        segment = uuid5(
+            NAMESPACE_URL,
+            "advanced-equity-preparation:"
+            f"{claim.revision_id}:{claim.ticker}:{interval}:adjusted:{session}:"
+            f"ticker-change:{change.predecessor}:{change.change_date}",
+        )
+        daily = {}
+        for ticker, rows, wanted in (
+            (change.predecessor, predecessor_rows, (*before, previous) if before else (previous,)),
+            (claim.ticker, current_rows, after),
+        ):
+            revisions = normalize_native_bars(
+                claim.security_id, ticker, "1d", rows,
+                observed_at=request.checked_at, adjusted=True,
+                availability_mode=BarAvailabilityMode.HISTORICAL_RECONSTRUCTED,
+                ingestion_segment_id=segment,
+            )
+            by_session = {revision.session_date: revision for revision in revisions}
+            if len(by_session) != len(revisions) or set(by_session) != set(wanted):
+                raise EquityPreparationUnavailableError("TICKER_CHANGE_BOUNDARY_COVERAGE_INCOMPLETE")
+            daily[ticker] = by_session
+        last_close = daily[change.predecessor][previous].close_price
+        first_open = daily[claim.ticker][first_new].open_price
+        ratio = first_open / last_close
+        if not TICKER_CHANGE_CONTINUITY_MINIMUM <= ratio <= TICKER_CHANGE_CONTINUITY_MAXIMUM:
+            raise EquityPreparationBlockedError(
+                f"TICKER_CHANGE_BASIS_DISCONTINUOUS:{change.predecessor}:{previous}:{last_close}:"
+                f"{claim.ticker}:{first_new}:{first_open}"
+            )
+        bars = [
+            *(daily[change.predecessor][day] for day in before),
+            *(daily[claim.ticker][day] for day in after),
+        ]
+        volume = sum((bar.volume for bar in bars), Decimal(0))
+        vwap = (
+            (sum((bar.vwap * bar.volume for bar in bars), Decimal(0)) / volume).quantize(Decimal("0.00000001"))
+            if volume > 0 and all(bar.vwap is not None for bar in bars)
+            else None
+        )
+        transactions = (
+            sum(bar.transaction_count for bar in bars)
+            if all(bar.transaction_count is not None for bar in bars)
+            else None
+        )
+        row = {
+            "t": int(datetime.combine(period[0], time.min, tzinfo=_NEW_YORK).timestamp() * 1000),
+            "o": str(bars[0].open_price),
+            "h": str(max(bar.high_price for bar in bars)),
+            "l": str(min(bar.low_price for bar in bars)),
+            "c": str(bars[-1].close_price),
+            "v": str(volume),
+            **({"vw": str(vwap)} if vwap is not None else {}),
+            **({"n": transactions} if transactions is not None else {}),
+            # Provenance (in the payload hash): built from both tickers' daily bars, not a provider aggregate.
+            "derivation": "TICKER_CHANGE_BOUNDARY_FROM_DAILY_V1",
+            "source_tickers": [change.predecessor, claim.ticker],
+            "source_sessions": {
+                change.predecessor: [day.isoformat() for day in before],
+                claim.ticker: [day.isoformat() for day in after],
+            },
+            "change_date": change.change_date.isoformat(),
+        }
+        revisions = normalize_native_bars(
+            claim.security_id, claim.ticker, interval, (row,),
+            observed_at=request.checked_at, adjusted=True,
+            availability_mode=BarAvailabilityMode.HISTORICAL_RECONSTRUCTED,
+            ingestion_segment_id=segment,
+        )
+        if (
+            len(revisions) != 1
+            or revisions[0].session_date != session
+            or (revisions[0].bar_start, revisions[0].bar_end)
+            != equity_history_coordinates(calendar, interval, session)[0]
+        ):
+            raise EquityPreparationUnavailableError("TICKER_CHANGE_BOUNDARY_COORDINATES_DIVERGED")
+        next_session_index = session_index + 1
+        next_interval_index = interval_index
+        if next_session_index == len(sessions):
+            next_interval_index += 1
+            next_session_index = 0
+        key = f"{interval}:ADJUSTED"
+        coverage_after = _coverage_with_count(claim.coverage, key, 1)
+        boundary = dict(coverage_after.get("ticker_change_boundary") or {})
+        boundary[key] = session.isoformat()
+        coverage_after["ticker_change_boundary"] = boundary
+        coverage_after["ticker_change"] = change.payload()
+        continuity = {
+            "predecessor_last_session": previous.isoformat(),
+            "predecessor_last_close": str(last_close),
+            "first_session": first_new.isoformat(),
+            "first_open": str(first_open),
+            "ratio": str(ratio.quantize(Decimal("0.000001"))),
+        }
+        return EquityPreparationChunk(
+            stage=claim.stage,
+            watermark_after={
+                "interval_index": next_interval_index,
+                "session_index": next_session_index,
+            },
+            coverage_after=coverage_after,
+            source_lineage={
+                "provider": "MASSIVE",
+                "endpoint_class": "STOCKS_AGGREGATES_1D",
+                "derivation": "TICKER_CHANGE_BOUNDARY_FROM_DAILY_V1",
+                "request_sha256": canonical_sha256({
+                    "ticker": claim.ticker,
+                    "interval": interval,
+                    "session": session,
+                    "predecessor": change.predecessor,
+                    "predecessor_start": predecessor_start,
+                    "predecessor_end": previous,
+                    "current_start": first_new,
+                    "current_end": session,
+                    "adjusted": True,
+                }),
+                "response_sha256": canonical_sha256([predecessor_rows, current_rows]),
+                "source_tickers": [change.predecessor, claim.ticker],
+                "ticker_change": change.payload(),
+                "continuity": continuity,
+                **({
+                    "coordinate_contract": "MASSIVE_WEEK_SUNDAY_START_V2",
+                    "whole_interval_revalidated": False,
+                } if interval == "1wk" else {}),
+            },
+            complete=next_interval_index == len(intervals),
+            provider_requests=2,
+            response_bytes=len(
+                json.dumps([predecessor_rows, current_rows], sort_keys=True).encode("utf-8")
+            ),
+            bars=_advanced_rest_facts(
+                revisions,
+                claim=claim,
+                quality_codes=("TICKER_CHANGE_BOUNDARY_FROM_DAILY_V1", f"PREDECESSOR_TICKER:{change.predecessor}"),
+            ),
         )
 
     def _native_intraday(
@@ -1965,6 +2479,7 @@ class AdvancedEquityPreparationResident:
             tuple[EquityPreparationChunk | None, tuple[date, ...]],
         ] | None = None,
         bootstrap_revision_id: UUID | None = None,
+        ticker_rename_history: bool | None = None,
     ) -> None:
         self.provider = provider
         self.source = source
@@ -1976,6 +2491,14 @@ class AdvancedEquityPreparationResident:
         self.bootstrap_revision_id = bootstrap_revision_id
         if (bootstrap_history is None) != (bootstrap_revision_id is None):
             raise ValueError("one-time bootstrap requires an exact desired revision")
+        # G86 rename (Nov 23): REFERENCE reserves a fourth request (ticker events) and a ticker-change period two.
+        self.ticker_rename_history = (
+            ticker_rename_history_enabled() if ticker_rename_history is None else bool(ticker_rename_history)
+        )
+        if self.ticker_rename_history and limits.maximum_requests_per_chunk < TICKER_EVENTS_REFERENCE_SLOTS:
+            raise ValueError(
+                f"{TICKER_RENAME_HISTORY_SETTING} requires maximum_requests_per_chunk >= {TICKER_EVENTS_REFERENCE_SLOTS}"
+            )
         self.planner = AdvancedEquityLifecyclePlanner(
             calendar=self.calendar,
             clock=clock,
@@ -2031,12 +2554,26 @@ class AdvancedEquityPreparationResident:
                 if self.bootstrap_history is not None else (None, ())
             )
             with self.provider.transaction(APP_ROLE) as unit:
+                ticker_change = None
+                slots = None
+                if self.ticker_rename_history:
+                    if claim.stage is EquityPreparationStage.REFERENCE:
+                        slots = TICKER_EVENTS_REFERENCE_SLOTS
+                    elif (
+                        claim.stage is EquityPreparationStage.ADJUSTED_DAILY
+                        and claim.security_id is not None
+                    ):
+                        ticker_change = load_ticker_changes_cursor(
+                            unit.cursor, (claim.security_id,),
+                        ).get(claim.security_id)
+                        slots = adjusted_daily_chunk_slots(claim, ticker_change, self.calendar)
                 provider_reservations = (
                     reserve_equity_preparation_provider_requests_cursor(
                         unit.cursor,
                         claim,
                         checked_at=checked,
                         limits=self.limits,
+                        slots=slots,
                     )
                     if adopted is None else ()
                 )
@@ -2087,6 +2624,7 @@ class AdvancedEquityPreparationResident:
                 ] == "1wk"
             ),
             listing_date=listing_date,
+            ticker_change=ticker_change,
         )
         try:
             if adopted is not None:
@@ -2395,10 +2933,21 @@ class AdvancedEquityPreparationResident:
                 stages["ADJUSTED_DAILY"][1].get("not_listed_before_listing") or {}
             ).items()
         }
-        if daily.get("1d:ADJUSTED", 0) < max(1, required_daily - not_listed.get("1d:ADJUSTED", 0)):
+        # G86 first-trade gap (Nov 23): listed periods the provider has no bar for (trading began after the listing).
+        listing_gaps = {
+            str(name): int(count)
+            for name, count in dict(
+                stages["ADJUSTED_DAILY"][1].get("listing_gap_periods") or {}
+            ).items()
+        }
+        absent = {
+            name: not_listed.get(name, 0) + listing_gaps.get(name, 0)
+            for name in {*not_listed, *listing_gaps}
+        }
+        if daily.get("1d:ADJUSTED", 0) < max(1, required_daily - absent.get("1d:ADJUSTED", 0)):
             reasons.append("DAILY_TECHNICAL_WARMUP_INCOMPLETE")
         for interval, required in required_adjusted.items():
-            if daily.get(interval, 0) < int(required) - not_listed.get(interval, 0):
+            if daily.get(interval, 0) < int(required) - absent.get(interval, 0):
                 reasons.append(
                     f"{interval}:PORTAL_HISTORY_INCOMPLETE"
                 )
@@ -2425,11 +2974,20 @@ class AdvancedEquityPreparationResident:
         }
         if sector_unknown:
             coverage["sector_unknown"] = {"reason": "PROVIDER_REFERENCE_HAS_NO_SECTOR"}
-        if not_listed:
+        if not_listed or listing_gaps:
             coverage["history_shortened"] = {
                 "reason": "LISTED_INSIDE_HISTORY_DEPTH",
                 "listing_date": stages["ADJUSTED_DAILY"][1].get("listing_date"),
                 "periods_before_listing": not_listed,
+                **({"periods_without_trades_after_listing": listing_gaps} if listing_gaps else {}),
+            }
+        adjusted_coverage = stages["ADJUSTED_DAILY"][1]
+        if adjusted_coverage.get("ticker_change"):
+            # G86 rename (Nov 23): which periods came from the predecessor ticker and which one was built from daily bars.
+            coverage["ticker_change"] = {
+                **dict(adjusted_coverage["ticker_change"]),
+                "predecessor_periods": dict(adjusted_coverage.get("predecessor_periods") or {}),
+                "boundary_periods": dict(adjusted_coverage.get("ticker_change_boundary") or {}),
             }
         return EquityPreparationChunk(
             stage=claim.stage,

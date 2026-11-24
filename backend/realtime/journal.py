@@ -954,40 +954,56 @@ class RawJournalReader:
         self,
         normalizer_version: str,
     ) -> JournalRecoveryState:
+        """The journal's committed offsets, decoder progress and quarantine count, read in ONE snapshot.
+
+        G102 R113 (Nov 23): the statements ran in autocommit, each in its own WAL snapshot, so an ingress commit (raw
+        frame, then its normalized events + decoder progress) landing between MAX(raw_offset) / MAX(event_offset) and
+        the decoder_progress read made the progress look ahead of the committed rows ("journal decoder progress exceeds
+        committed rows"; the Equity bridge quarantined the journal and restarted at 18:41 UTC). As R102 did for
+        `offsets_at`: `BEGIN` (deferred) pins one snapshot at the first read, the statements and their order are
+        unchanged, and the transaction ends (rollback, nothing was written) before the call returns. On a journal no
+        one writes to the answer is the same as before; under writes it is one committed state, never a mix."""
         version = normalizer_version.strip()
         if not version:
             raise ValueError("normalizer_version cannot be blank")
         with self._reader_connection() as connection:
-            integrity = str(
-                connection.execute("PRAGMA quick_check").fetchone()[0]
-            )
-            metadata = connection.execute(
-                "SELECT journal_generation,schema_version "
-                "FROM journal_metadata WHERE singleton=1"
-            ).fetchone()
-            if metadata is None:
-                raise ValueError("raw journal metadata is unavailable")
-            raw_offset = int(
-                connection.execute(
-                    "SELECT COALESCE(MAX(raw_offset),0) FROM raw_messages"
-                ).fetchone()[0]
-            )
-            event_offset = int(
-                connection.execute(
-                    "SELECT COALESCE(MAX(event_offset),0) "
-                    "FROM normalized_events"
-                ).fetchone()[0]
-            )
-            progress = connection.execute(
-                "SELECT committed_raw_offset,committed_event_offset "
-                "FROM decoder_progress WHERE normalizer_version=?",
-                (version,),
-            ).fetchone()
-            quarantine_count = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM quarantined_events"
-                ).fetchone()[0]
-            )
+            began = not connection.in_transaction
+            if began:
+                connection.execute("BEGIN")
+            try:
+                integrity = str(
+                    connection.execute("PRAGMA quick_check").fetchone()[0]
+                )
+                metadata = connection.execute(
+                    "SELECT journal_generation,schema_version "
+                    "FROM journal_metadata WHERE singleton=1"
+                ).fetchone()
+                if metadata is None:
+                    raise ValueError("raw journal metadata is unavailable")
+                raw_offset = int(
+                    connection.execute(
+                        "SELECT COALESCE(MAX(raw_offset),0) FROM raw_messages"
+                    ).fetchone()[0]
+                )
+                event_offset = int(
+                    connection.execute(
+                        "SELECT COALESCE(MAX(event_offset),0) "
+                        "FROM normalized_events"
+                    ).fetchone()[0]
+                )
+                progress = connection.execute(
+                    "SELECT committed_raw_offset,committed_event_offset "
+                    "FROM decoder_progress WHERE normalizer_version=?",
+                    (version,),
+                ).fetchone()
+                quarantine_count = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM quarantined_events"
+                    ).fetchone()[0]
+                )
+            finally:
+                if began and connection.in_transaction:
+                    connection.rollback()
         normalized_raw = int(progress[0]) if progress is not None else 0
         normalized_event = int(progress[1]) if progress is not None else 0
         if normalized_raw > raw_offset or normalized_event > event_offset:

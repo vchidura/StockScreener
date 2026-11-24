@@ -8,7 +8,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Iterable, Mapping, Sequence
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import exchange_calendars
@@ -97,6 +97,18 @@ class PolygonEquityClient:
             return None
         # The newest delisting first when a symbol was reused.
         return max(matches, key=lambda row: str(row.get("delisted_utc") or ""))
+
+    def fetch_ticker_events(self, identifier: str) -> dict[str, Any] | None:
+        """G86 rename (Nov 23): the provider's ticker-change events of one asset (`GET /vX/reference/tickers/{id}/events`;
+        the id is a composite FIGI, a CUSIP or a ticker; a ticker means the entity it names today). One request.
+        Returns the `results` object (`name`, `events`: [{"type": "ticker_change", "date", "ticker_change":
+        {"ticker"}}]) or None."""
+        payload = self._get_json(
+            f"/vX/reference/tickers/{quote(identifier.strip(), safe='')}/events",
+            {"types": "ticker_change"},
+        )
+        result = payload.get("results")
+        return dict(result) if isinstance(result, dict) else None
 
     def fetch_tickers_as_of(
         self,

@@ -2015,6 +2015,12 @@ def _build_advanced_options_page_payloads(
             )
         ) is not None
     ])
+    # G106 item 5 (Nov 23): REALTIME_V3_ALERT_LEG_MARKET_DATA (OFF = returns at once: the rows as before). ON: each leg of
+    # this window's alert rows gets its contract's day volume (complete baseline) and prior open interest from this
+    # window's contract facts (already loaded, no read); the package and its hashes are not touched. Never raises.
+    from .advanced_options_alert_leg_market_data import apply_alert_leg_market_data
+
+    apply_alert_leg_market_data(run_rows, facts_by_contract, cutoff=generated_at)
     # G102 R106 degrade (REALTIME_V3_UNDERLYING_DEGRADE=ON only): the names this window's checks set aside, noted by the
     # window's attempt before its stages ({} for every other window: the summary as it is).
     from .advanced_options_underlying_degrade import window_unavailable_underlyers
@@ -3446,6 +3452,15 @@ def persist_advanced_options_projection_cursor(
 
         apply_os_alert_follow_cursor(cursor, cohort_id=alerts["cohort_id"], session_date=alerts["session_date"],
                                      cutoff=batch.cycle.receipt.cutoff)
+    # G106 F0DTE management (Nov 23): REALTIME_V3_F0DTE_MANAGEMENT (OFF = returns at once, no SQL). RECORD / ON: the
+    # management status of the session's F0DTE alerts from this window's cutoff marks (MONITORING / TARGET_MET /
+    # STOP_LOSS_HIT / EXPIRED); ON writes it, the refreshed current mark and `management_follow` on the alerts. After the
+    # session alerts, same transaction, under a savepoint. Never raises.
+    if alerts is not None:
+        from .advanced_options_f0dte_management import apply_f0dte_management_cursor
+
+        apply_f0dte_management_cursor(cursor, cohort_id=alerts["cohort_id"], session_date=alerts["session_date"],
+                                      cutoff=batch.cycle.receipt.cutoff)
 
 
 OPTIONS_SESSION_ALERT_NAMESPACE = uuid5(NAMESPACE_URL, "stockscreener:options-session-alert:v1")

@@ -18,7 +18,7 @@ from research.screening import FIELDS, GAP_CATALOG, HOURLY_CATALOG, HOURLY_FIELD
 from .contracts import canonical_sha256
 from .equity_bar_adapter import MAXIMUM_HISTORY_BINDING_DEPTH
 from .equity_screening_history import REALTIME_SCREENING_HISTORY_POLICY
-from .equity_history import EquityHistoryScope
+from .equity_history import EquityHistoryScope, listed_history_matches
 from .lineage_head import (
     assemble_lineage_head, bar_group_head, id_set_identity, inputs_sha256, require_bounded_screening_manifest,
     revision_chain_sha256,
@@ -127,6 +127,25 @@ class RealtimeScreeningInput:
     def recorded_by(self) -> datetime:
         """The instant by which every bar must have been recorded: `known_by`, else the cutoff."""
         return self.cutoff if self.known_by is None else self.known_by
+
+
+_LISTING_CALENDAR = None
+
+
+def _listing_calendar():
+    global _LISTING_CALENDAR
+    if _LISTING_CALENDAR is None:
+        from options.calendar import OptionExchangeCalendar
+
+        _LISTING_CALENDAR = OptionExchangeCalendar("XNYS")
+    return _LISTING_CALENDAR
+
+
+def _listing_date(member) -> date | None:
+    value = member.get("list_date")
+    if value is None or value == "":
+        return None
+    return value if isinstance(value, date) and not isinstance(value, datetime) else date.fromisoformat(str(value)[:10])
 
 
 def _chain(bars):
@@ -312,7 +331,14 @@ def produce_realtime_screening(inputs: RealtimeScreeningInput) -> RealtimeScreen
                 and b["session_date"] in ordinals
             ), key=lambda b: b["session_date"])
             raw = sorted((b for b in own if b["interval"] == "1d" and b["adjustment_basis"] == "RAW_UNADJUSTED"), key=lambda b: b["session_date"])
-            if [b["session_date"] for b in adjusted] != sessions:
+            first_retained = sessions[0]
+            if [b["session_date"] for b in adjusted] != sessions and listed_history_matches(
+                _listing_calendar(), "1d", sessions, [b["session_date"] for b in adjusted], _listing_date(member),
+            ):
+                # G86 (Nov 23): a member listed inside the 283 sessions (SPCX, 2026-06-12) screens on its listed days;
+                # a field needing more history than it has is INSUFFICIENT_HISTORY (project_security), not a failure.
+                first_retained = adjusted[0]["session_date"]
+            elif [b["session_date"] for b in adjusted] != sessions:
                 observed = [b["session_date"] for b in adjusted]
                 mismatch = next(
                     (
@@ -337,7 +363,8 @@ def produce_realtime_screening(inputs: RealtimeScreeningInput) -> RealtimeScreen
                     f"{observed[-20:-19]}..{observed[-1:]}"
                 )
             own_coverage = [c for c in coverage_by_security.get(identity, ()) if c["action_type"] == "SPLIT"
-                            and c["window_start"] <= sessions[0] and c["window_end"] >= session and c["received_at"] <= inputs.cutoff]
+                            and c["window_start"] <= first_retained and c["window_end"] >= session
+                            and c["received_at"] <= inputs.cutoff]
             if not own_coverage:
                 raise ValueError(f"Screening split/action evidence unavailable: {ticker}")
             actions = [dict(a) for a in actions_by_security.get(identity, ())]

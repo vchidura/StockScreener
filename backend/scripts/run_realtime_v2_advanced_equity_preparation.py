@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import threading
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -26,6 +27,9 @@ from realtime.advanced_equity_preparation import (  # noqa: E402
     EquityPreparationLimits,
     MassiveEquityPreparationSource,
     PREPARATION_STAGES,
+    TICKER_EVENTS_REFERENCE_SLOTS,
+    TICKER_RENAME_HISTORY_SETTING,
+    ticker_rename_history_enabled,
 )
 from realtime.advanced_equity_bootstrap import (  # noqa: E402
     VerifiedEquityBootstrapHistory,
@@ -427,10 +431,17 @@ def main(argv=None):
             ) else 2
         finally:
             pool.closeall()
+    # G86 rename (Nov 23): REALTIME_V2_TICKER_RENAME_HISTORY=ON adds the ticker-events request to a new member's
+    # REFERENCE stage (four request slots) and applies a recorded ticker change; OFF (default) changes nothing.
+    ticker_rename = ticker_rename_history_enabled({**file_environment, **os.environ})
+    if ticker_rename and args.limits.maximum_requests_per_chunk < TICKER_EVENTS_REFERENCE_SLOTS:
+        args.limits = replace(args.limits, maximum_requests_per_chunk=TICKER_EVENTS_REFERENCE_SLOTS)
+    print(json.dumps({TICKER_RENAME_HISTORY_SETTING: "ON" if ticker_rename else "OFF"}), flush=True)
     source = MassiveEquityPreparationSource(
         BoundedPolygonEquityPreparationClient(
             config.massive_api_key
-        )
+        ),
+        ticker_events=ticker_rename,
     )
     resident = AdvancedEquityPreparationResident(
         provider,
@@ -443,6 +454,7 @@ def main(argv=None):
             if args.bootstrap_revision_id is not None else None
         ),
         bootstrap_revision_id=args.bootstrap_revision_id,
+        ticker_rename_history=ticker_rename,
     )
     rollover = AdvancedEquityRolloverResident(
         provider,
@@ -450,6 +462,7 @@ def main(argv=None):
         owner_id=uuid4(),
         limits=args.limits,
         clock=_now,
+        ticker_rename_history=ticker_rename,
     )
     next_rollover_at = _now()
     next_fed_calendar_at = _now()

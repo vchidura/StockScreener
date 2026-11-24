@@ -41,6 +41,7 @@ from .equity_materialization_adapter import (
 )
 from .equity_intraday_history import BoundedIntradayCounts, resolve_intraday_history_window
 from .equity_portal_history import build_realtime_equity_portal_history_plan
+from .pattern_watch_live import FORMING_INTERVALS, extend_publication, forming_bar_mode, forming_pattern_analysis
 from .lineage_head import (
     BOUNDED_WORKSPACE_PAYLOAD_BYTES, assemble_lineage_head, group_head, reference_set, require_bounded_manifest,
     require_bounded_payload,
@@ -155,6 +156,10 @@ class RealtimeTickerWorkspaceProjection:
     summary_charts: dict = field(default_factory=dict)
     screening_generation: object = None
     unavailable_members: tuple = ()
+    # Pattern Watch forming-bar analysis (REALTIME_V2_PATTERN_WATCH_FORMING_BAR RECORD / ON, in-session windows):
+    # ticker -> interval -> patterns measured with today's developing bar. In process only, like `summary_charts`:
+    # never part of a stored workspace, so the per-ticker workspace and its evidence are unchanged.
+    pattern_forming: dict = field(default_factory=dict)
 
 
 class TickerProjectionState:
@@ -632,6 +637,17 @@ def _listed_periods(sessions, interval, list_date):
     )
 
 
+def _listed_history_complete(interval, plan_sessions, stored, list_date):
+    """G86 (Nov 23): the stored adjusted periods are the plan's, or (a member listed inside the depth: SNDK, SPCX) its
+    listed periods, possibly without the first-trade gap periods right after the listing (`listed_history_matches`)."""
+    from .equity_history import listed_history_matches
+
+    return listed_history_matches(
+        _history_calendar(), interval, plan_sessions,
+        tuple(fact.revision.session_date for fact in stored), list_date,
+    )
+
+
 def _intraday_expected_count(calendar, plan, session, cutoff, interval):
     expected = plan.expected_count(interval, "RAW_UNADJUSTED")
     session_open = calendar.session_open(str(session)).to_pydatetime()
@@ -1036,6 +1052,8 @@ def _project_realtime_ticker_workspace(
     materializations = []
     pattern_materializations = []
     summary_charts = {}
+    pattern_forming = {}
+    forming_mode = forming_bar_mode() if partial_session else "OFF"
     # Grouped once per cycle: each ticker reads only its own rows (see _RowsBySecurity).
     actions_by_security = _RowsBySecurity(inputs.actions)
     coverage_by_security = _RowsBySecurity(inputs.coverage)
@@ -1252,22 +1270,10 @@ def _project_realtime_ticker_workspace(
                 raise ValueError("Ticker native 5m session windows are incomplete")
             adjusted_sources = tuple(sorted(buckets.get(("1d", True), ()), key=lambda fact: fact.revision.bar_start))
             # G86 (Nov 15): a ticker listed inside the history depth (SNDK, ARM) has weekly and monthly bars from its
-            # listing period only; the periods before the listing do not exist and are not required.
-            listed_weekly = _listed_periods(plan.weekly_sessions, "1wk", security.list_date)
-            listed_monthly = _listed_periods(plan.monthly_sessions, "1mo", security.list_date)
-            monthly_dates = tuple(fact.revision.session_date for fact in monthly)
+            # listing period only; the periods before the listing do not exist and are not required. G86 (Nov 23): the
+            # first-trade gap periods right after the listing (SNDK when-issued weeks) have no bar either.
             if (
-                (
-                    (
-                        len(monthly) == plan.expected_count("1mo", "ADJUSTED")
-                        and monthly_dates == plan.monthly_sessions
-                    )
-                    or (
-                        listed_monthly != plan.monthly_sessions
-                        and listed_monthly
-                        and monthly_dates == listed_monthly
-                    )
-                )
+                _listed_history_complete("1mo", plan.monthly_sessions, monthly, security.list_date)
                 and all(
                     fact.revision.source_kind in (
                         *native_source_kinds,
@@ -1312,14 +1318,10 @@ def _project_realtime_ticker_workspace(
                 if interval == "1wk" and any(
                     fact.revision.source_kind in native_source_kinds for fact in stored
                 ):
-                    weekly_dates = tuple(fact.revision.session_date for fact in stored)
                     if not (
-                        (len(stored) == expected_count and weekly_dates == plan.weekly_sessions)
-                        or (
-                            listed_weekly != plan.weekly_sessions
-                            and listed_weekly
-                            and weekly_dates == listed_weekly
-                        )
+                        len(stored) == expected_count
+                        and tuple(fact.revision.session_date for fact in stored) == plan.weekly_sessions
+                        or _listed_history_complete("1wk", plan.weekly_sessions, stored, security.list_date)
                     ):
                         raise ValueError("Ticker native adjusted weekly history drift")
                     verifier.verify_mixed_whole(
@@ -1368,9 +1370,11 @@ def _project_realtime_ticker_workspace(
                     continue
                 available[interval] = stored
 
-            if (
-                len(adjusted) != plan.expected_count("1d", "ADJUSTED")
-                or tuple(fact.revision.session_date for fact in adjusted) != plan.adjusted_sessions
+            if not (
+                len(adjusted) == plan.expected_count("1d", "ADJUSTED")
+                and tuple(fact.revision.session_date for fact in adjusted) == plan.adjusted_sessions
+                # G86 (Nov 23): a member listed inside the 283 sessions (SPCX, 2026-06-12) has its listed days only.
+                or _listed_history_complete("1d", plan.adjusted_sessions, adjusted, security.list_date)
             ):
                 raise ValueError("Ticker adjusted daily chart history drift")
             available["1d"] = adjusted
@@ -1467,6 +1471,15 @@ def _project_realtime_ticker_workspace(
                 channels[interval] = dict(
                     ticker=security.ticker, interval=interval, status="CHANNEL_RESEARCH",
                     last_close=last_close, channel=channel, computed_at=inputs.cutoff.isoformat(),
+                )
+            if forming_mode != "OFF":
+                # Nov 23 (user): 1d / 1wk / 1mo also measured with today's developing bar. Research only: it never
+                # fails the ticker (a failure is a reason) and nothing of it enters the workspace or the evidence.
+                pattern_forming[security.ticker] = forming_pattern_analysis(
+                    intervals={interval: available[interval] for interval in FORMING_INTERVALS
+                               if interval in pattern_results and interval in available},
+                    session=inputs.session, cutoff=inputs.cutoff, five_minute=five, daily=adjusted,
+                    actions=own_actions,
                 )
             for interval in RETIRED_PATTERN_WATCH_INTERVALS:
                 _check_cancelled(should_stop)
@@ -1616,6 +1629,7 @@ def _project_realtime_ticker_workspace(
         except ValueError as error:
             del snapshots[marks[0]:], materializations[marks[1]:], pattern_materializations[marks[2]:]
             summary_charts.pop(member["ticker"], None)
+            pattern_forming.pop(member["ticker"], None)
             unavailable_members.append(dict(
                 ticker=member["ticker"], security_id=str(member["security_id"]), stage="TICKER_WORKSPACE",
                 reason=str(error)[:300],
@@ -1629,6 +1643,7 @@ def _project_realtime_ticker_workspace(
         snapshots=tuple(snapshots), materializations=tuple(materializations),
         pattern_materializations=tuple(pattern_materializations), summary_charts=summary_charts,
         screening_generation=screening, unavailable_members=tuple(unavailable_members),
+        pattern_forming=pattern_forming,
     )
 
 
@@ -1650,7 +1665,12 @@ def produce_realtime_pattern_watch_publication(
     snapshots,
     *,
     should_stop: Callable[[], bool] | None = None,
+    hold_source: dict | None = None,
+    forming: dict | None = None,
 ):
+    """Nov 23 (user): rows carry the live price at the cutoff beside the completed-bar analysis, and optionally the
+    forming-bar analysis and the hold state (`pattern_watch_live`). `hold_source` is the stage's bounded read of the
+    newest earlier publication; `forming` is the projection's in-process `pattern_forming`."""
     _check_cancelled(should_stop)
     snapshots = tuple(sorted(snapshots, key=lambda snapshot: snapshot.snapshot_key))
     member_tickers = {member["ticker"] for member in inputs.members}
@@ -1702,6 +1722,8 @@ def produce_realtime_pattern_watch_publication(
             market_time=min(market_times) if market_times else None, analysis_refs=analysis_refs,
             evidence_storage="IMMUTABLE_EVIDENCE" if receipts else "RELEASE_ONLY",
         )
+    _check_cancelled(should_stop)
+    extra = extend_publication(views, inputs=inputs, snapshots=snapshots, hold_source=hold_source, forming=forming)
     references = [snapshot.source_manifest["reference"] for snapshot in snapshots]
     workspaces = [dict(ticker=snapshot.snapshot_key, snapshot_id=str(snapshot.snapshot_id),
                        payload_sha256=snapshot.payload_sha256) for snapshot in snapshots]
@@ -1722,7 +1744,7 @@ def produce_realtime_pattern_watch_publication(
         payload=dict(version=PATTERN_WATCH_PUBLICATION_VERSION, cohort_id=str(inputs.cohort_id),
                      pattern_policy=PATTERN_WATCH_POLICY, pattern_intervals=list(PATTERN_WATCH_INTERVALS),
                      views=views, references=references, workspaces=workspaces,
-                     provider_fetch_performed=False, execution_permission=False),
+                     provider_fetch_performed=False, execution_permission=False, **extra),
         generated_at=inputs.cutoff,
     )
 

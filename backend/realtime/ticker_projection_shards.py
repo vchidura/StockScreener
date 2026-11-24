@@ -198,7 +198,7 @@ class ShardWorker:
         self._settle(complete=True)
         # Plain fields, not the dataclass: the screening generation stays with the coordinator.
         part = (projection.snapshots, projection.materializations, projection.pattern_materializations,
-                projection.summary_charts, projection.unavailable_members)
+                projection.summary_charts, projection.unavailable_members, projection.pattern_forming)
         return ("projected", self.index, cycle["group"], sequence, part, dict(
             project_s=round(time.perf_counter() - started, 3), maxrss_mb=_maxrss_mb(), state=stats,
         ))
@@ -367,8 +367,11 @@ class TickerProjectionShardPool:
             first = failures[0]
             raise ShardWorkerFailed(f"ticker shard {first[1]} failed: {first[2]}: {first[3]}\n{first[4]}")
         snapshots, materializations, pattern_materializations, summary_charts, unavailable = [], [], [], {}, []
+        pattern_forming = {}
         for index in range(self.count):
-            part_snapshots, part_materializations, part_patterns, part_charts, part_unavailable = parts[index][4]
+            part_snapshots, part_materializations, part_patterns, part_charts, part_unavailable = parts[index][4][:5]
+            # Nov 23: the Pattern Watch forming-bar side channel (empty unless the switch records it)
+            pattern_forming.update(parts[index][4][5] if len(parts[index][4]) > 5 else {})
             snapshots.extend(part_snapshots)
             materializations.extend(part_materializations)
             pattern_materializations.extend(part_patterns)
@@ -387,6 +390,7 @@ class TickerProjectionShardPool:
             snapshots=tuple(snapshots), materializations=tuple(materializations),
             pattern_materializations=tuple(pattern_materializations), summary_charts=summary_charts,
             screening_generation=base.screening_generation, unavailable_members=tuple(unavailable),
+            pattern_forming=pattern_forming,
         )
 
 
