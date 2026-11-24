@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+import os
 from typing import Mapping
 from uuid import UUID
 
@@ -9,6 +10,21 @@ from .contracts import canonical_sha256
 
 
 DISTRIBUTION_TYPES = frozenset({"recurring", "special", "supplemental", "irregular", "unknown"})
+
+# Nov 24 (user): a dividend query already holds the announced dividends of the next 45 days, so it need not be asked
+# again every day. REALTIME_V2_DIVIDEND_COVERAGE_VALIDITY_DAYS (unset or blank = 1, as before; 1-10) is how long a
+# query stands before it reads STALE. Every reader and the rollover that renews it use this one value, so it must be
+# set alike on every service.
+DIVIDEND_COVERAGE_VALIDITY_SETTING = "REALTIME_V2_DIVIDEND_COVERAGE_VALIDITY_DAYS"
+
+
+def dividend_coverage_validity(environ=None) -> timedelta:
+    raw = ((os.environ if environ is None else environ).get(DIVIDEND_COVERAGE_VALIDITY_SETTING) or "").strip()
+    if not raw:
+        return timedelta(days=1)
+    if not raw.isdigit() or not 1 <= int(raw) <= 10:
+        raise ValueError(f"{DIVIDEND_COVERAGE_VALIDITY_SETTING} must be a whole number of days from 1 to 10, not {raw!r}")
+    return timedelta(days=int(raw))
 
 
 def _utc(value, name):
@@ -156,7 +172,7 @@ def dividend_reference_window(*, security_id: UUID, ticker: str, window_start: d
         return DividendReferenceWindow(**identity, status="UNAVAILABLE", reason_codes=("DIVIDEND_FACT_IDENTITY_HASH_OR_METADATA_DRIFT",))
     dividends = tuple(sorted((row for row in dividends if window_start <= row.ex_dividend_date <= window_end),
                              key=lambda row: (row.ex_dividend_date, str(row.action_id))))
-    refresh_due = received + timedelta(days=1)
+    refresh_due = received + dividend_coverage_validity()
     stale = cutoff >= refresh_due
     status = ("STALE" if stale else "PARTIAL" if any(row.quality_codes for row in dividends)
               else "AVAILABLE" if dividends else "KNOWN_NO_ANNOUNCED_DIVIDEND")

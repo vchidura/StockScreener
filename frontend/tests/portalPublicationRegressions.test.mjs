@@ -182,21 +182,6 @@ test('realtime Options still requires its own identity without borrowing the Equ
   } finally { delete globalThis.__regressionEnvironment }
 })
 
-test('market moving-average presentation distinguishes retained SMA50 from legacy EMA50', () => {
-  const page = compile('pages/MarketConditionsPage.tsx', {
-    '../services/api': {}, '../layout/pageContext': {}, './stockDivergence': {},
-    './MarketConditionsPage.css': {},
-  })
-  const retained = { close: 110, moving_average_basis: 'SMA50', sma50: 100, ema50: null }
-  const legacy = { close: 110, ema50: 100, ema50_change10: 0.02 }
-  assert.equal(page.movingAverage50(retained).label, 'SMA50')
-  assert.equal(page.movingAverage50(legacy).label, 'EMA50')
-  assert.ok(Math.abs(page.movingAverageDistance50(retained) - 0.1) < 1e-10)
-  assert.ok(Math.abs(page.movingAverageDistance50(legacy) - 0.1) < 1e-10)
-  assert.equal(page.movingAverageDistance50({ ...retained, sma50: null }), null)
-  assert.equal(page.movingAverage50({ ...retained, sma50: null }).label, 'SMA50')
-})
-
 test('market-hours banner skips freshness validation on weekends, holidays and outside session hours', async context => {
   let now = Date.parse('2026-10-09T15:00:00Z')
   context.mock.method(Date, 'now', () => now)
@@ -648,69 +633,6 @@ const publication = {
   read_at: '2026-10-04T20:05:00Z', scope_note: 'Selected realtime cohort: 2 synthetic tickers.',
   missing_producers: {},
 }
-const overview = [
-  { ticker: 'UP', close: 100, chg_pct: 2, volume: 3_000_000, rel_vol: 3 },
-  { ticker: 'DOWN', close: 90, chg_pct: -2, volume: 1_000_000, rel_vol: 1 },
-]
-
-function renderDashboard({ realtime = true, retained = true, error = 'Stored scanner unavailable' } = {}) {
-  globalThis.__regressionEnvironment = { VITE_REALTIME_ONLY: String(realtime) }
-  const Dashboard = compile('pages/Dashboard.tsx', {
-    '@tanstack/react-query': {
-      useQueryClient: () => ({}),
-      useQuery: ({ queryKey }) => ({
-        data: queryKey[0] === 'tickers' ? overview : queryKey[0] === 'latest-price-date' ? { latest_date: publication.session } : undefined,
-        error: queryKey[0] === 'tickers' && error ? new Error(error) : null, isFetching: false,
-      }),
-    },
-    'react-router-dom': { useNavigate: () => () => {} },
-    '../services/api': {},
-    './EquityContextPanels': { MomentumRanks: () => null },
-    '../layout/pageContext': { usePublishPageContext: () => {} },
-    '../layout/PageChrome': {
-      CommandBar: ({ children }) => React.createElement('div', null, children),
-      CommandSpacer: () => React.createElement('span'),
-    },
-    './publicationNavigation': {
-      publicationPath: route => route,
-      usePublicationQuery: () => ({
-        data: retained ? { publication, overview, scan: {
-          tickerStrategies: {}, fibSentiment: {}, fibWatchlist: [], marketRegime: null,
-          scanTime: publication.generated_at, publication,
-        } } : undefined,
-        error, loading: false,
-      }),
-    },
-  }).default
-  try {
-    return renderToStaticMarkup(React.createElement(Dashboard))
-  } finally {
-    delete globalThis.__regressionEnvironment
-  }
-}
-
-test('Dashboard retains rendered mover/volume rows and original clocks alongside failed realtime refresh', () => {
-  const html = renderDashboard()
-  assert.match(html, /role="alert"/)
-  assert.match(html, /Stored scanner unavailable/)
-  assert.match(html, /Published 2026-10-04T20:00:00Z/)
-  assert.match(html, /Read at 2026-10-04T20:05:00Z/)
-  assert.equal((html.match(/<tbody>/g) ?? []).length, 3)
-  assert.equal((html.match(/>UP<\/td>/g) ?? []).length, 2)
-  assert.equal((html.match(/>DOWN<\/td>/g) ?? []).length, 1)
-  assert.doesNotMatch(html, /Movers publication unavailable|Volume publication unavailable/)
-})
-
-test('Dashboard still fails closed without retained publication and preserves canonical error rendering', () => {
-  for (const options of [{ retained: false }, { realtime: false }]) {
-    const html = renderDashboard(options)
-    assert.equal((html.match(/Movers publication unavailable/g) ?? []).length, 2)
-    assert.match(html, /Volume publication unavailable/)
-    assert.match(html, /role="alert"/)
-    assert.doesNotMatch(html, />UP<\/td>|>DOWN<\/td>/)
-  }
-})
-
 test('retrying a ticker publication ignores a stale pin and reloads the current view', async () => {
   globalThis.__regressionEnvironment = { VITE_REALTIME_ONLY: 'true' }
   globalThis.__regressionPortalIdentity = { equity: { cohort_id: 'exact-cohort' } }

@@ -252,6 +252,141 @@ export interface MarketConditionsResponse {
   etf_creations?: Record<string, RotationFact<{ net_creations_usd: number; share_change: number; nav: number; shares_outstanding: number; previous_session: string }>>
 }
 
+export interface MarketBoardRotation {
+  state: string
+  trail: Array<{ session: string; strength: number; change: number }>
+}
+
+export interface MarketBoardInstrument {
+  key: string
+  ticker: string | null
+  label: string
+  kind: 'BENCHMARK' | 'SECTOR_ETF' | 'ETF' | 'STOCK' | 'SECTOR'
+  sector: string | null
+  sector_key: string | null
+  proxy: string | null
+  members?: string[]
+  advancing?: number
+  declining?: number
+  close?: number | null
+  session?: string | null
+  return1: number | null
+  relative_volume?: number | null
+  range252?: { low: number | null; high: number | null; position: number | null }
+  above_sma?: Record<string, boolean | null>
+  returns?: Record<string, number | null>
+  relative?: Record<string, Record<string, number | null>>
+  statistics?: Record<string, { beta: number | null; correlation: number | null; sessions: number }>
+  rotation?: Record<string, MarketBoardRotation | null>
+  volatility20?: number | null
+  series?: Array<number | null>
+}
+
+export interface MarketBoardSeasonMonth {
+  month: number
+  observations: number
+  average: number | null
+  median: number | null
+  positive_fraction: number | null
+  best: number | null
+  worst: number | null
+  years: Array<[number, number]>
+}
+
+export interface MarketBoardSeasonality {
+  months: MarketBoardSeasonMonth[]
+  current: { month: number; year: number; value: number | null }
+  first_month: string | null
+  observations: number
+}
+
+export interface MarketBoardBreadth {
+  stocks: number
+  advancing: number
+  declining: number
+  unchanged: number
+  sma20: { above: number; evaluated: number }
+  sma50: { above: number; evaluated: number }
+  sma200: { above: number; evaluated: number }
+  near_high: number
+  near_low: number
+  near_extreme_fraction: number
+  history: Array<{ session: string; above_average50: number | null; advancing: number; declining: number; advance_decline_line: number }>
+}
+
+export interface MarketBoardResponse {
+  contract: string
+  status: string
+  stale: boolean
+  session: string
+  expected_session: string
+  as_of: string
+  generated_at: string
+  snapshot_id: string
+  benchmarks: string[]
+  calendar: string[]
+  daily_sessions: number
+  instruments: MarketBoardInstrument[]
+  breadth: MarketBoardBreadth | null
+  seasonality: Record<string, MarketBoardSeasonality>
+  weekdays: Record<string, Array<{ weekday: number; observations: number; average: number | null; positive_fraction: number | null }>>
+  definitions: { horizons: number[]; relative_horizons: number[]; rotation_window: number; rotation_step: number; statistics_window: number; volatility_window: number; breadth_average: number }
+  unavailable: Record<string, string>
+  unclassified: string[]
+}
+
+/** Nov 24: the Market Conditions board, computed by the API from stored daily and monthly bars. */
+export const getMarketBoard = async (): Promise<MarketBoardResponse> => {
+  const response = await api.get('/stocks/market-board', { params: tickerParams() })
+    .catch(error => { throw storedReadError(error) })
+  return response.data
+}
+
+export interface OptionsTideBucket {
+  time: number
+  call_net_premium: number
+  put_net_premium: number
+  cumulative_call_net_premium: number
+  cumulative_put_net_premium: number
+  cumulative_net_volume: number
+}
+
+export interface OptionsTideRead {
+  contract: string
+  available: boolean
+  reason: string | null
+  underlyer: string
+  underlyers: string[]
+  session_date: string | null
+  bucket_seconds: number
+  buckets: OptionsTideBucket[]
+  totals: {
+    call_net_premium: number; put_net_premium: number; net_volume: number; prints: number; prints_in_net: number
+    premium_in_net: number; premium_inside_spread: number; premium_multi_leg: number; premium_other: number
+    premium_in_net_fraction: number | null
+  } | null
+  observed_through: string | null
+  definition: string
+}
+
+export type OptionExposureLevels = Pick<OptionExposureRead, 'available' | 'reason' | 'underlyer' | 'session_date' | 'observed_at' | 'spot' | 'levels'>
+
+/** Nov 24: the gamma levels of the exposure read alone (spot, regime, flip, walls), for pages that show only those. */
+export const getOptionExposureLevels = async (underlyer: string): Promise<OptionExposureLevels> => {
+  requireRealtimeOptionsReads()
+  const response = await api.get('/options/exposure/levels', { params: optionParams({ underlyer }) })
+    .catch(error => { throw storedReadError(error) })
+  return response.data
+}
+
+/** Nov 24: premium and contracts traded at the ask minus at the bid, calls and puts, from the stored option prints. */
+export const getOptionsTide = async (underlyer: string): Promise<OptionsTideRead> => {
+  requireRealtimeOptionsReads()
+  const response = await api.get('/options/tide', { params: optionParams({ underlyer }) })
+    .catch(error => { throw storedReadError(error) })
+  return response.data
+}
+
 export const getMarketConditions = async (): Promise<MarketConditionsResponse> => {
   const response = await api.get('/stocks/market-conditions')
   return response.data
@@ -914,13 +1049,60 @@ export interface PriceChannelResponse {
   computed_at: string
 }
 
+/** Nov 23: where the price at the window cutoff stands against the pattern's lines (projected to its bar). */
+export interface PatternLiveLevels {
+  bars_ahead: number | null
+  upper: number | null
+  lower: number | null
+  upper_role: string | null
+  lower_role: string | null
+  position: 'INSIDE' | 'ABOVE' | 'BELOW'
+  apex_passed: boolean
+  boundary: number | null
+  boundary_role: string | null
+  boundary_distance_pct: number | null
+  invalidation_distance_pct: number | null
+  channel_support?: number | null
+  channel_resistance?: number | null
+  channel_support_distance_pct?: number | null
+  channel_resistance_distance_pct?: number | null
+  status?: 'UNAVAILABLE'
+  reason?: string
+}
+
+/** Nov 23 (REALTIME_V2_PATTERN_WATCH_HOLD=ON): a pattern's status against the live price, kept for two sessions. */
+export interface PatternWatchState {
+  first_seen_at: string
+  first_seen_session: string
+  last_detected_at: string
+  last_detected_session: string
+  cross: { side: 'UP' | 'DOWN'; at: string; after?: string | null; price: number; level: number | null } | null
+  invalidated: { at: string; after?: string | null; price: number; level: number } | null
+  status: 'FORMING' | 'BREAKOUT_UP' | 'BREAKDOWN' | 'INVALIDATED' | 'EXPIRED'
+  detected: boolean
+  expired_reason?: string | null
+  sessions_since_detected?: number
+  evaluated_at?: string
+}
+
 export interface PatternWatchRow {
   ticker: string
   sector: string | null
   interval: string
+  /** The close of the bar the pattern was measured on (unchanged meaning). */
   last_close: number | null
   pattern: FormingChartPattern
   channel: PriceChannel | null
+  /** Nov 23: the price at the window cutoff (newest 5m close) and the bar the analysis ends on. */
+  last_price?: number | null
+  last_price_time?: string
+  last_price_source?: string
+  analyzed_through?: string
+  analyzed_session?: string
+  live?: PatternLiveLevels
+  watch?: PatternWatchState
+  analysis?: 'FORMING_BAR'
+  forming_bar?: { bar_start: string; as_of: string; open: number; high: number; low: number; close: number; volume: number; intraday_bars: number; daily_bars: number }
 }
 
 export interface CrossFramePatternGroup {
@@ -946,6 +1128,10 @@ export interface PatternWatchResponse {
   scanned: number
   matched_tickers: number
   results: PatternWatchRow[]
+  /** Nov 23 (hold ON): patterns no longer detected, listed for two sessions with their status. */
+  held_results?: PatternWatchRow[]
+  /** Nov 23 (forming bar ON, 1d / 1wk / 1mo): the same frame measured with today's developing bar. */
+  forming_bar_view?: { interval: string; results: PatternWatchRow[]; unavailable: Record<string, string>; matched_tickers: number; computed_at: string; market_time: string | null; policy: string }
   cross_frame: CrossFramePatternSummary | null
   computed_at: string
   publication?: {
@@ -1925,6 +2111,25 @@ export const getLatestQuote = async (ticker: string, refresh = false, snapshotId
   const response = await api.get(`/stock/${ticker}/quote`, { params: retainedTickerParams(params, snapshotId, closingView) })
   return response.data
 }
+
+/**
+ * Nov 24: every member's quote, and every member's one-day 5m bars, each in one read. Each value equals the
+ * per-ticker read. Null means this API has no such route (an older image answers 404): the caller reads per ticker.
+ * Any other failure is thrown, so a busy API is retried and never answered with one request per ticker.
+ */
+const batchRead = async <T,>(path: string, field: 'quotes' | 'bars'): Promise<Record<string, T> | null> => {
+  try {
+    const response = await api.get(path, { params: retainedTickerParams({}) })
+    return response.data?.[field] ?? null
+  } catch (error) {
+    if (axios.isAxiosError(error) && error.response?.status === 404) return null
+    throw error
+  }
+}
+
+export const getLatestQuotesBatch = () => batchRead<LatestQuote>('/stocks/quotes', 'quotes')
+
+export const getSessionBarsBatch = () => batchRead<ChartDataPoint[]>('/stocks/session-bars', 'bars')
 
 export const FINANCIAL_REPORT_LIMIT = 40
 

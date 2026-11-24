@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
+import os
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from options.calendar import OptionExchangeCalendar
@@ -50,6 +51,7 @@ from .advanced_realtime_fencing import (
 )
 from .contracts import canonical_sha256
 from .database_access_v2 import APP_ROLE, WriteFenceRejected
+from .dividend_reference import dividend_coverage_validity
 from .equity_bar_repository import persist_realtime_equity_bars_cursor
 from .equity_history import (
     adjusted_period_listed,
@@ -87,6 +89,71 @@ ADJUSTED_INTERVALS = {
 }
 REFERENCE_ACTION = "REFERENCE"
 
+# --- Nov 24 (evidence/pipeline-concurrency-20261124/DESIGN.md 2.3 / 2.4). Each unset = the rollover as it was.
+# REALTIME_V2_ROLLOVER_PLAN (ALL / PER_MEMBER): ALL plans the whole universe before every action and again inside its
+#   fence, so an evening's work grew with the square of the universe (24-35 s per action at 45 members). PER_MEMBER
+#   keeps one universe plan for up to ROLLOVER_PLAN_REUSE_SECONDS and re-checks only the member being written.
+# REALTIME_V2_ROLLOVER_ATTEMPT_KEY (REVISION / SESSION): SESSION counts an action's attempts per target session, so a
+#   desired revision that lives across days does not run out of attempts (Nov 23: PANW / V / HD).
+# REALTIME_V2_ROLLOVER_ORDER (MEMBER / DAILY_FIRST): DAILY_FIRST does the Options underlyings' reference first, then
+#   every member's adjusted daily bar (what the close window waits for), then the rest.
+# REALTIME_V2_DIVIDEND_REFRESH (DAILY / WEEKLY): DAILY refreshes as before whatever the readers' validity
+#   (REALTIME_V2_DIVIDEND_COVERAGE_VALIDITY_DAYS), so a longer validity only makes a missed refresh harmless. WEEKLY
+#   refreshes when the validity would run out, and once the target is the first session of a week (the evening after
+#   the week's last close). WEEKLY also delays the security and split records the same action renews.
+ROLLOVER_PLAN_SWITCH = "REALTIME_V2_ROLLOVER_PLAN"
+ROLLOVER_ATTEMPT_KEY_SWITCH = "REALTIME_V2_ROLLOVER_ATTEMPT_KEY"
+ROLLOVER_ORDER_SWITCH = "REALTIME_V2_ROLLOVER_ORDER"
+DIVIDEND_REFRESH_SWITCH = "REALTIME_V2_DIVIDEND_REFRESH"
+ROLLOVER_PLAN_REUSE_SECONDS = 300
+# PER_MEMBER: a BLOCKED action whose reason says the plan itself no longer holds (the lease or the desired scope
+# changed) drops the kept plan. Any other BLOCKED action (attempts exhausted, an unreconciled reservation, no I/O
+# budget) is that action's own failure: it is held back for ROLLOVER_BLOCKED_HOLD_SECONDS and the others go on.
+ROLLOVER_PLAN_INVALID_REASONS = frozenset({"ROLLOVER_LEASE_LOST", "ROLLOVER_DESIRED_SCOPE_CHANGED"})
+ROLLOVER_BLOCKED_HOLD_SECONDS = 900
+_ACTION_RANK = {"ADJUSTED_1D": 1, "ADJUSTED_1WK": 3, "ADJUSTED_1MO": 4}
+
+
+def _choice(name: str, first: str, second: str, environ=None) -> bool:
+    """True for the second value; False for the first, unset or blank; anything else raises."""
+    raw = (os.environ if environ is None else environ).get(name)
+    value = (raw or "").strip().upper() or first
+    if value not in (first, second):
+        raise ValueError(f"{name} must be {first} or {second}, not {raw!r}")
+    return value == second
+
+
+def rollover_plan_per_member(environ=None) -> bool:
+    return _choice(ROLLOVER_PLAN_SWITCH, "ALL", "PER_MEMBER", environ)
+
+
+def rollover_attempt_key_session(environ=None) -> bool:
+    return _choice(ROLLOVER_ATTEMPT_KEY_SWITCH, "REVISION", "SESSION", environ)
+
+
+def rollover_order_daily_first(environ=None) -> bool:
+    return _choice(ROLLOVER_ORDER_SWITCH, "MEMBER", "DAILY_FIRST", environ)
+
+
+def dividend_refresh_weekly(environ=None) -> bool:
+    return _choice(DIVIDEND_REFRESH_SWITCH, "DAILY", "WEEKLY", environ)
+
+
+def rollover_authorization_reference(plan, work, *, by_session: bool = False) -> str:
+    """The ledger key an action's attempts are counted under."""
+    session = f"{plan.target_session_date.isoformat()}:" if by_session else ""
+    return f"advanced-equity-rollover:{plan.revision_id}:{session}{work.member.ticker}:{work.action}"
+
+
+def order_rollover_work(work, option_underlyings=frozenset()):
+    """DAILY_FIRST: the Options underlyings' reference, every adjusted daily bar, the other references, then weekly and
+    monthly; by ticker inside each group."""
+    def rank(item):
+        if item.action == REFERENCE_ACTION:
+            return 0 if item.member.ticker in option_underlyings else 2
+        return _ACTION_RANK[item.action]
+    return tuple(sorted(work, key=lambda item: (rank(item), item.member.ticker)))
+
 
 def _utc(value: datetime, name: str) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
@@ -99,15 +166,20 @@ def dividend_coverage_refresh_due(
     *,
     checked_at: datetime,
     session_open: datetime,
+    validity: timedelta = DIVIDEND_COVERAGE_VALIDITY,
+    weekly_refresh_after: datetime | None = None,
 ) -> bool:
     """Missing coverage is due at once; otherwise a refresh is due only when one made now would last through the
-    session's close."""
+    session's close. `weekly_refresh_after` (WEEKLY, a week's first target session): also due when the coverage was
+    received before that time, the close of the week before."""
     if received_at is None:
         return True
     needed_through = session_open + DIVIDEND_COVERAGE_NEEDED_AFTER_OPEN
-    if checked_at + DIVIDEND_COVERAGE_VALIDITY <= needed_through:
+    if checked_at + validity <= needed_through:
         return False
-    return received_at + DIVIDEND_COVERAGE_VALIDITY <= needed_through
+    if weekly_refresh_after is not None and received_at < weekly_refresh_after:
+        return True
+    return received_at + validity <= needed_through
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,6 +363,8 @@ def _reference_work_cursor(
     target_session_date: date,
     session_open: datetime,
     checked_at: datetime,
+    dividend_validity: timedelta = DIVIDEND_COVERAGE_VALIDITY,
+    weekly_refresh_after: datetime | None = None,
 ) -> EquityRolloverWork | None:
     cursor.execute(
         "SELECT max(received_at) AS received_at "
@@ -318,6 +392,8 @@ def _reference_work_cursor(
         received_at,
         checked_at=checked_at,
         session_open=session_open,
+        validity=dividend_validity,
+        weekly_refresh_after=weekly_refresh_after,
     ):
         return None
     return EquityRolloverWork(
@@ -334,8 +410,13 @@ def plan_equity_rollover_cursor(
     calendar: OptionExchangeCalendar,
     maximum_facts_per_chunk: int = 1000,
     ticker_rename_history: bool = False,
+    only_intent_id: UUID | None = None,
+    dividend_validity: timedelta = DIVIDEND_COVERAGE_VALIDITY,
+    weekly_dividend_refresh: bool = False,
+    daily_first: bool = False,
 ) -> EquityRolloverPlan | None:
-    """Read-only. Requires a dictionary cursor."""
+    """Read-only. Requires a dictionary cursor. `only_intent_id` plans that one member (the fenced re-check of
+    PER_MEMBER); the other three arguments are the Nov 24 switches, whose defaults plan as before."""
     if not 1 <= maximum_facts_per_chunk <= 1000:
         raise ValueError("rollover fact bound must be within 1-1000")
     checked = _utc(checked_at, "rollover checked_at")
@@ -355,6 +436,13 @@ def plan_equity_rollover_cursor(
     target = row["effective_session_date"]
     completed = calendar.previous_session_date(target)
     members = _member_rows_cursor(cursor, revision_id)
+    if only_intent_id is not None:
+        members = tuple(member for member in members if member.intent_id == only_intent_id)
+    # WEEKLY: once the target is the first session of its week, coverage received before the last close is renewed.
+    weekly_refresh_after = (
+        calendar.session_close(completed)
+        if weekly_dividend_refresh and target.isocalendar()[:2] != completed.isocalendar()[:2] else None
+    )
     portal_plan = build_realtime_equity_portal_history_plan(completed)
     references = latest_security_reference_cursor(
         cursor, {member.security_id for member in members},
@@ -376,6 +464,8 @@ def plan_equity_rollover_cursor(
             target_session_date=target,
             session_open=calendar.session_open(target),
             checked_at=checked,
+            dividend_validity=dividend_validity,
+            weekly_refresh_after=weekly_refresh_after,
         )
         if reference is not None and not (
             # An inactive member's reference is re-checked once a day (it returns if the provider reports it active
@@ -415,6 +505,13 @@ def plan_equity_rollover_cursor(
             )
             if missing:
                 work.append(EquityRolloverWork(member, action, missing))
+    if daily_first and only_intent_id is None and work:
+        cursor.execute(
+            "SELECT ticker FROM rt.realtime_desired_member_intents "
+            "WHERE revision_id=%s AND enabled AND member_kind='OPTION_UNDERLYING'",
+            (str(revision_id),),
+        )
+        work = list(order_rollover_work(work, frozenset(str(row["ticker"]) for row in cursor.fetchall())))
     return EquityRolloverPlan(
         revision_id,
         cohort_id,
@@ -452,6 +549,39 @@ class AdvancedEquityRolloverResident:
             calendar=self.calendar,
             clock=clock,
         )
+        # Nov 24 switches, read once; an invalid value refuses the start. All unset = the rollover as it was.
+        self.per_member = rollover_plan_per_member()
+        self.attempt_key_session = rollover_attempt_key_session()
+        self.daily_first = rollover_order_daily_first()
+        self.weekly_dividend_refresh = dividend_refresh_weekly()
+        self.dividend_validity = dividend_coverage_validity()
+        self._kept_plan: EquityRolloverPlan | None = None
+        self._kept_at: datetime | None = None
+        self._kept_work: list[EquityRolloverWork] = []
+        self._held: dict[str, tuple[datetime, str]] = {}
+
+    def _plan_arguments(self) -> dict:
+        return dict(
+            maximum_facts_per_chunk=self.limits.maximum_facts_per_chunk,
+            ticker_rename_history=self.ticker_rename_history,
+            # How long READERS accept a query (REALTIME_V2_DIVIDEND_COVERAGE_VALIDITY_DAYS) is not how often it is
+            # refreshed: the refresh stays daily, because the same action renews the security and the splits, and
+            # splits are not asked for ahead. Only WEEKLY spaces the refresh out to the validity.
+            dividend_validity=self.dividend_validity if self.weekly_dividend_refresh else DIVIDEND_COVERAGE_VALIDITY,
+            weekly_dividend_refresh=self.weekly_dividend_refresh,
+            daily_first=self.daily_first,
+        )
+
+    def _kept(self, checked: datetime, target_session_date: date) -> EquityRolloverPlan | None:
+        """PER_MEMBER: the universe plan made at most ROLLOVER_PLAN_REUSE_SECONDS ago, while it still has work."""
+        if (
+            self._kept_plan is None or not self._kept_work or self._kept_at is None
+            or not timedelta(0) <= checked - self._kept_at <= timedelta(seconds=ROLLOVER_PLAN_REUSE_SECONDS)
+            or self._kept_plan.target_session_date != target_session_date
+        ):
+            self._kept_plan, self._kept_at, self._kept_work = None, None, []
+            return None
+        return self._kept_plan
 
     def plan(self, checked_at: datetime) -> EquityRolloverPlan | None:
         with self.provider.transaction(
@@ -463,8 +593,7 @@ class AdvancedEquityRolloverResident:
                 unit.cursor,
                 checked_at=checked_at,
                 calendar=self.calendar,
-                maximum_facts_per_chunk=self.limits.maximum_facts_per_chunk,
-                ticker_rename_history=self.ticker_rename_history,
+                **self._plan_arguments(),
             )
 
     def run_once(self) -> EquityRolloverResult:
@@ -493,6 +622,11 @@ class AdvancedEquityRolloverResident:
                     checked,
                     reason="ACTIVE_STOCKS_INGRESS",
                 )
+        plan = self._kept(checked, lifecycle.target_session_date) if self.per_member else None
+        if plan is not None:
+            # PER_MEMBER: the next action of the kept plan. Each is re-checked for its own member inside its fence, and
+            # is tried once per plan whatever its outcome, so a failing action cannot hold the others back.
+            return self.run_once_kept(checked)
         plan = self.plan(checked)
         if plan is None:
             return EquityRolloverResult(
@@ -514,9 +648,43 @@ class AdvancedEquityRolloverResident:
                 plan.target_session_date,
                 reason="NO_DUE_ROLLOVER_WORK",
             )
+        if self.per_member:
+            self._held = {key: held for key, held in self._held.items() if held[0] > checked}
+            due = [work for work in plan.work if work.key not in self._held]
+            if not due:
+                # Every action left is one that was BLOCKED for its own reason. Say so, with the reasons, instead of
+                # reporting an idle rollover: the coverage or bars they stand for are still missing.
+                held = sorted(self._held)
+                return EquityRolloverResult(
+                    "BLOCKED", checked, plan.target_session_date, held[0],
+                    reason=("ROLLOVER_HELD_ACTIONS " + ",".join(
+                        f"{key}={self._held[key][1]}" for key in held))[:160],
+                    remaining=len(plan.work), next_retry_at=min(self._held[key][0] for key in held),
+                )
+            self._kept_plan, self._kept_at, self._kept_work = plan, checked, due
+            return self.run_once_kept(checked)
         deferred = None
         for work in plan.work:
             result = self._execute(plan, work, checked, len(plan.work))
+            if result.reason != "ROLLOVER_BACKOFF":
+                return result
+            deferred = result
+        assert deferred is not None
+        return deferred
+
+    def run_once_kept(self, checked: datetime) -> EquityRolloverResult:
+        plan, deferred = self._kept_plan, None
+        while self._kept_work:
+            work = self._kept_work.pop(0)
+            result = self._execute(plan, work, checked, len(self._kept_work) + 1)
+            if result.status == "BUSY":
+                self._kept_work.insert(0, work)  # another owner holds the rollover: nothing was tried
+            elif result.status == "BLOCKED":
+                if (result.reason or "") in ROLLOVER_PLAN_INVALID_REASONS:
+                    self._kept_work.clear()  # the lease or the desired scope changed: plan again
+                else:
+                    self._held[work.key] = (
+                        checked + timedelta(seconds=ROLLOVER_BLOCKED_HOLD_SECONDS), str(result.reason)[:60])
             if result.reason != "ROLLOVER_BACKOFF":
                 return result
             deferred = result
@@ -558,8 +726,8 @@ class AdvancedEquityRolloverResident:
                 with unit.connection.cursor(cursor_factory=RealDictCursor) as cursor:
                     fresh = plan_equity_rollover_cursor(
                         cursor, checked_at=checked, calendar=self.calendar,
-                        maximum_facts_per_chunk=self.limits.maximum_facts_per_chunk,
-                        ticker_rename_history=self.ticker_rename_history,
+                        only_intent_id=work.member.intent_id if self.per_member else None,
+                        **self._plan_arguments(),
                     )
                 if fresh is None or work not in fresh.work:
                     return EquityRolloverResult(
@@ -569,6 +737,7 @@ class AdvancedEquityRolloverResident:
                     )
                 _recover_rollover_reservations_cursor(
                     unit.cursor, plan, work, checked_at=checked, previous_lease=previous,
+                    attempt_key_session=self.attempt_key_session,
                 )
             return self._execute_owned(plan, work, checked, remaining, fence)
         except (WriteFenceRejected, EquityPreparationBlockedError) as error:
@@ -602,6 +771,7 @@ class AdvancedEquityRolloverResident:
                     limits=self.limits,
                     calendar=self.calendar,
                     lease=fence.lease,
+                    attempt_key_session=self.attempt_key_session,
                 )
         except EquityRolloverBackoff as error:
             return EquityRolloverResult(
@@ -776,6 +946,7 @@ def _reserve_rollover_requests_cursor(
     limits: EquityPreparationLimits,
     calendar: OptionExchangeCalendar,
     lease: DurableRuntimeLease,
+    attempt_key_session: bool = False,
 ) -> tuple[tuple[ProviderRequestReservation, ...], int]:
     reference = work.action == REFERENCE_ACTION
     slots = 3 if reference else 1
@@ -784,10 +955,7 @@ def _reserve_rollover_requests_cursor(
         if reference
         else ProviderRequestLane.EQUITY_HISTORY
     )
-    authorization_reference = (
-        f"advanced-equity-rollover:{plan.revision_id}:"
-        f"{work.member.ticker}:{work.action}"
-    )
+    authorization_reference = rollover_authorization_reference(plan, work, by_session=attempt_key_session)
     cursor.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
         (authorization_reference,),
@@ -888,11 +1056,9 @@ def _recover_rollover_reservations_cursor(
     *,
     checked_at: datetime,
     previous_lease: DurableRuntimeLease | None,
+    attempt_key_session: bool = False,
 ) -> None:
-    authorization_reference = (
-        f"advanced-equity-rollover:{plan.revision_id}:"
-        f"{work.member.ticker}:{work.action}"
-    )
+    authorization_reference = rollover_authorization_reference(plan, work, by_session=attempt_key_session)
     cursor.execute(
         "SELECT attempt,request_sha256 FROM rt.provider_request_ledger "
         "WHERE state='RESERVED' AND authorization_reference=%s FOR UPDATE",

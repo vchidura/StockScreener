@@ -665,6 +665,26 @@ class RealtimeOptionFlowRepository(_RealtimeCompatibilityRepository):
                 return since_open_exposure(cursor, result, cutoff=cutoff)
             return result
 
+    def tide(self, *, available_by: datetime, cohort_id: UUID | None, underlyer: str) -> dict[str, object]:
+        """Nov 24 (user): net option premium and volume through the session from the stored prints
+        (`options_tide_read`); one answer per cohort and underlying is kept for a minute."""
+        from .options_tide_read import TideCache, tide_from_events_cursor
+
+        cutoff = _utc(available_by, "available_by")
+        if cohort_id is None:
+            raise ValueError("Options tide requires an explicit realtime cohort")
+        symbol = (underlyer or "").strip().upper()
+        if not _TICKER_PATTERN.fullmatch(symbol):
+            raise ValueError("Invalid Options tide underlying")
+        cache = self.__dict__.setdefault("_tide_cache", TideCache())
+
+        def load():
+            with self._cursor() as cursor:
+                self._begin(cursor)
+                return tide_from_events_cursor(cursor, cohort_id=cohort_id, underlyer=symbol, available_by=cutoff)
+
+        return cache.get((str(cohort_id), symbol), load)
+
     def flow(
         self,
         *,

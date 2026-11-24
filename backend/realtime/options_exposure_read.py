@@ -555,3 +555,15 @@ def exposure_from_breadth_cursor(cursor, *, underlyer: str, available_by: dateti
         _cache_put(_RESULT_CACHE, (key, greek, weight, scope), result, _RESULT_CACHE_SIZE)
     return {**result, **base, "capture": label,
             "quality_reasons": [*label_reasons, *(item for item in result["quality_reasons"] if item not in label_reasons)]}
+
+
+LEVELS_ONLY_KEYS = (
+    "contract", "available", "reason", "underlyer", "greek", "weight", "scope", "session_date", "observed_at", "spot",
+    "levels", "capture", "quality_reasons", "phase", "since_open", "execution_permission",
+)
+
+
+def levels_only(read: dict) -> dict:
+    """Nov 24 (user, Dashboard): the exposure read without its strike, expiry and grid tables - the spot, the gamma
+    levels (regime, flip, walls) and the capture stamp. The same read and the same values, a small answer."""
+    return {key: read[key] for key in LEVELS_ONLY_KEYS if key in read}

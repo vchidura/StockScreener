@@ -36,6 +36,7 @@ from .advanced_equity_preparation import (
 from .database_access import RealtimeDatabaseRole
 from .migrations import EXPECTED_DATABASE_NAME
 from .portal_identity import PortalIdentity, PortalIdentityRepository
+from .market_board import SERIES_LOOKBACKS, MarketBoardReader
 from .retained_market_context import (
     retained_market_conditions,
     retained_market_regime,
@@ -52,6 +53,7 @@ from .portal_compatibility_repository import (
 )
 from .worker_database import RealtimeProcessDatabase
 from .ticker_repository import RealtimeTickerWorkspaceRepository, TickerPublicationUnavailable
+from .portal_api_serving import install_serving
 from .stock_alert_repository import (
     RealtimeStockAlertViewRepository, StockAlertPublicationUnavailable, StockAlertQueryRejected,
 )
@@ -975,6 +977,20 @@ def create_realtime_portal_app(
             logging.getLogger(__name__).exception("Realtime Options gamma read failed")
             raise unavailable(error) from error
 
+    @app.get("/api/options/tide")
+    def option_tide(underlyer: str, cohort_id: UUID | None = None):
+        """Nov 24 (user): the Options tide - premium and contracts traded at the ask minus at the bid, calls and puts,
+        through the session, from the stored prints of the Options cohort."""
+        if repositories.option_flow is None:
+            raise HTTPException(503, "Realtime Options Flow repository is unavailable")
+        try:
+            return repositories.option_flow.tide(available_by=cutoff(), cohort_id=cohort_id, underlyer=underlyer)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        except Exception as error:
+            logging.getLogger(__name__).exception("Realtime Options tide read failed")
+            raise unavailable(error) from error
+
     @app.get("/api/options/exposure")
     def option_exposure(
         underlyer: str,
@@ -1001,6 +1017,14 @@ def create_realtime_portal_app(
         except Exception as error:
             logging.getLogger(__name__).exception("Realtime Options exposure read failed")
             raise unavailable(error) from error
+
+    @app.get("/api/options/exposure/levels")
+    def option_exposure_levels(underlyer: str):
+        """Nov 24 (user, Dashboard): the gamma levels of the exposure read alone - the same stored capture, switch and
+        per-capture cache as `/api/options/exposure` (gamma, open interest, all expiries), without its tables."""
+        from .options_exposure_read import levels_only
+
+        return levels_only(option_exposure(underlyer=underlyer, greek="gamma", weight="oi", scope="all", session_date=None))
 
     @app.get("/api/options/discovery-catalog")
     def option_discovery_catalog(cohort_id: UUID | None = None):
@@ -1147,6 +1171,31 @@ def create_realtime_portal_app(
     @app.get("/api/stocks/market-conditions")
     def market_conditions(cohort_id: UUID | None = None):
         return retained_market_conditions(retained_workspace_summary(cohort_id))
+
+    market_board_reader = MarketBoardReader()
+
+    @app.get("/api/stocks/market-board")
+    def market_board(cohort_id: UUID | None = None):
+        """Nov 24 (user): the Market Conditions board - returns, strength against SPY and QQQ, rotation, breadth and
+        seasonality computed at read time from the retained summary and the members' stored daily and monthly bars
+        (one bulk read per cohort and session)."""
+        summary = retained_workspace_summary(cohort_id)
+        available_by = cutoff()
+
+        def load_series():
+            return repositories.ticker_workspace.cohort_chart_series(
+                available_by=available_by, cohort_id=cohort_id or summary["publication"]["cohort_id"],
+                snapshot_ids=[item["snapshot_id"] for item in summary["workspaces"]],
+                lookbacks=SERIES_LOOKBACKS,
+            )
+
+        try:
+            return market_board_reader.read(summary, load_series)
+        except PortalReadCapacityTimeout as error:
+            raise unavailable(error) from error
+        except Exception as error:
+            logging.getLogger(__name__).exception("Realtime market board read failed")
+            raise unavailable(error) from error
 
     @app.get("/api/sector-intelligence")
     def sector_intelligence(
@@ -1423,5 +1472,68 @@ def create_realtime_portal_app(
             )
         except Exception as error:
             raise unavailable(error) from error
+
+    def ticker_batch(cohort_id, read_mode, contract, **params):
+        """One answer for every member of the cohort: each ticker's own stored read, as its per-ticker route gives it.
+        A member whose read fails is named in `unavailable` and the others still answer (INV-7); a busy database is
+        the whole request's 503, as for any read."""
+        if repositories.ticker_workspace is None:
+            raise HTTPException(503, "Realtime Ticker Workspace repository is unavailable")
+        available_by = cutoff()
+        try:
+            tickers = repositories.ticker_workspace.list_tickers(available_by=available_by, cohort_id=cohort_id)
+        except TickerPublicationUnavailable as error:
+            raise HTTPException(503, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        except Exception as error:
+            logging.getLogger(__name__).exception("Realtime ticker batch catalog read failed")
+            raise unavailable(error) from error
+        values, failed = {}, {}
+        for ticker in tickers:
+            try:
+                values[ticker] = repositories.ticker_workspace.read(
+                    ticker, contract, available_by=available_by, cohort_id=cohort_id, read_mode=read_mode, **params,
+                )
+            except PortalReadCapacityTimeout as error:
+                raise unavailable(error) from error
+            except Exception as error:  # noqa: BLE001 - one member never fails the others
+                failed[ticker] = type(error).__name__
+        if tickers and not values:
+            raise HTTPException(503, "Realtime ticker batch read has no available member")
+        return tickers, values, failed, available_by
+
+    @app.get("/api/stocks/quotes")
+    def stock_quotes(cohort_id: UUID, read_mode: Literal["current", "retained", "session_close"] = "retained"):
+        """Nov 24 (serving S3): every member's quote in one answer; each value equals `/api/stock/{ticker}/quote`."""
+        tickers, values, failed, available_by = ticker_batch(cohort_id, read_mode, "quote")
+        return {"contract": "realtime-stock-quotes-v1", "cohort_id": str(cohort_id), "read_mode": read_mode,
+                "read_at": available_by.isoformat(), "tickers": list(tickers), "quotes": values, "unavailable": failed}
+
+    @app.get("/api/stocks/session-bars")
+    def stock_session_bars(
+        cohort_id: UUID, interval: Literal["5m"] = "5m",
+        read_mode: Literal["current", "retained", "session_close"] = "retained",
+    ):
+        """Nov 24 (serving S3): every member's one-day chart in one answer; each value equals
+        `/api/stock/{ticker}/chart?period=1d&interval=5m`."""
+        tickers, values, failed, available_by = ticker_batch(cohort_id, read_mode, "chart", interval=interval, period="1d")
+        return {"contract": "realtime-stock-session-bars-v1", "cohort_id": str(cohort_id), "read_mode": read_mode,
+                "interval": interval, "period": "1d", "read_at": available_by.isoformat(), "tickers": list(tickers),
+                "bars": values, "unavailable": failed}
+
+    # Nov 24 (serving S2/S4): REALTIME_V2_API_RESPONSE_CACHE / REALTIME_V2_API_REQUEST_LOG, read once; both unset add
+    # nothing. Added last, so they sit outside the cohort middleware and see every request.
+    def publication_identity():
+        """What a stored answer belongs to: per product the cohort, session, status, release and cutoff."""
+        identity = repositories.portal_identity.current(available_by=cutoff())
+        return tuple(
+            None if part is None else (part.cohort_id, part.session_date, part.status, part.release_id, part.cutoff)
+            for part in (identity.equity, identity.options)
+        )
+
+    app.state.serving = install_serving(
+        app, publication_identity=None if repositories.portal_identity is None else publication_identity,
+    )
 
     return app

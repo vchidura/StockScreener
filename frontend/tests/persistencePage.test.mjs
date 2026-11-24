@@ -30,8 +30,8 @@ test('Persistence is standalone and retired routes redirect without importing St
   assert.match(read('frontend/src/App.tsx'), /Navigate to={`\/stocks\/persistence\$\{location.search\}`}/)
 })
 
-test('Dashboard and ticker no longer request scanner history; sector intelligence remains', () => {
-  for (const path of ['frontend/src/pages/Dashboard.tsx', 'frontend/src/pages/TickerDetail.tsx', 'frontend/src/services/api.ts']) {
+test('the ticker page no longer requests scanner history; sector intelligence remains', () => {
+  for (const path of ['frontend/src/pages/DashboardNext.tsx', 'frontend/src/pages/TickerDetail.tsx', 'frontend/src/services/api.ts']) {
     const source = read(path)
     for (const retired of ['getScannerEventSummary', 'getScannerEventBacklog', 'getScannerEvents', 'getTickerScannerEvents']) {
       assert.ok(!source.includes(retired), `${path}: ${retired}`)
@@ -63,7 +63,7 @@ test('Dashboard and ticker no longer request scanner history; sector intelligenc
 })
 
 test('working pages remain without scanner history or an archive dependency', () => {
-  for (const page of ['Dashboard.tsx', 'TickerDetail.tsx']) {
+  for (const page of ['DashboardNext.tsx', 'TickerDetail.tsx']) {
     const original = `frontend/src/pages/${page}`
     assert.ok(existsSync(new URL(original, root)))
     assert.ok(!read(original).includes('scanner-events'))

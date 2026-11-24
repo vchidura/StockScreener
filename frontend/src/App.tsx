@@ -5,7 +5,7 @@ import { PortalViewBoundary } from './layout/PortalViewBoundary'
 import { SessionDateProvider } from './layout/sessionDate'
 import { PortalIdentityGate } from './layout/PortalIdentityGate'
 
-const Dashboard = lazy(() => import('./pages/Dashboard'))
+const DashboardNext = lazy(() => import('./pages/DashboardNext'))
 const GapScreener = lazy(() => import('./pages/GapScreener'))
 const MAScreener = lazy(() => import('./pages/MAScreener'))
 const MomentumPullback = lazy(() => import('./pages/MomentumPullback'))
@@ -49,7 +49,8 @@ function PortalRoutes({ realtimeOnly }: { realtimeOnly: boolean }) {
   if (realtimeOnly) return (
     <Suspense fallback={<RouteFallback />}>
       <Routes>
-        <Route path="/" element={<Dashboard />} />
+        <Route path="/" element={<DashboardNext />} />
+        <Route path="/dashboard-next" element={<Navigate to="/" replace />} />
         <Route path="/overview" element={<TickersOverview />} />
         <Route path="/sector-intelligence" element={<SectorIntelligence />} />
         <Route path="/market-conditions" element={<MarketConditionsPage />} />
@@ -85,7 +86,8 @@ function PortalRoutes({ realtimeOnly }: { realtimeOnly: boolean }) {
   return (
     <Suspense fallback={<RouteFallback />}>
       <Routes>
-        <Route path="/" element={<Dashboard />} />
+        <Route path="/" element={<DashboardNext />} />
+        <Route path="/dashboard-next" element={<Navigate to="/" replace />} />
         <Route path="/gaps" element={<GapScreener />} />
         <Route path="/ma-crossover" element={<MAScreener />} />
         <Route path="/momentum-pullback" element={<MomentumPullback />} />

@@ -1749,6 +1749,49 @@ def produce_realtime_pattern_watch_publication(
     )
 
 
+# Nov 24 (user): Sector Intelligence showed only the one-session column; its 5 / 10 / 21 / 63-session rotation, the
+# leaders / laggards horizons and the 5 / 20-session returns had no source in the stored summary.
+# REALTIME_V2_SUMMARY_PERIOD_RETURNS (unset, blank or OFF = the summary rows as they were, byte for byte; ON adds one
+# key, `period_returns`, to every overview row). Read per summary; anything else raises.
+SUMMARY_PERIOD_RETURNS_SWITCH = "REALTIME_V2_SUMMARY_PERIOD_RETURNS"
+SUMMARY_PERIOD_RETURN_SESSIONS = (2, 3, 5, 10, 20, 21, 63)
+
+
+def summary_period_returns_enabled(environ=None) -> bool:
+    import os
+
+    raw = (os.environ if environ is None else environ).get(SUMMARY_PERIOD_RETURNS_SWITCH)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "ON"):
+        raise ValueError(f"{SUMMARY_PERIOD_RETURNS_SWITCH} must be OFF or ON, not {raw!r}")
+    return value == "ON"
+
+
+def summary_period_returns(chart, *, running=False, change_percent=None):
+    """Per horizon n, the percent return over the last n sessions, the newest being the row's own session (the one
+    chg_pct is for), on the chart's adjusted basis: the two closes the canonical sector research compares.
+
+    At a close the 1d chart ends with that session: close[-1] over close[-1 - n]. While the session runs
+    (`running`), the chart still ends with the session before it and chg_pct is the live move from that close, so
+    the n-session return is that move chained onto the n - 1 completed sessions before it:
+    (1 + chg_pct) x close[-1] / close[-n] - 1. None when the chart is too short for the horizon (a recent listing),
+    the base close is not positive, or a running session has no chg_pct."""
+    result = {}
+    for sessions in SUMMARY_PERIOD_RETURN_SESSIONS:
+        value = None
+        if running:
+            if change_percent is not None and len(chart) >= sessions:
+                base = float(chart[-sessions]["close"])
+                if base > 0:
+                    value = ((1 + float(change_percent) / 100) * float(chart[-1]["close"]) / base - 1) * 100
+        elif len(chart) > sessions:
+            base = float(chart[-1 - sessions]["close"])
+            if base > 0:
+                value = (float(chart[-1]["close"]) / base - 1) * 100
+        result[str(sessions)] = None if value is None else round(value, 4) + 0.0
+    return result
+
+
 def _without_negative_zero(row):
     # jsonb has no negative zero, so a stored -0.0 would read back as 0.0 and fail its payload checksum.
     return {key: value + 0.0 if isinstance(value, float) else value for key, value in row.items()}
@@ -1790,6 +1833,7 @@ def produce_realtime_ticker_workspace_summary(
         raise ValueError("Ticker Workspace summary requires unique snapshots of the cycle's members")
     overview, setup_rows = [], []
     references, workspaces = [], []
+    period_returns = summary_period_returns_enabled()
     for snapshot in snapshots:
         _check_cancelled(should_stop)
         payload = snapshot.payload
@@ -1821,6 +1865,11 @@ def produce_realtime_ticker_workspace_summary(
             wsma_200=round(wsma200, 4) if wsma200 is not None else None,
             dist_200w=round((close / wsma200 - 1) * 100, 2) if wsma200 else None,
         )))
+        if period_returns:
+            # The session is running when the quote is dated after the 1d chart's last session.
+            overview[-1]["period_returns"] = summary_period_returns(
+                chart, running=str(quote["trade_date"]) > str(payload["chart_market_times"]["1d"])[:10],
+                change_percent=quote.get("change_percent"))
         setup_rows.append(setup_summary_row({"ticker": payload["ticker"], "payload": setup}))
         references.append(snapshot.source_manifest["reference"])
         workspaces.append(dict(

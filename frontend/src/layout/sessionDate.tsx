@@ -35,7 +35,8 @@ type SessionDateStore = {
 
 /**
  * Closing pages list closed sessions, so during a session they open on the last close.
- * The ticker page and All Tickers show today's prices, so they also list the running session, as the newest.
+ * The ticker page, All Tickers and Pattern Watch show today's prices, so they also list the running session, as the
+ * newest.
  */
 export function listedSessions(
   data: { sessions?: string[]; current_session?: string | null; current_is_session_close?: boolean } | undefined,
@@ -78,7 +79,9 @@ export function SessionDateProvider({ children, enabled = true }: { children: Re
     enabled,
   })
 
-  const followsRunningSession = isTicker || isAllTickers
+  // Nov 23 (user): Pattern Watch also lists the running session: its latest window shows the 30m / hourly analyses of
+  // the day and today's price beside the daily, weekly and monthly ones (measured on the last close).
+  const followsRunningSession = isTicker || isAllTickers || isPattern
   const sessions = useMemo(() => listedSessions(data, followsRunningSession), [data, followsRunningSession])
   const runningSession = followsRunningSession && data?.current_is_session_close === false ? data.current_session ?? null : null
 

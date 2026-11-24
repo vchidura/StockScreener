@@ -8,6 +8,7 @@ import { usePublishPageContext } from '../layout/pageContext'
 import { ColumnPicker, useColumnPreferences, type ColumnSpec } from '../layout/PageChrome'
 import { patternTickerPath } from './patternWatchNavigation'
 import { useSessionDate } from '../layout/sessionDate'
+import { analyzedAsOf, liveDistance, matchesWatchFilter, patternRows, priceCell, readsRunningSession, watchView } from './patternWatchLive'
 
 /** Secondary geometry detail starts hidden so the 15-column table fits a laptop screen. */
 const PATTERN_COLUMNS: ColumnSpec[] = [
@@ -24,11 +25,12 @@ const PATTERN_COLUMNS: ColumnSpec[] = [
   { key: 'contraction', label: 'Contraction', hiddenByDefault: true },
   { key: 'apex', label: 'Apex', hiddenByDefault: true },
   { key: 'age', label: 'Age' },
-  { key: 'close', label: 'Analyzed close' },
+  { key: 'watch', label: 'Status' },
+  { key: 'close', label: 'Price' },
   { key: 'open', label: 'Open chart', locked: true },
 ]
 
-const LEFT_ALIGNED = new Set(['ticker', 'sector', 'pattern', 'frame', 'bias', 'readiness', 'read', 'channel', 'geometry'])
+const LEFT_ALIGNED = new Set(['ticker', 'sector', 'pattern', 'frame', 'bias', 'readiness', 'read', 'channel', 'geometry', 'watch'])
 
 const colors = {
   ink: 'var(--tm-ink)', muted: 'var(--tm-muted)', line: 'var(--tm-line)', panel: 'var(--tm-surface)',
@@ -61,6 +63,14 @@ const patternLabels: Record<FormingChartPattern['type'], string> = {
   INVERSE_HEAD_AND_SHOULDERS: 'Inverse head and shoulders',
   TRIPLE_TOP: 'Triple top',
   TRIPLE_BOTTOM: 'Triple bottom',
+}
+
+const watchTone: Record<string, { color: string; background: string }> = {
+  FORMING: { color: colors.muted, background: colors.canvas },
+  BREAKOUT_UP: { color: colors.green, background: colors.greenSoft },
+  BREAKDOWN: { color: colors.red, background: colors.redSoft },
+  INVALIDATED: { color: colors.amber, background: colors.amberSoft },
+  EXPIRED: { color: colors.muted, background: colors.canvas },
 }
 
 const biasTone = (bias: FormingChartPattern['bias']) => (
@@ -124,8 +134,11 @@ export default function PatternWatch() {
   const navigate = useNavigate()
   const [urlParams] = useSearchParams()
   const realtimeOnly = import.meta.env.VITE_REALTIME_ONLY === 'true'
-  const { date: sessionDate, loading: sessionLoading, error: sessionError } = useSessionDate()
+  const { date: sessionDate, loading: sessionLoading, error: sessionError, runningSession } = useSessionDate()
   const awaitingSession = realtimeOnly && !sessionDate
+  // Nov 23 (user): today, while its session runs, reads the latest window (the 30m / hourly analyses of the day and the
+  // price at the cutoff beside the daily, weekly and monthly patterns); a past date reads that saved close.
+  const readingLive = readsRunningSession(realtimeOnly, runningSession, sessionDate)
   const queryClient = useQueryClient()
   const linkedTicker = /^[A-Z][A-Z0-9.\-]{0,9}$/.test((urlParams.get('ticker') || '').toUpperCase())
     ? (urlParams.get('ticker') || '').toUpperCase()
@@ -141,6 +154,8 @@ export default function PatternWatch() {
   const [readinessFilter, setReadinessFilter] = useState('all')
   const [channelFilter, setChannelFilter] = useState('all')
   const [sector, setSector] = useState('all')
+  const [watchFilter, setWatchFilter] = useState('all')
+  const [useFormingBar, setUseFormingBar] = useState(false)
   const [search, setSearch] = useState(linkedTicker)
   const normalizedSearch = search.trim().toUpperCase()
 
@@ -156,19 +171,26 @@ export default function PatternWatch() {
 
   const loadPatterns = async (refresh = false) => {
     if (tickerOnly) {
-      if (!realtimeOnly) return scanTickerChartPatterns(selectedTicker, refresh)
+      if (!realtimeOnly || readingLive) return scanTickerChartPatterns(selectedTicker, refresh)
       const { publication } = await getTickerWorkspacePublication(selectedTicker, undefined, sessionDate, true)
       return scanTickerChartPatterns(selectedTicker, refresh, publication.snapshot_id, true)
     }
+    if (realtimeOnly && readingLive) return scanChartPatterns(interval, refresh)
     return realtimeOnly ? scanChartPatterns(interval, refresh, undefined, true, sessionDate) : scanChartPatterns(interval, refresh)
   }
-  const queryKey = ['chart-patterns', 'scan', interval, selectedTicker, ...(realtimeOnly ? ['session_close', sessionDate] : [])]
+  const queryKey = ['chart-patterns', 'scan', interval, selectedTicker,
+    ...(realtimeOnly ? readingLive ? ['live', sessionDate] : ['session_close', sessionDate] : [])]
   const patterns = useQuery({
     queryKey,
     queryFn: () => loadPatterns(),
     enabled: !awaitingTicker && !awaitingSession && !retiredInterval,
-    staleTime: interval === '1d' || interval === '1wk' || interval === '1mo' ? 300_000 : 60_000,
+    staleTime: readingLive ? 60_000 : interval === '1d' || interval === '1wk' || interval === '1mo' ? 300_000 : 60_000,
+    // A window publishes every 5 minutes; while the session runs the page follows it.
+    refetchInterval: readingLive ? 60_000 : false,
   })
+  const formingAvailable = !!patterns.data?.forming_bar_view
+  const showFormingBar = useFormingBar && formingAvailable
+  const hasWatch = (patterns.data?.results ?? []).some(row => row.watch) || (patterns.data?.held_results?.length ?? 0) > 0
 
   const sectors = useMemo(() => (
     [...new Set((patterns.data?.results ?? [])
@@ -176,7 +198,7 @@ export default function PatternWatch() {
       .map(row => row.sector).filter((value): value is string => !!value))]
       .sort((a, b) => a.localeCompare(b))
   ), [interval, patterns.data])
-  const rows = (retiredInterval ? [] : patterns.data?.results ?? []).filter(row => {
+  const rows = (retiredInterval ? [] : patternRows(patterns.data, showFormingBar)).filter(row => {
     if (!supportsPatternInterval(row.interval)) return false
     const term = search.trim().toUpperCase()
     const channel = row.channel ?? null
@@ -194,6 +216,7 @@ export default function PatternWatch() {
       && (readinessFilter === 'all' || row.pattern.readiness === readinessFilter)
       && matchesChannel
       && (sector === 'all' || (sector === 'unclassified' ? !row.sector : row.sector === sector))
+      && matchesWatchFilter(row, watchFilter)
   })
   const visibleTickers = new Set(rows.map(row => row.ticker)).size
   const columns = useColumnPreferences('pattern-watch', PATTERN_COLUMNS)
@@ -223,7 +246,11 @@ export default function PatternWatch() {
     if (publication && !workspace) throw new Error('Pattern Watch member workspace is missing from the publication')
     const query = new URLSearchParams(urlParams)
     if (publication) query.set('cohort_id', publication.cohort_id)
-    if (realtimeOnly && sessionDate) {
+    if (realtimeOnly && readingLive) {
+      // Today's chart: the ticker page follows the running session and draws today's developing bar.
+      query.delete('session_date')
+      query.delete('snapshot_id')
+    } else if (realtimeOnly && sessionDate) {
       query.set('session_date', sessionDate)
       query.delete('snapshot_id')
     }
@@ -261,7 +288,7 @@ export default function PatternWatch() {
               </button>
             )}
           </div>
-          <select aria-label="Pattern interval" value={interval} onChange={event => { setInterval(event.target.value); setPatternType('all'); setReadinessFilter('all'); setChannelFilter('all'); setSector('all') }} style={control}>
+          <select aria-label="Pattern interval" value={interval} onChange={event => { setInterval(event.target.value); setPatternType('all'); setReadinessFilter('all'); setChannelFilter('all'); setSector('all'); setWatchFilter('all'); setUseFormingBar(false) }} style={control}>
             {retiredInterval && <option value={interval}>{interval} patterns retired</option>}
             {Object.entries(intervalLabels).map(([value, label]) => (
               <option key={value} value={value} disabled={tickerOnlyIntervals.has(value) && !exactTicker}>
@@ -295,6 +322,25 @@ export default function PatternWatch() {
             {sectors.map(value => <option key={value} value={value}>{value}</option>)}
             <option value="unclassified">Unclassified / ETF</option>
           </select>
+          {hasWatch && (
+            <select aria-label="Pattern status" value={watchFilter} onChange={event => setWatchFilter(event.target.value)} style={control}>
+              <option value="all">All statuses</option>
+              <option value="detected">Detected now</option>
+              <option value="held">Held (no longer detected)</option>
+              <option value="FORMING">Forming</option>
+              <option value="BREAKOUT_UP">Broke out</option>
+              <option value="BREAKDOWN">Broke down</option>
+              <option value="INVALIDATED">Invalidated</option>
+              <option value="EXPIRED">Expired</option>
+            </select>
+          )}
+          {formingAvailable && (
+            <select aria-label="Pattern bars" value={showFormingBar ? 'forming' : 'completed'} onChange={event => setUseFormingBar(event.target.value === 'forming')} style={control}
+              title="Completed bars: measured on the last close. With today's bar: the same frame measured with today's developing bar (research view).">
+              <option value="completed">Completed bars</option>
+              <option value="forming">With today's developing bar</option>
+            </select>
+          )}
           <button type="button" onClick={refresh} disabled={patterns.isFetching || awaitingTicker || awaitingSession || retiredInterval} title="Refresh forming patterns" style={{ ...control, display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', color: colors.blue }}>
             <RefreshCw size={14} aria-hidden="true" />
             {patterns.isFetching ? realtimeOnly ? 'Reading…' : 'Measuring…' : 'Refresh'}
@@ -317,6 +363,8 @@ export default function PatternWatch() {
           {interval === 'all'
             ? `Cross-frame · ${crossFrameRead(patterns.data?.cross_frame)} Rows remain ordered by readiness; react only after a completed boundary break.`
             : 'Ordered by readiness: At edge → Near edge → Forming, then geometry quality, boundary distance, and touches. React only after a completed close confirms the boundary break.'}
+          {readingLive && ' Live session: 30m and hourly patterns update each window; daily, weekly and monthly patterns are measured on completed bars (as of the last close) and compared with the price at the window cutoff.'}
+          {showFormingBar && " Showing the frame measured with today's developing bar: research only, it changes through the day."}
         </div>
 
         <div className="tm-fit" style={{ maxHeight: 690, overflowY: 'auto' }}>
@@ -348,7 +396,7 @@ export default function PatternWatch() {
                 const channel = row.channel ?? null
                 const channelContext = channelView(pattern, channel)
                 return (
-                  <tr key={`${row.ticker}-${row.interval}-${pattern.type}-${pattern.start_time}`} style={{ borderBottom: `1px solid ${colors.line}` }}>
+                  <tr key={`${row.ticker}-${row.interval}-${pattern.type}-${pattern.start_time}-${row.watch?.detected === false ? 'held' : 'now'}`} style={{ borderBottom: `1px solid ${colors.line}`, opacity: row.watch?.detected === false ? 0.82 : 1 }}>
                     {show('ticker') && <td style={{ padding: '8px 9px' }}>
                       <Link
                         to={patternUrl(row.ticker, pattern, row.interval, channel)}
@@ -360,7 +408,11 @@ export default function PatternWatch() {
                     </td>}
                     {show('sector') && <td style={{ padding: '8px 9px', color: colors.muted, maxWidth: 180 }}>{row.sector ?? 'Unclassified / ETF'}</td>}
                     {show('pattern') && <td style={{ padding: '8px 9px', fontWeight: 700 }}>{pattern.name}</td>}
-                    {show('frame') && <td style={{ padding: '8px 9px', color: colors.blue, fontWeight: 700, whiteSpace: 'nowrap' }}>{intervalLabels[row.interval] ?? row.interval}</td>}
+                    {show('frame') && <td style={{ padding: '8px 9px', color: colors.blue, fontWeight: 700, whiteSpace: 'nowrap' }}>
+                      {intervalLabels[row.interval] ?? row.interval}
+                      {analyzedAsOf(row) && <div style={{ color: colors.muted, fontSize: 10.5, fontWeight: 400 }}>{analyzedAsOf(row)}</div>}
+                      {row.analysis === 'FORMING_BAR' && <div style={{ color: colors.amber, fontSize: 10.5, fontWeight: 400 }}>with today's bar</div>}
+                    </td>}
                     {show('bias') && <td style={{ padding: '8px 9px', color: biasTone(pattern.bias), fontWeight: 700 }}>{pattern.bias.toLowerCase()}</td>}
                     {show('readiness') && <td style={{ padding: '8px 9px', minWidth: 175 }}>
                       <span style={{ padding: '2px 5px', borderRadius: 4, color: readiness.color, background: readiness.background, fontWeight: 700 }}>
@@ -369,6 +421,7 @@ export default function PatternWatch() {
                       <div style={{ color: colors.muted, fontSize: 10.5, marginTop: 3 }}>
                         {pattern.edge_distance_atr?.toFixed(2) ?? '—'} ATR ({edgePercent(pattern.edge_distance_pct)}) to {pattern.boundary_role ?? 'boundary'} {money(pattern.boundary_price)}
                       </div>
+                      {liveDistance(row) && <div style={{ color: colors.ink, fontSize: 10.5, marginTop: 2 }}>{liveDistance(row)}</div>}
                     </td>}
                     {show('read') && <td style={{ padding: '8px 9px', minWidth: 235, lineHeight: 1.35 }}>
                       <div>{read.watch}</div>
@@ -393,7 +446,28 @@ export default function PatternWatch() {
                     {show('contraction') && <td style={{ padding: '8px 9px', textAlign: 'right' }}>{numberOrDash(pattern.contraction_pct, '%')}</td>}
                     {show('apex') && <td style={{ padding: '8px 9px', textAlign: 'right' }}>{numberOrDash(pattern.apex_bars_ahead, ' bars')}</td>}
                     {show('age') && <td style={{ padding: '8px 9px', textAlign: 'right' }}>{pattern.formation_bars} bars</td>}
-                    {show('close') && <td style={{ padding: '8px 9px', textAlign: 'right', fontWeight: 700 }}>{money(row.last_close)}</td>}
+                    {show('watch') && <td style={{ padding: '8px 9px', minWidth: 150, lineHeight: 1.35 }}>
+                      {(() => {
+                        const view = watchView(row)
+                        if (!view) return <span style={{ color: colors.muted }}>—</span>
+                        const tone = watchTone[view.status] ?? watchTone.FORMING
+                        return (
+                          <>
+                            <span style={{ padding: '2px 5px', borderRadius: 4, color: tone.color, background: tone.background, fontWeight: 700 }}>{view.label}</span>
+                            {view.detail && <div style={{ color: colors.muted, fontSize: 10.5, marginTop: 3 }}>{view.detail}</div>}
+                          </>
+                        )
+                      })()}
+                    </td>}
+                    {show('close') && (() => {
+                      const price = priceCell(row)
+                      return (
+                        <td title={price.title} style={{ padding: '8px 9px', textAlign: 'right', whiteSpace: 'nowrap', lineHeight: 1.35 }}>
+                          <div style={{ color: price.now ? colors.muted : colors.ink, fontWeight: price.now ? 400 : 700, fontSize: price.now ? 11 : 12 }}>{price.analyzed}</div>
+                          {price.now && <div style={{ fontWeight: 700 }}>{price.now}</div>}
+                        </td>
+                      )
+                    })()}
                     {show('open') && <td style={{ padding: '8px 9px', textAlign: 'right' }}>
                       <button type="button" onClick={() => openPattern(row.ticker, pattern, row.interval, channel)} title={`Open ${row.ticker} ${pattern.name} chart`} aria-label={`Open ${row.ticker} ${pattern.name} chart`} style={{ border: 0, background: 'transparent', color: colors.blue, cursor: 'pointer', display: 'inline-grid', placeItems: 'center' }}>
                         <ExternalLink size={16} aria-hidden="true" />

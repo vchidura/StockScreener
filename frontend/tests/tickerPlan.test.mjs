@@ -86,11 +86,11 @@ test('invalid or neutral setups still cannot create a plan', () => {
 })
 
 test('current stock pages no longer request legacy discovery or cross-sectional ranks', () => {
-  for (const name of ['Dashboard.tsx', 'SectorIntelligence.tsx', 'TickerDetail.tsx']) {
+  for (const name of ['DashboardNext.tsx', 'SectorIntelligence.tsx', 'TickerDetail.tsx']) {
     const source = readFileSync(new URL(`../src/pages/${name}`, import.meta.url), 'utf8')
     assert.doesNotMatch(source, /getDiscoveryStates|getTickerDiscoveryState|getCrossSectionalSignals|getTickerCrossSectionalSignal|xsmom-1\.0|actionable LONG|actionable SHORT/)
   }
-  const dashboard = readFileSync(new URL('../src/pages/Dashboard.tsx', import.meta.url), 'utf8')
+  const dashboard = readFileSync(new URL('../src/pages/DashboardNext.tsx', import.meta.url), 'utf8')
   assert.doesNotMatch(dashboard, /Market Discovery|Validated Signal/)
 })
 

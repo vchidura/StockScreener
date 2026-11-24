@@ -247,3 +247,22 @@ def test_dividend_yield_is_zero_when_no_covered_cash_flow_precedes_expiry():
         risk_free_rate=0.04,
         cash_flows=(DividendCashFlow(date(2026, 10, 1), Decimal("0.25")),),
     ) == 0.0
+
+# Nov 24: the dividend receipt's accepted age is its own policy value (one day unless the coverage validity is set).
+@pytest.mark.parametrize("age,limit,accepted", [
+    (timedelta(hours=24), 86_400, True), (timedelta(hours=24, seconds=1), 86_400, False),
+    (timedelta(days=2), 86_400, False), (timedelta(days=2), 7 * 86_400, True),
+    (timedelta(days=7), 7 * 86_400, True), (timedelta(days=7, seconds=1), 7 * 86_400, False),
+])
+def test_dividend_receipt_age_is_judged_by_the_dividend_policy_alone(age, limit, accepted):
+    inputs = _candidate_inputs(
+        selected_at=OBSERVED_AT + age, dividend_received_at=OBSERVED_AT, dividend_maximum_age_seconds=limit,
+        maximum_age_seconds=86_400, treasury_freshness_policy=TREASURY_PRIOR_SESSION_PUBLICATION_POLICY,
+        valuation_date=(OBSERVED_AT + age).date(), expected_rate_date=date(2026, 9, 10),
+        dividend_coverage_start=date(2026, 9, 11), dividend_coverage_end=date(2026, 11, 10))
+    inputs["valuation_date"] = date(2026, 9, 11)
+    if accepted:
+        assert prepare_expiration_valuation_candidate(**inputs).dividend_yield > 0
+    else:
+        with pytest.raises(ValueError, match="stale or future"):
+            prepare_expiration_valuation_candidate(**inputs)

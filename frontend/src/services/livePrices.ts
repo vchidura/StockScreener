@@ -4,6 +4,8 @@ import {
   getAllTickersClosingSessions,
   getChartData,
   getLatestQuote,
+  getLatestQuotesBatch,
+  getSessionBarsBatch,
   type ChartDataPoint,
   type LatestQuote,
   type TickerOverviewRow,
@@ -144,12 +146,33 @@ const settled = async <T,>(tickers: string[], read: (ticker: string) => Promise<
   }))
 }
 
+/**
+ * Nov 24: one read for every member instead of one per ticker (a page of 100 names sent 100 quote reads a minute).
+ * An API without the batch route answers null once; from then on, and for a ticker the batch does not hold, the
+ * per-ticker read is used. A failed batch read (busy, offline) is an error like any other: it is retried, never
+ * replaced by a fan-out.
+ */
+let batchReads = true
+export const picked = <T,>(tickers: string[], all: Record<string, T>) =>
+  new Map(tickers.flatMap(ticker => (Object.prototype.hasOwnProperty.call(all, ticker) ? [[ticker, all[ticker]] as const] : [])))
+
+export async function batched<T>(
+  tickers: string[], batch: () => Promise<Record<string, T> | null>, read: (ticker: string) => Promise<T>,
+): Promise<Map<string, T>> {
+  if (batchReads) {
+    const all = await batch()
+    if (all !== null) return picked(tickers, all)
+    batchReads = false
+  }
+  return settled(tickers, read)
+}
+
 export function useLivePrices(tickers: string[], session: string | null) {
   const scope = tickers.join(',')
   const active = session !== null && tickers.length > 0
   const { data: quotes } = useQuery({
     queryKey: ['live-quotes', session, scope],
-    queryFn: () => settled(tickers, ticker => getLatestQuote(ticker)),
+    queryFn: () => batched(tickers, getLatestQuotesBatch, ticker => getLatestQuote(ticker)),
     enabled: active,
     refetchInterval: QUOTE_POLL_MS,
     placeholderData: previous => previous,
@@ -161,7 +184,7 @@ export function useLivePrices(tickers: string[], session: string | null) {
   }, [quotes, session])
   const { data: bars } = useQuery({
     queryKey: ['live-bars', session, scope, asOf],
-    queryFn: () => settled(tickers, ticker => getChartData(ticker, '1d', '5m')),
+    queryFn: () => batched(tickers, getSessionBarsBatch, ticker => getChartData(ticker, '1d', '5m')),
     enabled: active && asOf !== null,
     staleTime: Infinity,
     placeholderData: previous => previous,

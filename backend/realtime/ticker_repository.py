@@ -732,6 +732,36 @@ def _latest_closing_session(sessions):
     return available[-1] if available else None
 
 
+QUOTE_BY_INSTRUMENT_SWITCH = "REALTIME_V2_API_QUOTE_BY_INSTRUMENT"
+
+# The stored-quote read of `_store_quote` with two more conditions that select the same rows: the instruments that
+# ever carried the ticker (index idx_rt_bar_revision_key_end) and observations from the session's own day (partition
+# pruning; a session's bars are observed on that day). The ticker and session filters stay, so a reused symbol
+# cannot bring another security's bars.
+STORE_QUOTE_BY_INSTRUMENT_SQL = (
+    "SELECT close_price, bar_end FROM rt.bar_revisions "
+    "WHERE instrument_id IN (SELECT i.instrument_id FROM ref.security_revisions s "
+    "JOIN rt.instruments i ON i.security_id=s.security_id WHERE s.ticker=%s) "
+    "AND ticker=%s AND provider_tier='MASSIVE_ADVANCED' AND interval='5m' "
+    "AND adjustment_basis='RAW_UNADJUSTED' AND session_scope='RTH' AND is_final "
+    "AND session_date=%s AND bar_end<=%s AND observed_at<=%s "
+    "AND observed_at>=(%s::date)::timestamp AT TIME ZONE 'UTC' "
+    "ORDER BY bar_end DESC, observed_at DESC LIMIT 1"
+)
+
+
+def quote_by_instrument_enabled(environ=None) -> bool:
+    """`REALTIME_V2_API_QUOTE_BY_INSTRUMENT`: unset, blank or OFF keeps the stored-quote query as it was; ON reads the
+    same rows through the instrument index. Anything else raises."""
+    import os
+
+    raw = (os.environ if environ is None else environ).get(QUOTE_BY_INSTRUMENT_SWITCH)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "ON"):
+        raise ValueError(f"{QUOTE_BY_INSTRUMENT_SWITCH} must be OFF or ON, not {raw!r}")
+    return value == "ON"
+
+
 class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
     def __init__(self, cursor_factory, *, transaction_configured=False):
         super().__init__(cursor_factory, transaction_configured=transaction_configured)
@@ -739,6 +769,8 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
         self._snapshot_cache = BoundedCache(TICKER_SNAPSHOT_CACHE_SIZE)
         self._chart_cache = BoundedCache(TICKER_CHART_CACHE_SIZE)
         self._snapshot_load_locks = {}
+        # Nov 24 (serving S1): REALTIME_V2_API_QUOTE_BY_INSTRUMENT, read once; an invalid value refuses the start.
+        self._quote_by_instrument = quote_by_instrument_enabled()
 
     def _load_lock(self, key):
         with self._cache_guard:
@@ -782,6 +814,37 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 source["ticker"], interval, source["snapshot_id"],
             )
             return points
+
+    def cohort_chart_series(self, *, available_by, cohort_id, snapshot_ids, lookbacks):
+        """Nov 24 (user, Market Conditions): the stored chart bars of many members in one transaction - each member's
+        instrument from its workspace snapshot's reference (no payload is read), then one head read per interval for
+        all of them (`load_bar_range_cursor`). `lookbacks` maps a chart interval to how far back to read. Returns
+        interval -> ticker -> chart points; a member with no bars in the range is absent."""
+        from .equity_bar_repository import load_bar_range_cursor
+        from .ticker_references import chart_basis
+
+        cutoff = _utc(available_by, "available_by")
+        if cohort_id is None:
+            raise ValueError("Cohort chart series require an explicit cohort")
+        result = {interval: {} for interval in lookbacks}
+        with self._cursor() as cursor:
+            self._begin(cursor)
+            cursor.execute(
+                "SELECT snapshot.snapshot_key AS ticker, snapshot.source_manifest->'reference' AS reference "
+                "FROM " + SNAPSHOT_RELATION + " "
+                "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_id=ANY(%s::uuid[])",
+                (str(cohort_id), TICKER_WORKSPACE_VERSION, [str(value) for value in snapshot_ids]),
+            )
+            members = {int(row["reference"]["instrument_id"]): row["ticker"] for row in cursor.fetchall()}
+            for interval, lookback in lookbacks.items():
+                loaded = load_bar_range_cursor(
+                    cursor, instrument_ids=tuple(members), interval=interval, basis=chart_basis(interval),
+                    start=cutoff - lookback, end=cutoff,
+                )
+                for instrument_id, bars in loaded.items():
+                    if bars:
+                        result[interval][members[instrument_id]] = chart_points(bars)
+        return result
 
     def _current_workspaces(self, cursor, cohort_id, cutoff):
         release = self._release(cursor, cohort_id)
@@ -1574,14 +1637,19 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             return None
         with self._cursor() as cursor:
             self._begin(cursor)
-            cursor.execute(
-                "SELECT close_price, bar_end FROM rt.bar_revisions "
-                "WHERE ticker=%s AND provider_tier='MASSIVE_ADVANCED' AND interval='5m' "
-                "AND adjustment_basis='RAW_UNADJUSTED' AND session_scope='RTH' AND is_final "
-                "AND session_date=%s AND bar_end<=%s AND observed_at<=%s "
-                "ORDER BY bar_end DESC, observed_at DESC LIMIT 1",
-                (ticker, running, cutoff, cutoff),
-            )
+            if self._quote_by_instrument:
+                # Same rows, found through the instrument index and the session's own partition: the ticker filter
+                # alone has no index and reads every partition (Nov 23: ~3 s of a read slot per quote).
+                cursor.execute(STORE_QUOTE_BY_INSTRUMENT_SQL, (ticker, ticker, running, cutoff, cutoff, running))
+            else:
+                cursor.execute(
+                    "SELECT close_price, bar_end FROM rt.bar_revisions "
+                    "WHERE ticker=%s AND provider_tier='MASSIVE_ADVANCED' AND interval='5m' "
+                    "AND adjustment_basis='RAW_UNADJUSTED' AND session_scope='RTH' AND is_final "
+                    "AND session_date=%s AND bar_end<=%s AND observed_at<=%s "
+                    "ORDER BY bar_end DESC, observed_at DESC LIMIT 1",
+                    (ticker, running, cutoff, cutoff),
+                )
             row = cursor.fetchone()
         if row is None:
             return None

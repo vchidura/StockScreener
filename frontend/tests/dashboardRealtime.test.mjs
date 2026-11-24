@@ -4,17 +4,7 @@ import test from 'node:test'
 import ts from 'typescript'
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
-const dashboard = read('../src/pages/Dashboard.tsx')
-
-test('during a session the Dashboard shows today\'s prices, and labels what stays on the last close', () => {
-  assert.match(dashboard, /const liveSession = realtimeOnly && publication\?\.session === runningSession \? runningSession : null/)
-  assert.match(dashboard, /withLiveOverview\(row, live\.prices\.get\(row\.ticker\), liveSession\)/)
-  assert.match(dashboard, /label: 'Prices', value: formatLiveTime\(live\.asOf\)/)
-  // A part-day volume has no relative volume, so this panel keeps yesterday's rows and says so.
-  assert.match(dashboard, /\[\.\.\.storedOverview\]\.filter\(r => \(r\.rel_vol \?\? 0\) >= 2/)
-  assert.match(dashboard, /RelVol ≥ 2x\{liveSession \? ' · last close' : ''\}/)
-  assert.match(dashboard, /Market: \{marketRegime\.regime\}\{liveSession \? ' \(last close\)' : ''\}/)
-})
+const dashboard = read('../src/pages/DashboardNext.tsx')
 
 test('the Gaps page opens on a tab with rows, once, and leaves a later choice alone', () => {
   const gaps = read('../src/pages/GapScreener.tsx')
@@ -22,25 +12,20 @@ test('the Gaps page opens on a tab with rows, once, and leaves a later choice al
   assert.match(gaps, /TABS\.find\(tab => tab\.key !== 'fvg' && allTickerAssignments\[tab\.key\]\.length > 0\)/)
 })
 
-test('both modes retain the original Dashboard, with explicit unavailable navigation and cohort scope', () => {
+test('both modes serve the Dashboard at the root, with one menu entry and the preview address redirected', () => {
   const app = read('../src/App.tsx')
-  assert.equal(app.match(/path="\/" element=\{<Dashboard \/>\}/g)?.length, 2)
-  assert.match(read('../src/layout/navigation.ts'), /label: 'Dashboard'/)
+  assert.equal(app.match(/path="\/" element=\{<DashboardNext \/>\}/g)?.length, 2)
+  assert.equal(app.match(/path="\/dashboard-next" element=\{<Navigate to="\/" replace \/>\}/g)?.length, 2)
+  assert.doesNotMatch(app, /pages\/Dashboard'/)
+  const navigation = read('../src/layout/navigation.ts')
+  assert.equal(navigation.match(/label: 'Dashboard/g)?.length, 1)
+  assert.match(navigation, /to: '\/', label: 'Dashboard', icon: LayoutDashboard, end: true/)
   assert.match(read('../src/layout/AppShell.tsx'), /NAV_GROUPS\.map/)
-  for (const section of ['Top Movers', 'Top Gainers', 'Top Losers', 'Unusual Volume', 'Scanner Agreement', 'Fib Sentiment', 'Near Key Levels']) {
+  for (const section of ['Stock alerts · latest run', 'Option alerts · latest run', 'Movers', 'Setups at an edge', 'Options positioning']) {
     assert.ok(dashboard.includes(section), section)
   }
-  assert.match(dashboard, /<MomentumRanks snapshotId=\{publication\?\.snapshot_id\} \/>/)
-  assert.match(dashboard, /Selected Cohort Breadth/)
-  assert.doesNotMatch(dashboard, /disabled=\{realtimeOnly && !publication\}/)
-  assert.match(dashboard, /onClick=\{\(\) => navigate\(publicationPath\(s\.path, publication\?\.snapshot_id\)\)\}/)
-  assert.match(dashboard, /publicationPath\('\/overview', publication\?\.snapshot_id\)/)
-  assert.doesNotMatch(dashboard, /getMarketConditions|getSectorIntelligence|getRealtime/)
+  assert.doesNotMatch(dashboard, /getMarketConditions|getSectorIntelligence|getRealtime|scanAll/)
   assert.match(dashboard, /role="alert"/)
-  assert.match(dashboard, /publication\.generated_at/)
-  assert.match(dashboard, /publication\.read_at/)
-  assert.match(dashboard, /scanTime: realtimeOnly \? combined.scan_datetime/)
-  assert.match(dashboard, /minmax\(min\(100%, 300px\), 1fr\)/)
 })
 
 test('portal render failures keep the shell available and reset on navigation', () => {
@@ -107,14 +92,7 @@ test('all actual Dashboard requests preserve canonical contracts and pin realtim
   }
 })
 
-test('Dashboard dependencies use one immutable publication and failures never become fabricated no-match results', () => {
-  assert.match(dashboard, /usePublicationQuery\('dashboard-publication'/)
-  assert.match(dashboard, /getTickersOverview\(undefined, false, publication\.snapshot_id\)/)
-  assert.match(dashboard, /scanAll\(undefined, undefined, refresh, snapshotId\)/)
-  assert.match(dashboard, /requireMatchingPublication\(scan\.publication, publication\)/)
-  assert.match(dashboard, /setScanError\(err instanceof Error/)
-  assert.match(dashboard, /retry: realtimeOnly \? false : undefined/)
-  assert.match(dashboard, /Volume publication unavailable/)
+test('equity context panels read one pinned publication and name what is unavailable', () => {
   const context = read('../src/pages/EquityContextPanels.tsx')
   assert.match(context, /queryKey: snapshotId \? \['stock-context', snapshotId\]/)
   assert.match(context, /getStockContext\(undefined, snapshotId\)/)

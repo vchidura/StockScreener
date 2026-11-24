@@ -50,6 +50,7 @@ from .contracts import canonical_json, canonical_sha256
 from .database_access_v2 import APP_ROLE, V2ConnectionProvider
 from .equity_history import equity_history_coordinates, load_equity_history_cursor
 from .reference_repository import load_dividend_reference_cursor
+from .dividend_reference import dividend_coverage_validity
 from .advanced_options_window_snapshot import snapshot_then_write, window_input_snapshot_enabled  # G102 R93
 
 
@@ -58,6 +59,14 @@ _RETRYABLE_POSTGRES_SQLSTATES = frozenset({"40001", "40P01"})
 _TREASURY_SOURCE = "us_treasury_par_yield_v1"
 _TREASURY_FRESHNESS_POLICY = TREASURY_PRIOR_SESSION_PUBLICATION_POLICY
 _DIVIDEND_MAXIMUM_AGE_SECONDS = 86_400
+
+
+def _dividend_maximum_age_seconds() -> int:
+    """Nov 24: the one dividend freshness policy. The age valuation accepts for a dividend receipt is the validity the
+    coverage reader uses (REALTIME_V2_DIVIDEND_COVERAGE_VALIDITY_DAYS; unset = one day = 86,400 s as before), so a
+    receipt that reads AVAILABLE is never refused by valuation as stale. The value is part of the reference plan's
+    identity, so a replay of an earlier plan keeps the policy it was made under. Treasury freshness is separate."""
+    return int(dividend_coverage_validity().total_seconds())
 _OI_SOURCE = "massive"
 _OI_DATE_BASIS = "PROVIDER_CHAIN_SNAPSHOT_PRIOR_SESSION"
 
@@ -416,8 +425,10 @@ def build_advanced_options_reference_producer_plan(
     model_version: str,
     history_source_cohort_id: UUID | None = None,
     treasury_freshness_policy: str = _TREASURY_FRESHNESS_POLICY,
-    dividend_maximum_age_seconds: int = _DIVIDEND_MAXIMUM_AGE_SECONDS,
+    dividend_maximum_age_seconds: int | None = None,
 ) -> AdvancedOptionsReferenceProducerPlan:
+    if dividend_maximum_age_seconds is None:
+        dividend_maximum_age_seconds = _dividend_maximum_age_seconds()
     advanced_options_enrollment_plan_payload(enrollment)
     known = _utc(known_at, "known_at")
     valid = _utc(valid_until, "valid_until")
@@ -1484,7 +1495,9 @@ def _load_valuations(
                 expiration_date=expiration,
                 spot=spot,
                 selected_at=plan.known_at,
-                maximum_age_seconds=plan.dividend_maximum_age_seconds,
+                # The general receipt age stays one day (it bounds a Treasury receipt under the receipt-age policy);
+                # only the dividend receipt follows the dividend policy below.
+                maximum_age_seconds=min(plan.dividend_maximum_age_seconds, _DIVIDEND_MAXIMUM_AGE_SECONDS),
                 cash_flows=tuple(
                     row for row in flows if row.ex_date <= expiration
                 ),
@@ -1568,7 +1581,7 @@ def load_opening_reference_inputs_cursor(
         valid_until=valid_until,
         history_source_cohort_id=history_cohort_id,
         treasury_freshness_policy=_TREASURY_FRESHNESS_POLICY,
-        dividend_maximum_age_seconds=_DIVIDEND_MAXIMUM_AGE_SECONDS,
+        dividend_maximum_age_seconds=_dividend_maximum_age_seconds(),
         model_version=model_version,
     )
     evidence: list[AdvancedOptionsReferenceProducerEvidence] = []

@@ -10,6 +10,15 @@ def _return(row) -> float | None:
     return None if value is None else float(value) / 100
 
 
+def _period(row, sessions) -> float | None:
+    """The row's return over `sessions` sessions as a fraction: one session is chg_pct as before; the others come
+    from `period_returns` (published when REALTIME_V2_SUMMARY_PERIOD_RETURNS is ON), None when the row has none."""
+    if sessions == 1:
+        return _return(row)
+    value = (row.get("period_returns") or {}).get(str(sessions))
+    return None if value is None else float(value) / 100
+
+
 def _fact(value, publication, *, status="READY", reasons=()):
     return {
         "status": status,
@@ -41,8 +50,8 @@ def _prices(row):
         "ema50": None,
         "ema50_change10": None,
         "return1": change,
-        "return5": None,
-        "return20": None,
+        "return5": _period(row, 5),
+        "return20": _period(row, 20),
         "volume": row.get("volume"),
         "range252_low": row.get("low_52w"),
         "range252_high": row.get("high_52w"),
@@ -207,6 +216,24 @@ def retained_sector_intelligence(summary, leader_limit=5):
         ),
         reverse=True,
     )
+    # Horizons beyond one session exist only when the summary rows carry `period_returns`; without them every value
+    # below is None and the answer is what it was.
+    horizons = {}
+    for sessions in (5, 10, 21, 63):
+        aggregate = {}
+        for row in sectors:
+            values = [value for member in row["_members"] if (value := _period(member, sessions)) is not None]
+            if values:
+                aggregate[row["sector"]] = {
+                    "average_return": sum(values) / len(values),
+                    "positive_breadth": sum(value > 0 for value in values) / len(values),
+                    "tickers": len(values),
+                }
+        for position, sector in enumerate(
+            sorted(aggregate, key=lambda name: (-aggregate[name]["average_return"], name)), 1,
+        ):
+            aggregate[sector]["rank"] = position
+        horizons[sessions] = aggregate
     results = []
     for rank, row in enumerate(ranked, 1):
         members = sorted(
@@ -229,22 +256,42 @@ def retained_sector_intelligence(summary, leader_limit=5):
             "tickers": len(members),
             "rank": rank,
         }
+        leaders = {"1": members[:leader_limit]}
+        laggards = {"1": list(reversed(members[-leader_limit:]))}
+        for sessions in (2, 3, 5, 10, 21, 63):
+            ordered = sorted(
+                (
+                    {"ticker": member["ticker"], "return_pct": value}
+                    for member in row["_members"]
+                    if (value := _period(member, sessions)) is not None
+                ),
+                key=lambda member: member["return_pct"],
+                reverse=True,
+            )
+            if ordered:
+                leaders[str(sessions)] = ordered[:leader_limit]
+                laggards[str(sessions)] = list(reversed(ordered[-leader_limit:]))
+        slow = horizons[63].get(row["sector"])
         results.append(
             {
                 "sector": row["sector"],
                 "rotation": {
                     "1": one,
-                    "5": None,
-                    "10": None,
-                    "21": None,
-                    "63": None,
+                    "5": horizons[5].get(row["sector"]),
+                    "10": horizons[10].get(row["sector"]),
+                    "21": horizons[21].get(row["sector"]),
+                    "63": slow,
                 },
-                "rotation_delta": None,
+                # The canonical definition: the slow (63-session) rank minus the fast (one-session) rank, so a
+                # positive number is a sector that ranks better now than over the quarter.
+                "rotation_delta": (
+                    slow["rank"] - rank if slow is not None and row["_average"] is not None else None
+                ),
                 "discovery_mix": {},
                 "discovery_universe": len(members),
                 "cross_sectional_skew": None,
-                "leaders": {"1": members[:leader_limit]},
-                "laggards": {"1": list(reversed(members[-leader_limit:]))},
+                "leaders": leaders,
+                "laggards": laggards,
             }
         )
     return {
