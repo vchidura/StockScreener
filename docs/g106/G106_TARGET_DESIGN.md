@@ -381,3 +381,16 @@ then records the stock's completed five-minute direction. Option outcomes reuse 
 capital at risk and missingness. The retained Nov 20 run valued all three F0DTE alerts; one had an acceptable-tier
 matched contract and two had no eligible match. One session and one pair cannot decide F0DTE's mode. Both tools are
 offline only: no database writes, provider calls, runtime switches, alerts or execution permission.
+
+S1-FB (Nov 23, uncommitted on this branch) adds false-breakout labels: `backend/research/options_false_breakouts.py`
+with the offline CLI `backend/scripts/evaluate_options_false_breakouts.py`. Per name-day it labels the first 5m close
+beyond the 15- and 30-minute opening range and beyond the OS band (prior close +/- 0.5 ATR14), whether a later close is
+back inside within 30 / 60 minutes (FALSE) or beyond the opposite side (REVERSAL), the S1 signed premium known at the
+breakout bar's end (all DTE and without 0DTE), the path after the fade, and candidate alert-guard rules as exits against
+holding. On Jun 30 - Nov 20 (102 sessions, 16 names) 58-59% of breakouts at every level were back inside within 30
+minutes; 30 minutes after the fade the stock was beyond the opposite side 5% (OR15), 1.5% (OR30) and 0.2% (OS band),
+and holding instead of exiting at the fade changed the result by -9 to +8 bp (only OR15 to the close, -9 bp, excluded
+zero). The opening flow did not separate false from true breakouts on Nov 10-19 (false within 30 minutes, flow agreeing
+vs disagreeing: OR15 51% vs 56%, OR30 48% vs 54%, OS 54% vs 67%). Evidence and the recommended guard statuses:
+`research/false-breakout-20261123/RESULT.md` in the recovery folder. Stock returns stand in for long premium;
+`execution_permission` is false.

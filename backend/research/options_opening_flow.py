@@ -133,10 +133,15 @@ class OpeningFlowPrint:
 
 @dataclass(frozen=True, slots=True)
 class StockBar:
+    """A finalized five-minute stock bar. High, low and volume are optional (the false-breakout labels need them)."""
+
     underlyer: str
     bar_end: datetime
     close: float
     open: float | None = None
+    high: float | None = None
+    low: float | None = None
+    volume: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "bar_end", _utc(self.bar_end, "bar_end"))
@@ -144,6 +149,12 @@ class StockBar:
             raise ValueError("stock bar must have an underlyer and positive close")
         if self.open is not None and self.open <= 0:
             raise ValueError("stock bar open must be positive")
+        if (self.high is not None and self.high <= 0) or (self.low is not None and self.low <= 0):
+            raise ValueError("stock bar high and low must be positive")
+        if self.high is not None and self.low is not None and self.high < self.low:
+            raise ValueError("stock bar high must not be below its low")
+        if self.volume is not None and self.volume < 0:
+            raise ValueError("stock bar volume must be non-negative")
 
 
 @dataclass(frozen=True, slots=True)
