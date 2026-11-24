@@ -15,9 +15,9 @@ cut over ownership from the local runtime before starting Azure provider roles.
 - PostgreSQL 17 and Docker data on the persistent data disk.
 - PostgreSQL uses 8 GiB `shared_buffers`, 20 GiB `effective_cache_size`, and
   16 GiB `max_wal_size`.
-- Start at 07:30 ET, verify running at 08:00 ET, and shut down at 20:30 ET.
-  The later shutdown is required because the November 20 AFTER_CLOSE job
-  finished at 19:23:25 ET. The database backup starts at 19:30 ET.
+- Start at 08:30 ET, verify running at 08:35 ET, and shut down at 17:30 ET.
+  The owner accepted that this shutdown can terminate or skip late AFTER_CLOSE
+  work. Database backups are on demand.
 - SSH permitted only from the deployment operator CIDR.
 - HTTP/HTTPS permitted only from the published Cloudflare IPv4 ranges.
 - Caddy terminates TLS and reverse-proxies the portal/API.
@@ -29,11 +29,11 @@ worst-case 23-weekday month:
 
 | Resource | Monthly estimate |
 | --- | ---: |
-| F8as v7, 299 hours at $0.546/hour | $163.25 |
+| F8as v7, 207 hours at $0.546/hour | $113.02 |
 | 512-GiB Premium SSD v2, 6,000 IOPS, 200 MB/s | $59.45 |
 | 128-GiB P10 OS disk | $19.71 |
 | Standard static IPv4 | $3.65 |
-| **Priced total / budget** | **$246.07 / $247** |
+| **Priced total / budget** | **$195.83 / $247** |
 
 The estimate excludes variable egress, taxes, and optional snapshots. The
 `alphaprocreener-dev-monthly` budget alerts at 80 percent actual, 93 percent
@@ -143,16 +143,24 @@ started, no data needs to move back.
     to pass.
 14. Verify all 20 runtime containers are healthy and READY, then verify the
     portal edge.
-15. Switch Cloudflare DNS to the Azure origin and re-enable the 20:30 ET
-    auto-shutdown.
+15. Switch Cloudflare DNS to the Azure origin, confirm the on-demand backup
+    service, and enable the 17:30 ET auto-shutdown.
 
 ## Backups and package updates
 
-`alphaprocreener-backup.timer` creates a PostgreSQL custom-format dump under
-`/data/backups` at 19:30 ET on weekdays, validates the archive with
-`pg_restore --list`, and retains 14 days. Backups remain on the single LRS data
-disk; add an Azure disk snapshot or off-VM copy after the cutover to protect
-against disk loss.
+Automatic database backups are disabled. Run an on-demand PostgreSQL backup
+with:
+
+```bash
+sudo systemctl start alphaprocreener-backup.service
+sudo journalctl -u alphaprocreener-backup.service -n 20 --no-pager
+```
+
+The service creates a custom-format dump under `/data/backups`, validates it
+with `pg_restore --list`, and deletes dumps older than 14 days. Record the
+`DATABASE_BACKUP_COMPLETE` path, size, and SHA-256 for every operational
+boundary. Backups remain on the single LRS data disk; add an Azure disk snapshot
+or off-VM copy to protect against disk loss.
 
 Docker CE, containerd, Docker Compose, PostgreSQL 17 server, and PostgreSQL 17
 client packages are held with `apt-mark`. Apply upgrades only in a planned

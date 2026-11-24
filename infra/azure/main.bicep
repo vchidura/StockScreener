@@ -46,7 +46,7 @@ param dataDiskIops int = 6000
 param dataDiskThroughputMBps int = 200
 
 @description('Daily VM auto-shutdown time in HHmm for the configured Eastern time zone.')
-param autoShutdownLocalTime string = '2030'
+param autoShutdownLocalTime string = '1730'
 
 var vmName = 'vm-${resourcePrefix}'
 var nsgName = 'nsg-${resourcePrefix}'

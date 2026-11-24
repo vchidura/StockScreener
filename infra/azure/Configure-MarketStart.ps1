@@ -133,7 +133,7 @@ foreach ($runbook in @(
     @{
         Name = $CheckRunbookName
         Path = $checkRunbookPath
-        Description = "Fail unless AlphaProcreener is running by 08:00 ET"
+        Description = "Fail unless AlphaProcreener is running by 08:35 ET"
     }
 )) {
     $existingRunbook = & $AzCliPath automation runbook list `
@@ -265,6 +265,10 @@ function Set-DailyAutomationSchedule {
             if ($link.properties.schedule.name -ne $Name) {
                 continue
             }
+            $linkedJobScheduleId = $link.properties.jobScheduleId
+            if (-not $linkedJobScheduleId) {
+                throw "Could not identify the linked job schedule for $Name"
+            }
             $jobScheduleUri = (
                 "https://management.azure.com/subscriptions/{0}/resourceGroups/{1}" +
                 "/providers/Microsoft.Automation/automationAccounts/{2}" +
@@ -273,7 +277,7 @@ function Set-DailyAutomationSchedule {
                 $SubscriptionId,
                 $ResourceGroupName,
                 $AutomationAccountName,
-                $link.name
+                $linkedJobScheduleId
             )
             & $AzCliPath rest `
                 --method delete `
@@ -368,13 +372,13 @@ function Set-DailyAutomationSchedule {
 
 Set-DailyAutomationSchedule `
     -Name $ScheduleName `
-    -Description "Daily 07:30 ET start; runbook skips weekends and XNYS holidays" `
-    -StartTime (Get-NextEasternStart -TimeOfDay ([TimeSpan]::FromHours(7.5))) `
+    -Description "Daily 08:30 ET start; runbook skips weekends and XNYS holidays" `
+    -StartTime (Get-NextEasternStart -TimeOfDay ([TimeSpan]::FromHours(8.5))) `
     -LinkedRunbook $RunbookName
 Set-DailyAutomationSchedule `
     -Name $CheckScheduleName `
-    -Description "Daily 08:00 ET running-state check; skips non-XNYS sessions" `
-    -StartTime (Get-NextEasternStart -TimeOfDay ([TimeSpan]::FromHours(8))) `
+    -Description "Daily 08:35 ET running-state check; skips non-XNYS sessions" `
+    -StartTime (Get-NextEasternStart -TimeOfDay ([TimeSpan]::FromMinutes(515))) `
     -LinkedRunbook $CheckRunbookName
 
 if (-not $AlertEmail) {
@@ -407,7 +411,7 @@ $alertName = "alphaprocreener-market-start-failures"
 $alertBody = @{
     location = "global"
     properties = @{
-        description = "Email when the 07:30 start or 08:00 running check fails"
+        description = "Email when the 08:30 start or 08:35 running check fails"
         severity = 1
         enabled = $true
         scopes = @($automationId)
@@ -480,9 +484,9 @@ try {
     Runbook = $RunbookName
     Schedule = $ScheduleName
     TimeZone = "America/New_York"
-    StartTime = "07:30"
+    StartTime = "08:30"
     CheckSchedule = $CheckScheduleName
-    CheckTime = "08:00"
+    CheckTime = "08:35"
     FailureAlert = $alertName
     ActionGroup = $ActionGroupName
     WeekendAndHolidayGuard = $true

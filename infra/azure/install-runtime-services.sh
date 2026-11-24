@@ -73,21 +73,8 @@ ExecStart=/usr/local/sbin/alphaprocreener-backup
 TimeoutStartSec=3300
 EOF
 
-cat > /etc/systemd/system/alphaprocreener-backup.timer <<'EOF'
-[Unit]
-Description=AlphaProcreener post-close PostgreSQL backup schedule
-
-[Timer]
-OnCalendar=Mon..Fri *-*-* 19:30:00 America/New_York
-Persistent=false
-AccuracySec=1min
-Unit=alphaprocreener-backup.service
-
-[Install]
-WantedBy=timers.target
-EOF
-
+systemctl disable --now alphaprocreener-backup.timer >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/alphaprocreener-backup.timer
 systemctl daemon-reload
 systemctl enable alphaprocreener.service alphaprocreener-edge.service
-systemctl enable --now alphaprocreener-backup.timer
 echo "AZURE_RUNTIME_SERVICES_INSTALLED"
