@@ -15,9 +15,9 @@ from realtime.migrations import (
 from realtime.option_flow.checkpoint_state import DEFAULT_MAX_STATE_BYTES
 
 
-def test_migration_056_is_last_and_only_widens_the_payload_check():
+def test_migration_056_only_widens_the_payload_check():
     migrations = load_realtime_migrations(V2_MIGRATIONS_DIR)
-    last = migrations[-1]
+    last = next(item for item in migrations if item.sequence == 56)  # 057 (G106 RB) follows it
     assert last.version == "056_g102_consumer_checkpoint_payload_16mib" and last.sequence == 56
     sql = last.sql
     assert "DROP CONSTRAINT consumer_checkpoints_state_payload_check" in sql
@@ -27,11 +27,11 @@ def test_migration_056_is_last_and_only_widens_the_payload_check():
     assert not [line for line in statements if line.startswith(("GRANT", "REVOKE", "CREATE", "DROP TABLE", "UPDATE", "DELETE"))]
 
 
-def test_live_plan_from_055_has_exactly_056_pending():
+def test_live_plan_from_055_has_056_pending_first():
     migrations = load_realtime_migrations(V2_MIGRATIONS_DIR)
     applied = {item.version: item.checksum_sha256 for item in migrations if item.sequence <= 55}
     plan = plan_realtime_migrations(EXPECTED_V2_DATABASE_NAME, applied, migrations)
-    assert [item.version for item in plan.pending] == ["056_g102_consumer_checkpoint_payload_16mib"]
+    assert [item.version for item in plan.pending][:1] == ["056_g102_consumer_checkpoint_payload_16mib"]
 
 
 def test_flow_bound_default_and_ceiling_match_the_database():

@@ -30,6 +30,7 @@ AS_OF = date(2026, 10, 13)
 CLOCK = lambda: datetime(2026, 10, 13, 9, 30, tzinfo=UTC)  # noqa: E731
 SQL_009 = Path(__file__).resolve().parents[2] / "realtime" / "sql_v2" / "009_realtime_partition_maintenance.sql"
 SQL_026 = Path(__file__).resolve().parents[2] / "realtime" / "sql_v2" / "026_advanced_options_flow_evidence.sql"
+SQL_057 = Path(__file__).resolve().parents[2] / "realtime" / "sql_v2" / "057_g106_option_rest_breadth.sql"
 POLICY_ROW = re.compile(
     r"\('(rt\.[a-z_]+)', '([A-Z]+)', '([a-z_]+)', '([a-z]+)', '([A-Z_0-9]+)', '([A-Z_]+)', (\d+), \d+, \d+, "
     r"(true|false), ARRAY\[[^\]]*\](?:::text\[\])?, (NULL|'rt\.[a-z_]+')\)")
@@ -39,6 +40,9 @@ EXPECTED_ELIGIBLE = {
     "rt.equity_evidence_source_windows", "rt.feature_snapshots", "rt.normalization_diagnostics",
     "rt.option_discovery_pages", "rt.portal_releases", "rt.portal_snapshot_hot", "rt.raw_payload_chunks",
     "rt.raw_payloads",
+    # G106 RB (migration 057): 14 days in daily session partitions
+    "rt.option_breadth_observations", "rt.option_rest_trade_batches", "rt.option_rest_trades",
+    "rt.option_contract_activity", "rt.option_activity_selections",
 }
 NOT_ELIGIBLE = (
     "rt.bar_revisions", "rt.portal_snapshot_kept", "rt.option_flow_events", "rt.option_flow_clusters",
@@ -51,7 +55,7 @@ def policy_rows() -> dict[str, RetentionPolicy]:
     rows = {}
     text = "\n".join(
         path.read_text(encoding="utf-8")
-        for path in (SQL_009, SQL_026)
+        for path in (SQL_009, SQL_026, SQL_057)
     )
     for match in POLICY_ROW.finditer(text):
         relation, scheme, key, key_type, klass, kind, value, requires, catalog = match.groups()
@@ -293,7 +297,7 @@ def test_the_default_run_is_a_dry_run_that_lists_without_any_mutation():
     assert not report.executed and report.ok
     assert repository.mutations() == []
     assert len(report.policies) == len(EXPECTED_ELIGIBLE)
-    assert len(report.would_drop) == 3 * 6 + 17 + 8 * 3
+    assert len(report.would_drop) == 8 * 6 + 17 + 8 * 3
     assert not report.dropped and not report.failed
     assert {item.status for item in report.catalogs} == {"PLANNED"}
     assert all(item.rows_deleted is None for item in report.catalogs)
@@ -479,7 +483,7 @@ def test_a_partition_lookup_failure_alarms_that_policy_only_and_skips_its_catalo
     assert not failed.scanned and not failed.partitions
     assert "rt.evidence_catalog" not in {item.catalog for item in report.catalogs}
     assert {item.catalog for item in report.catalogs} == {"rt.evidence_source_window_catalog", "rt.snapshot_catalog"}
-    assert len(report.dropped) == 59 - 3
+    assert len(report.dropped) == 89 - 3
 
 
 def test_a_policy_lookup_failure_is_an_alarm_not_a_crash():
@@ -531,7 +535,7 @@ def test_a_detached_table_that_cannot_be_dropped_alarms_and_the_run_continues():
     report = run(repository, execute=True)
     assert codes(report) == ["RETENTION_DETACHED_DROP_FAILED"]
     assert report.all_alarms[0].relation == f"{relation}/{table.name}"
-    assert len(report.dropped) == 59
+    assert len(report.dropped) == 89
 
 
 def test_catalogs_are_pruned_once_after_every_partition_drop_with_the_cutoff_and_their_rule():
@@ -562,7 +566,7 @@ def test_a_catalog_failure_alarms_and_does_not_block_the_other_catalogs_or_the_d
     statuses = {item.catalog: item.status for item in report.catalogs}
     assert statuses == {"rt.evidence_catalog": "FAILED", "rt.evidence_source_window_catalog": "PRUNED",
                         "rt.snapshot_catalog": "PRUNED"}
-    assert len(report.dropped) == 59
+    assert len(report.dropped) == 89
 
 
 def test_a_catalog_is_still_swept_when_its_partitions_are_already_gone():

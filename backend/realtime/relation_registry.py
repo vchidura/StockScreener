@@ -351,6 +351,15 @@ RELATIONS: dict[str, Relation] = {
     "rt.option_breadth_captures": _r("options", "BOUNDED", append=True, api=True),
     # G106 H1: each session's final chain, copied once after the close (history: IV rank, OI change, skew, research).
     "rt.option_breadth_daily": _r("options", "BOUNDED", append=True, api=True),
+    # G106 RB (migration 057): versioned chain observations, targeted REST trade batches, the raw executions and the
+    # per-batch contract activity rows (the REST detector input).
+    # Kept 14 calendar days in daily session partitions (PARTITION_POLICY_SEEDS); the ordinary retention worker drops
+    # whole expired partitions. rt.option_activity_selections: the batches each window's evaluation selected.
+    "rt.option_breadth_observations": _r("options", "HOT_TTL", append=True, partitioned=True, api=True),
+    "rt.option_rest_trade_batches": _r("options", "HOT_TTL", append=True, partitioned=True, api=True),
+    "rt.option_rest_trades": _r("options", "HOT_TTL", append=True, partitioned=True, api=True),
+    "rt.option_contract_activity": _r("options", "HOT_TTL", append=True, partitioned=True, api=True),
+    "rt.option_activity_selections": _r("options", "HOT_TTL", append=True, partitioned=True, api=True),
     "rt.option_flow_event_profiles": _r(
         "options", "ARCHIVE_FIRST", append=True, partitioned=True, api=True
     ),
@@ -413,6 +422,11 @@ PARTITION_POLICY_SEEDS = {
     "rt.raw_payloads": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
     "rt.raw_payload_chunks": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
     "rt.option_discovery_pages": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
+    "rt.option_breadth_observations": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
+    "rt.option_rest_trade_batches": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
+    "rt.option_rest_trades": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
+    "rt.option_contract_activity": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
+    "rt.option_activity_selections": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
     "rt.acquisition_facts": ("MONTHLY", "KEPT_3M", "MONTHS", 3),
     "rt.bar_revisions": ("MONTHLY", "HISTORY_PLAN", "MONTHS", 15),
     "rt.equity_evidence": ("MONTHLY", "KEPT_3M", "MONTHS", 3),

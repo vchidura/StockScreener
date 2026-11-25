@@ -138,6 +138,7 @@ def find_session_hole(provider, plan_id, *, checked_at, grace_seconds):
             instrument_ids=instrument_ids,
             start=opened,
             end=through,
+            confirmed_empty_plan_id=scope.plan_id,
         )
     return first_missing_minute_range(
         present,

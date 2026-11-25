@@ -1820,7 +1820,7 @@ def test_v5_window_loop_isolates_four_successive_deterministic_windows(
     )
     deferred = {windows[1].window_id: 0}
 
-    def dependencies(_provider, window_binding, _bundle):
+    def dependencies(_provider, window_binding, _bundle, **_kwargs):  # Nov 24: failed_as_result
         if (
             window_binding.window_id == windows[1].window_id
             and deferred[windows[1].window_id] == 0

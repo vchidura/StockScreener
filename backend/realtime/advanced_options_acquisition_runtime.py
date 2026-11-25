@@ -1542,6 +1542,13 @@ def _run_acquisition(
                     socket_state=value.value,
                     subscription_ready=ready,
                     transport_gaps=list(gaps),
+                    # Nov 24 (REALTIME_V3_OPTIONS_SUBSCRIPTION_CAP): what is subscribed under the cap and which
+                    # contracts have no trade subscription. Unset: no field, the status file as before.
+                    **(
+                        {}
+                        if gateway.subscription_cap_report is None
+                        else {"subscription_cap": dict(gateway.subscription_cap_report)}
+                    ),
                 )
 
             gateway = AdvancedGateway(
@@ -1767,7 +1774,7 @@ def _run_acquisition(
         "forbidden_effects": dict(ZERO_FORBIDDEN_EFFECTS),
     }
     # R100c / R100d: the final status keeps the extension and the local-failure record (absent stays absent).
-    for kept in (OPERATOR_EXTRA_CONNECTION_ATTEMPTS, LOCAL_FAILURES):
+    for kept in (OPERATOR_EXTRA_CONNECTION_ATTEMPTS, LOCAL_FAILURES, "subscription_cap"):
         if kept in current_status:
             report[kept] = current_status[kept]
     report["semantic_sha256"] = canonical_sha256(report)

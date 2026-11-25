@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import logging
 import socket
 import time
@@ -33,6 +34,101 @@ class GatewayFeedState(str, Enum):
     BLOCKED = "BLOCKED"
     STOPPING = "STOPPING"
     STOPPED = "STOPPED"
+
+
+# Nov 24 incident. The first session with 600 Options contracts sent 1,200 subscriptions (T then Q) in one action.
+# The provider counts T and Q together per connection and refuses a whole subscribe action that would cross its
+# limit ("Subscription limit reached for feed."; probes on Nov 24: 900 accepted, 1,000 refused), so every quote
+# subscription was refused and the gateway blocked the stream on each attempt.
+# REALTIME_V3_OPTIONS_SUBSCRIPTION_CAP, Options feed only. Unset / blank: one subscribe action with every T then
+# every Q, as before, byte for byte. A positive integer: quotes for EVERY contract are subscribed first as their own
+# action, then trades as a second action for at most cap - quotes contracts: an equal share per underlying (the
+# remainder one each in underlying order), within an underlying the nearest expiries first. Acknowledgements are
+# checked against what was sent. A cap below the quote count, or any other value, refuses to start.
+SUBSCRIPTION_CAP_SWITCH = "REALTIME_V3_OPTIONS_SUBSCRIPTION_CAP"
+_OPTION_SYMBOL = re.compile(r"^O:([A-Z.]{1,8}?)(\d{6})([CP])(\d{8})$")
+
+
+def subscription_cap(environ=None) -> int | None:
+    import os
+
+    raw = (os.environ if environ is None else environ).get(SUBSCRIPTION_CAP_SWITCH)
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if not value.isdigit() or int(value) <= 0:
+        raise ValueError(f"{SUBSCRIPTION_CAP_SWITCH} must be a positive integer, not {str(raw)[:40]!r}")
+    return int(value)
+
+
+# Nov 24, the same afternoon: nearest-expiries-first kept the trades of the contracts that hardly trade. Of the
+# prints stored on Nov 23, 0.4 % were 0DTE, 3.4 % 1-7 days, 13.3 % 8-21 days and 83 % 22 days or more; with the cap
+# SPY stored 1 print in 40 minutes against 411 the day before.
+# REALTIME_V3_OPTIONS_SUBSCRIPTION_TRADE_ORDER (only read when the cap is set): NEAREST (unset, the default) = the
+# first rule, nearest expiries first. FARTHEST_KEEP_0DTE = per underlying, every contract expiring on the session
+# date first (the 0DTE lane needs its prints), then the FARTHEST expiries first; the equal share per underlying and
+# the remainder rule are the same. Any other value refuses to start.
+SUBSCRIPTION_TRADE_ORDER_SWITCH = "REALTIME_V3_OPTIONS_SUBSCRIPTION_TRADE_ORDER"
+_TRADE_ORDERS = ("NEAREST", "FARTHEST_KEEP_0DTE")
+
+
+def subscription_trade_order(environ=None) -> str:
+    import os
+
+    raw = (os.environ if environ is None else environ).get(SUBSCRIPTION_TRADE_ORDER_SWITCH)
+    value = (raw or "").strip().upper() or "NEAREST"
+    if value not in _TRADE_ORDERS:
+        raise ValueError(
+            f"{SUBSCRIPTION_TRADE_ORDER_SWITCH} must be NEAREST or FARTHEST_KEEP_0DTE, not {str(raw)[:40]!r}"
+        )
+    return value
+
+
+def capped_trade_contracts(
+    contracts, trade_budget: int, *, order: str = "NEAREST", session_date=None,
+) -> tuple[str, ...]:
+    """Which contracts keep their trade subscription when only `trade_budget` fit. `contracts`: (symbol, underlying)
+    pairs. Every underlying gets an equal share (the remainder one each, in underlying order); an underlying with
+    fewer contracts than its share passes the rest on in the same order. Within an underlying, `order` NEAREST: the
+    nearest expiries first, then the symbol order. FARTHEST_KEEP_0DTE: the contracts expiring on `session_date`
+    first, then the farthest expiries first, then the symbol order. A symbol that is not an option symbol sorts
+    last in both."""
+    if type(trade_budget) is not int or trade_budget < 0:
+        raise ValueError("trade subscription budget is invalid")
+    if order not in _TRADE_ORDERS:
+        raise ValueError("trade subscription order is invalid")
+    today = None if session_date is None else session_date.strftime("%y%m%d")
+    if order == "FARTHEST_KEEP_0DTE" and today is None:
+        raise ValueError("FARTHEST_KEEP_0DTE needs the session date")
+
+    def order_key(symbol):
+        match = _OPTION_SYMBOL.match(symbol)
+        if order == "NEAREST":
+            return ("999999" if match is None else match.group(2), symbol)
+        if match is None:
+            return (2, 0, symbol)
+        expiry = match.group(2)
+        if expiry == today:
+            return (0, 0, symbol)
+        return (1, -int(expiry), symbol)        # YYMMDD: a larger number is a later expiry
+
+    by_underlying: dict[str, list[str]] = {}
+    for symbol, underlying in contracts:
+        by_underlying.setdefault(underlying, []).append(symbol)
+    queues = {name: sorted(set(values), key=order_key) for name, values in sorted(by_underlying.items())}
+    chosen: list[str] = []
+    remaining = trade_budget
+    while remaining > 0 and any(queues.values()):
+        names = [name for name, values in queues.items() if values]
+        share = max(1, remaining // len(names))
+        for name in names:
+            if remaining <= 0:
+                break
+            take = queues[name][:min(share, remaining)]
+            chosen.extend(take)
+            del queues[name][:len(take)]
+            remaining -= len(take)
+    return tuple(sorted(chosen))
 
 
 class GatewayControlError(RuntimeError):
@@ -279,6 +375,11 @@ class AdvancedGateway:
         self._active_stream_session_id: UUID | None = None
         self._kernel_receive_buffer_bytes: int | None = None
         self._subscriptions = self._build_subscriptions()
+        # Nov 24: see SUBSCRIPTION_CAP_SWITCH. None = the one subscribe action as before.
+        self._subscribe_actions: tuple[tuple[str, ...], ...] | None = None
+        self._subscription_cap_report: dict[str, object] | None = None
+        if configuration.feed is MarketFeed.OPTIONS:
+            self._apply_subscription_cap(subscription_cap())
         self._stop_requested: Callable[[], bool] | None = None
         self._stop_at: datetime | None = None
         self._receive_poll_seconds = 1.0
@@ -325,6 +426,55 @@ class AdvancedGateway:
         self._transitions.append(state)
         if self._state_observer is not None:
             self._state_observer(state)
+
+    @property
+    def subscription_cap_report(self) -> dict[str, object] | None:
+        """With REALTIME_V3_OPTIONS_SUBSCRIPTION_CAP set: the cap, what is subscribed and which contracts have no
+        trade subscription. None while the switch is unset."""
+        return self._subscription_cap_report
+
+    def _apply_subscription_cap(self, cap: int | None) -> None:
+        if cap is None:
+            return
+        members = tuple(
+            member for member in self.manifest.members
+            if member.asset_class is AssetClass.OPTION
+        )
+        quote_symbols = sorted({m.provider_symbol for m in members if m.channel is MarketChannel.QUOTE})
+        trade_members = {m.provider_symbol: m.underlying for m in members if m.channel is MarketChannel.TRADE}
+        if len(quote_symbols) > cap:
+            raise ValueError(
+                f"{SUBSCRIPTION_CAP_SWITCH}={cap} is below the {len(quote_symbols)} quote subscriptions of the session"
+            )
+        trade_order = subscription_trade_order()
+        kept = capped_trade_contracts(
+            tuple(trade_members.items()), min(cap - len(quote_symbols), len(trade_members)),
+            order=trade_order, session_date=self.manifest.session_date,
+        )
+        quotes = tuple(f"{MarketChannel.QUOTE.value}.{symbol}" for symbol in quote_symbols)
+        trades = tuple(f"{MarketChannel.TRADE.value}.{symbol}" for symbol in kept)
+        self._subscribe_actions = tuple(action for action in (quotes, trades) if action)
+        self._subscriptions = quotes + trades          # acknowledgements are checked against what is sent
+        per_underlying: dict[str, int] = {}
+        for symbol in kept:
+            per_underlying[trade_members[symbol]] = per_underlying.get(trade_members[symbol], 0) + 1
+        without = sorted(set(trade_members) - set(kept))
+        today = self.manifest.session_date.strftime("%y%m%d")
+        self._subscription_cap_report = {
+            "cap": cap,
+            "trade_order": trade_order,
+            "zero_dte_contracts_with_trades": [
+                sum(1 for symbol in kept if (_OPTION_SYMBOL.match(symbol) or [None] * 3)[2] == today),
+                sum(1 for symbol in trade_members if (_OPTION_SYMBOL.match(symbol) or [None] * 3)[2] == today),
+            ],
+            "quotes": len(quotes),
+            "trades": len(trades),
+            "subscriptions": len(self._subscriptions),
+            "bound_trade_contracts": len(trade_members),
+            "trades_per_underlying": dict(sorted(per_underlying.items())),
+            "contracts_without_trades": without,
+        }
+        print("OPTIONS_SUBSCRIPTION_CAP " + json.dumps(self._subscription_cap_report, sort_keys=True), flush=True)
 
     def _build_subscriptions(self) -> tuple[str, ...]:
         expected_asset = (
@@ -898,15 +1048,25 @@ class AdvancedGateway:
                         allow_market_message=False,
                     )
                     self._set_state(GatewayFeedState.SUBSCRIBING)
-                    await connection.send(
-                        json.dumps(
-                            {
-                                "action": "subscribe",
-                                "params": ",".join(self._subscriptions),
-                            },
-                            separators=(",", ":"),
+                    if self._subscribe_actions is None:
+                        await connection.send(
+                            json.dumps(
+                                {
+                                    "action": "subscribe",
+                                    "params": ",".join(self._subscriptions),
+                                },
+                                separators=(",", ":"),
+                            )
                         )
-                    )
+                    else:
+                        # Nov 24 (SUBSCRIPTION_CAP_SWITCH): quotes for every contract first, then the capped trades.
+                        for action in self._subscribe_actions:
+                            await connection.send(
+                                json.dumps(
+                                    {"action": "subscribe", "params": ",".join(action)},
+                                    separators=(",", ":"),
+                                )
+                            )
                     pending = await self._await_control(
                         connection,
                         accepted_statuses=frozenset({"success"}),

@@ -208,7 +208,10 @@ def reconcile_hybrid_minute_closure(
     instrument_ids: tuple[int, ...],
     bars: tuple[HybridBarIdentity, ...],
     window: timedelta = timedelta(minutes=5),
+    confirmed_empty=(),
 ) -> HybridClosure:
+    """`confirmed_empty` (Nov 24): (instrument_id, minute start) pairs recorded provider-confirmed empty; they count
+    as closed. Empty (the default) = as before."""
     start = _aware(requested_from, "requested_from")
     end = _aware(requested_to, "requested_to")
     members = tuple(sorted(instrument_ids))
@@ -238,6 +241,10 @@ def reconcile_hybrid_minute_closure(
         elif bar.source_kind != "REALTIME_STREAM":
             raise ValueError("hybrid closure source is unsupported")
         retained.add((bar.instrument_id, bar_start))
+    retained.update(
+        (instrument_id, minute) for instrument_id, minute in confirmed_empty
+        if instrument_id in members and start <= minute < end
+    )
     boundary = start
     while boundary < end and all(
         (instrument_id, boundary) in retained

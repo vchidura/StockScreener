@@ -1926,6 +1926,25 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         STOCK_ONLY_EVENT_KEY, attach_stock_arm, stock_arm_window, sticky_stock_outcome,
     )
 
+    # G106 RB5 (Nov 25): REALTIME_V3_OS_ACTIVITY_INPUT (OFF = returns at once: nothing read, the rows as they are).
+    # RECORD: the scheduler's contract activity rows are read (savepoint, own timeout, the batches committed before
+    # the cutoff) and each live signal is evaluated with and without them for the window's OS_ACTIVITY_INPUT_RECORD
+    # line; the lanes are untouched. ON: the lanes evaluate on the stream rows merged with the activity rows of bound
+    # contracts, and the batches' identity joins the v2
+    # identity. An unusable read leaves the stream rows alone; it never blocks a lane.
+    from .advanced_options_activity_input import apply_os_activity_input
+
+    activity_identity = None
+    if reason is None:
+        participation, activity_identity = apply_os_activity_input(
+            cursor, plan, participation, signals,
+            evaluate=lambda view, rows: evaluate_os_participation(
+                view, rows, cutoff=plan.cutoff, policy=policy,
+                packageable=lambda ticker: marked(ticker) is not None,
+                flow20=flow20.get(view.underlyer), refill=refill_mode),
+            # Only a bound contract can have a cutoff mark; a broad contract is recorded, never given to the lanes.
+            is_bound=lambda ticker: vertical is not None and ticker in vertical.by_ticker,
+        )
     stock = stock_arm_window(plan, vertical, marked, policy)
     stock_only = stock is not None and stock.applied
     result = []
@@ -2033,6 +2052,8 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
             v2_identity = (*v2_identity, ("OS_REFILL", OS_REFILL_POLICY_SHA256))
         if setup_on:  # G106 DQ1 ON: the setup check decides which signals get an expression
             v2_identity = (*v2_identity, (OS_SETUP_IDENTITY_KEY, OS_SETUP_REVALIDATION_POLICY_SHA256))
+        if activity_identity is not None:  # G106 RB5 ON: the activity batches the rows came from
+            v2_identity = (*v2_identity, activity_identity)
         if stock_only:  # the record shows the outcomes the invocations carry (stored contracts kept)
             record = replace(record, outcomes=tuple(row.outcome for row in invocations))
         result.append((AdvancedOptionsLaneInputs(tuple(invocations), record=record), v2_identity))
@@ -2252,6 +2273,14 @@ class PostgresAdvancedOptionsNativeInputLoader:
         self._retry_initial_seconds = retry_initial_seconds
         self._wait = wait
 
+    def _pin_inputs(self) -> None:
+        # G106 RB5 (review Nov 25): the assembly below is read-only, so the window's REST activity batch selection
+        # is stored first, in its own short transaction (REALTIME_V3_OS_ACTIVITY_INPUT OFF: returns at once). Every
+        # assembly and replay of the window then read the same batches. Never raises.
+        from .advanced_options_activity_input import pin_window_selection
+
+        pin_window_selection(self._provider, self._plan)
+
     def _assemble(self, unit) -> AdvancedOptionsNativeInputPreflight:
         with unit.connection.cursor(cursor_factory=RealDictCursor) as cursor:
             return assemble_advanced_options_native_inputs_cursor(
@@ -2260,6 +2289,7 @@ class PostgresAdvancedOptionsNativeInputLoader:
             )
 
     def preflight(self) -> AdvancedOptionsNativeInputPreflight:
+        self._pin_inputs()
         with self._provider.transaction(
             APP_ROLE,
             read_only=True,
@@ -2279,6 +2309,7 @@ class PostgresAdvancedOptionsNativeInputLoader:
             if window_input_snapshot_enabled()
             else "SERIALIZABLE"
         )
+        self._pin_inputs()
         for attempt in range(1, self._maximum_attempts + 1):
             try:
                 with self._provider.transaction(

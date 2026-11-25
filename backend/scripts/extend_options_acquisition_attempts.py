@@ -239,6 +239,13 @@ def main(argv=None, *, now: datetime | None = None) -> int:
             now=current,
         )
         document.update(plan)
+        # Nov 24 incident: the first use of an extension past the binding's ceiling crashed the Options ingress
+        # (its stream row's CHECK: connection_attempt <= connection_ceiling, written from the binding's ceiling).
+        document["ingress_requirement"] = (
+            "the Options p8-ingress must run an image with the Nov 24 ceiling fix (r174 or later): an older ingress "
+            "crash-loops with CheckViolation stream_sessions_advanced_scope_check on the first attempt above the "
+            "binding's ceiling, and each crash writes a FAILED INGRESS completion for the window it is bound to"
+        )
         if not args.apply:
             document["result"] = "DRY_RUN"
             print(json.dumps(document, indent=2, sort_keys=True))

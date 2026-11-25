@@ -137,6 +137,21 @@ def parse_args(argv=None):
     from realtime.advanced_options_breadth import session_request_ceiling as breadth_session_request_ceiling
 
     breadth_session_request_ceiling()
+    # G106 RB (Nov 24): an invalid REALTIME_V3_OPTIONS_BROAD_SCAN or REALTIME_V3_OPTIONS_REST_TRADES (only OFF, RECORD
+    # or ON; REST_TRADES RECORD / ON needs BROAD_SCAN RECORD / ON) or an invalid
+    # REALTIME_V3_OPTIONS_REST_TRADES_SESSION_REQUEST_CEILING stops the scheduler at start as well.
+    from realtime.options_broad_scan import broad_scan_mode
+    from realtime.options_rest_trades import rest_trades_mode, session_request_ceiling as rest_trades_request_ceiling
+
+    broad_scan_mode()
+    rest_trades_mode()
+    # REALTIME_V3_OPTIONS_BROAD_SELECTOR (V1 default / V2): an invalid value, a broken selector policy file or a
+    # baseline file that is not the one the policy pins stops the scheduler here, not in a window.
+    if broad_scan_mode().value != "OFF":
+        from realtime.options_broad_selector import prepare_selector
+
+        prepare_selector()
+    rest_trades_request_ceiling()
     return args
 
 
@@ -182,6 +197,15 @@ def main(argv=None):
     ilevel = start_ilevel(ilevel_mode(), levels=levels, vcrush=observations.get("vcrush"))
     if ilevel is not None:
         observations["ilevel"] = ilevel
+    # G106 RB (Nov 24): None when OFF (no observer on the capture, no line, not passed: the cycle call is the same as
+    # before); RECORD stores the versioned chain observations and selects candidates, and with
+    # REALTIME_V3_OPTIONS_REST_TRADES=RECORD also runs the targeted trade pass.
+    from realtime.options_broad_scan import broad_scan_mode, start_broad_scan
+    from realtime.options_rest_trades import rest_trades_mode, start_rest_trades
+
+    broad_scan = start_broad_scan(broad_scan_mode(), rest_trades=start_rest_trades(rest_trades_mode()))
+    if broad_scan is not None:
+        observations["broad_scan"] = broad_scan
     # Nov 23: the breadth scope's request ceiling; one setting line only when the key is set (unset = 12,000, silent).
     from realtime.advanced_options_breadth import announce_session_request_ceiling as announce_breadth_request_ceiling
 

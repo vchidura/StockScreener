@@ -116,6 +116,11 @@ POST024_RELATIONS = frozenset({
     "rt.option_breadth_current",
     "rt.option_breadth_captures",
     "rt.option_breadth_daily",
+    "rt.option_breadth_observations",
+    "rt.option_rest_trade_batches",
+    "rt.option_rest_trades",
+    "rt.option_contract_activity",
+    "rt.option_activity_selections",
 })
 SYMBOLS = ("SPY",)
 CHANNELS = ("AM",)

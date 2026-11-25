@@ -1,9 +1,15 @@
 from __future__ import annotations
 
-from datetime import timedelta
+import time
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from .confirmed_empty_minutes import confirmed_empty_minutes_enabled
+from .confirmed_empty_minutes import (
+    INPUT_GATE_POLL_SECONDS,
+    MAX_MEMBER_HOLE_MEMBERS,
+    confirmed_empty_minutes_enabled,
+    input_gate_empty_minute_wait_seconds,
+)
 from .contracts import canonical_sha256
 from .database_access import RealtimeDatabaseRole
 from .runner_environment import RunnerEnvironment
@@ -12,6 +18,15 @@ from .stage_orchestrator import StageContext, StageOutcome, StageRunner
 
 
 ADVANCED_INPUT_NOT_READY = "ADVANCED_INPUT_NOT_READY"
+
+
+class AdvancedInputGateMissingMinutes(ValueError):
+    """The gate's coverage check failed on member minutes that have neither a bar nor a confirmed-empty record.
+    A ValueError with the old message, so every caller behaves as before; `missing` = (instrument_id, start)."""
+
+    def __init__(self, missing):
+        super().__init__("Advanced input gate lacks exact stream/repair bar coverage")
+        self.missing = tuple(sorted(missing))
 
 
 def advanced_input_gate_identity(
@@ -122,6 +137,8 @@ def advanced_input_gate_identity(
                 if (int(row[0]), row[1]) in missing_keys
             }))
         covered_keys = {(instrument_id, start) for instrument_id, start, _plan in confirmed_empty}
+        if expected_keys - present_keys - covered_keys:
+            raise AdvancedInputGateMissingMinutes(expected_keys - present_keys - covered_keys)
         if (
             len(bars) + len(covered_keys) != len(expected_keys)
             or present_keys | covered_keys != expected_keys
@@ -403,6 +420,31 @@ def advanced_input_gate_identity(
     )
 
 
+def _gate_identity_waiting_for_empty_minutes(database, context, *, clock=None, sleep=time.sleep) -> str:
+    """Nov 24 (REALTIME_V2_INPUT_GATE_EMPTY_MINUTE_WAIT_SECONDS; unset = one read, as before). When the only defect
+    is a minute that at most MAX_MEMBER_HOLE_MEMBERS members lack, the controller's repair is about to record it
+    provider-confirmed empty (or store the bar): read again until it has, the wait is over or the window's deadline
+    is near. Every other failure raises at once."""
+    clock = clock or (lambda: datetime.now(UTC))
+    wait = input_gate_empty_minute_wait_seconds()
+    until = None
+    while True:
+        try:
+            return advanced_input_gate_identity(database, context)
+        except AdvancedInputGateMissingMinutes as error:
+            if wait is None or len({instrument_id for instrument_id, _start in error.missing}) > MAX_MEMBER_HOLE_MEMBERS:
+                raise
+            now = clock()
+            if until is None:
+                until = now + timedelta(seconds=wait)
+                deadline = getattr(context.window, "deadline", None)
+                if deadline is not None:
+                    until = min(until, deadline - timedelta(seconds=2 * INPUT_GATE_POLL_SECONDS))
+            if now >= until:
+                raise
+            sleep(INPUT_GATE_POLL_SECONDS)
+
+
 def advanced_equity_input_gate_runner(
     _environment: RunnerEnvironment,
 ) -> StageRunner:
@@ -412,7 +454,7 @@ def advanced_equity_input_gate_runner(
             RealtimeDatabaseRole.COMPUTE,
         )
         try:
-            identity = advanced_input_gate_identity(database, context)
+            identity = _gate_identity_waiting_for_empty_minutes(database, context)
         except ValueError:
             return StageOutcome.blocked(ADVANCED_INPUT_NOT_READY)
         return StageOutcome.complete(evidence_ref=identity)

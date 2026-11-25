@@ -297,8 +297,12 @@ def run_continuous_options_schedule_cycle(
     snapshot_degrade=None,
     vcrush=None,
     ilevel=None,
+    broad_scan=None,
 ):
-    """`snapshot_degrade`: the G102 R106 per-underlying snapshot record
+    """`broad_scan`: the G106 RB recorder (`options_broad_scan.start_broad_scan`: versioned chain observations, the
+    broad candidate selector and, when its own switch is RECORD, the targeted REST trade pass), None when its switch is
+    OFF, and then not passed on (the inner call is the same as before).
+    `snapshot_degrade`: the G102 R106 per-underlying snapshot record
     (`advanced_options_snapshot_underlying_degrade.start_snapshot_underlying_degrade`), None when its switch is OFF.
     `skipped_receipts`: Equity INPUT_READY receipt ids this process already skipped as stale (G74); the cycle
     waits for the next Equity window instead of replaying them. `slot_rotation`: the G106 AL10 recorder
@@ -327,6 +331,7 @@ def run_continuous_options_schedule_cycle(
             **({} if snapshot_degrade is None else {"snapshot_degrade": snapshot_degrade}),
             **({} if vcrush is None else {"vcrush": vcrush}),
             **({} if ilevel is None else {"ilevel": ilevel}),
+            **({} if broad_scan is None else {"broad_scan": broad_scan}),
         )
 
 
@@ -340,7 +345,7 @@ def _stale_skip(receipt, reason):
 def _run_schedule_cycle(
     provider, *, session_date, api_key, clock, transport_factory, skipped_receipts=frozenset(), slot_rotation=None,
     levels=None, oi_change=None, uscan=None, vskew=None, stale_retry=None, snapshot_degrade=None, vcrush=None,
-    ilevel=None,
+    ilevel=None, broad_scan=None,
 ):
     from scripts.run_advanced_options_v3_production import _authorize_window
 
@@ -472,6 +477,7 @@ def _run_schedule_cycle(
     breadth = _capture_breadth(
         provider, package=package, acquisition=acquisition, equity_cutoff=receipt[1], api_key=api_key,
         clock=clock, transport_factory=transport_factory,
+        **({} if broad_scan is None else {"observer": broad_scan.observe_capture}),
     )
     result = {
         "status": "ATTACHED", "window_id": str(target_window_id),
@@ -533,7 +539,34 @@ def _run_schedule_cycle(
         )
         if located is not None:
             result["ilevel"] = located
+    if broad_scan is not None:
+        scanned = _record_broad_scan(
+            broad_scan, provider, package=package, acquisition=acquisition, equity_cutoff=receipt[1],
+            window_id=target_window_id, api_key=api_key, clock=clock, transport_factory=transport_factory,
+        )
+        if scanned is not None:
+            result["broad_scan"] = scanned
     return result
+
+
+def _record_broad_scan(recorder, provider, *, package, acquisition, equity_cutoff, window_id, api_key, clock,
+                       transport_factory):
+    """G106 RB (RECORD only): after the chain capture and the other lanes, store the window's versioned chain
+    observations, select the broad candidates and, when REALTIME_V3_OPTIONS_REST_TRADES is RECORD, fetch their trades
+    and write the activity rows. It never changes the window and never fails the cycle."""
+    try:
+        return recorder.record_window(
+            provider, session_date=acquisition.authority.session_date, equity_cutoff=equity_cutoff,
+            window_id=str(window_id), cohort_id=acquisition.authority.cohort_id, clock=clock,
+            rest_context={
+                "api_key": api_key, "transport_factory": transport_factory,
+                "cohort_id": acquisition.authority.cohort_id,
+                "authorization_reference": str(package["authorization_reference"]),
+                "authorized_until": acquisition.authority.acquisition_stop,
+            },
+        )
+    except Exception as error:  # noqa: BLE001 - the recorder never raises; this only guards the call itself
+        return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
 
 
 def _record_slot_rotation(recorder, provider, *, acquisition, equity_cutoff, window_id, breadth, clock):
@@ -647,8 +680,10 @@ def _breadth_spots(provider, underlyings, available_before):
         return found
 
 
-def _capture_breadth(provider, *, package, acquisition, equity_cutoff, api_key, clock, transport_factory):
-    """G75: the option chain beside the stream, after the window is attached, so it never delays or decides it."""
+def _capture_breadth(provider, *, package, acquisition, equity_cutoff, api_key, clock, transport_factory,
+                     observer=None):
+    """G75: the option chain beside the stream, after the window is attached, so it never delays or decides it.
+    `observer`: the G106 RB versioned observations (None when OFF: the capture call is the same as before)."""
     try:
         underlyings = tuple(sorted({
             str(ticker).strip().upper() for ticker in (package.get("cohort") or {}).get("underlyings") or ()
@@ -667,7 +702,7 @@ def _capture_breadth(provider, *, package, acquisition, equity_cutoff, api_key, 
             equity_cutoff=equity_cutoff, cohort_id=acquisition.authority.cohort_id,
             authorization_reference=str(package["authorization_reference"]),
             authorized_until=acquisition.authority.acquisition_stop, transport=transport, deadline=deadline,
-            clock=clock,
+            clock=clock, **({} if observer is None else {"observer": observer}),
         )
     except Exception as error:  # noqa: BLE001 - breadth is display and detector input, never a window gate
         return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}

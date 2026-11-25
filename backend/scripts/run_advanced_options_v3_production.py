@@ -607,6 +607,17 @@ def _docker_service_main(argv) -> int | None:
         if service_mode:
             log_os_chain_vertical_setting(os_chain_vertical)
         # --- end G106 DIRECTIONAL_DEBIT_SPREAD
+        # --- G106 RB5 (Nov 25): REALTIME_V3_OS_ACTIVITY_INPUT (OFF / RECORD / ON): an invalid value stops the window
+        # service here; RECORD / ON log one OS_ACTIVITY_INPUT_SETTING line (service mode).
+        from realtime.advanced_options_activity_input import (
+            log_os_activity_input_setting,
+            os_activity_input_mode,
+        )
+
+        os_activity_input = os_activity_input_mode()
+        if service_mode:
+            log_os_activity_input_setting(os_activity_input)
+        # --- end G106 RB5
         # --- G106 O3 refill (Nov 19): REALTIME_V3_O3_REFILL (OFF / RECORD / ON): an invalid value stops the window
         # service here (never silently OFF).
         from realtime.advanced_options_o3_refill import o3_refill_mode

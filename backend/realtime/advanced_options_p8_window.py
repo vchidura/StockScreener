@@ -1462,6 +1462,12 @@ def build_and_run_p8_serial_window(
 
     record_os_chain_verticals(cutoff=cutoff, window_id=str(binding.window_id))
     # --- end G106 DIRECTIONAL_DEBIT_SPREAD ---
+    # --- G106 RB5 (Nov 25): REALTIME_V3_OS_ACTIVITY_INPUT (OFF = returns at once). RECORD / ON: one
+    # OS_ACTIVITY_INPUT_RECORD line with what the native input assembly kept; no read here. ---
+    from .advanced_options_activity_input import record_os_activity_input
+
+    record_os_activity_input(cutoff=cutoff, window_id=str(binding.window_id))
+    # --- end G106 RB5 ---
     if started.enabled != frozenset(runners):
         raise RuntimeError("P8 serial stage membership changed")
     return {

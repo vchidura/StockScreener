@@ -34,7 +34,9 @@ from .advanced_stream_control import (
 )
 from .confirmed_empty_minutes import (
     MAX_CONFIRMED_EMPTY_MINUTES_PER_HOLE,
+    MAX_MEMBER_HOLE_MEMBERS,
     confirmed_empty_minutes_enabled,
+    load_confirmed_empty_minutes_cursor,
 )
 from .contracts import MarketFeed, canonical_sha256
 from .database_access_v2 import APP_ROLE
@@ -93,6 +95,29 @@ def first_missing_minute_range(
     while cursor < boundary and not complete(cursor):
         cursor += ONE_MINUTE
     return hole_start, cursor
+
+
+def member_only_hole(
+    present: set[tuple[int, datetime]],
+    *,
+    instrument_ids: Sequence[int],
+    start: datetime,
+    end: datetime,
+    maximum_members: int = MAX_MEMBER_HOLE_MEMBERS,
+) -> tuple[datetime, datetime] | None:
+    """Nov 24: the earliest hole in [start, end) when it is a member hole - in each of its minutes at most
+    `maximum_members` members lack the bar and every other member has it, so the stream and the bridge were
+    delivering. Otherwise None (a hole that many members share waits for the ordinary storage grace)."""
+    hole = first_missing_minute_range(present, instrument_ids=instrument_ids, start=start, end=end)
+    if hole is None:
+        return None
+    minute = hole[0]
+    while minute < hole[1]:
+        lacking = sum(1 for instrument_id in instrument_ids if (instrument_id, minute) not in present)
+        if lacking > maximum_members or lacking >= len(instrument_ids):
+            return None
+        minute += ONE_MINUTE
+    return hole
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +209,25 @@ def load_stored_minutes_cursor(
     cursor,
     *,
     cohort_id: UUID,
+    instrument_ids: Sequence[int],
+    start: datetime,
+    end: datetime,
+    confirmed_empty_plan_id: UUID | None = None,
+) -> set[tuple[int, datetime]]:
+    """`confirmed_empty_plan_id` (Nov 24): with REALTIME_V2_CONFIRMED_EMPTY_MINUTES on, the member minutes recorded
+    provider-confirmed empty for this plan count as stored. Without it the repair found the same hole again on
+    every pass and never reached a later one."""
+    stored = _load_stored_bar_minutes_cursor(cursor, instrument_ids=instrument_ids, start=start, end=end)
+    if confirmed_empty_plan_id is not None:
+        stored |= load_confirmed_empty_minutes_cursor(
+            cursor, plan_id=confirmed_empty_plan_id, instrument_ids=instrument_ids, start=start, end=end,
+        )
+    return stored
+
+
+def _load_stored_bar_minutes_cursor(
+    cursor,
+    *,
     instrument_ids: Sequence[int],
     start: datetime,
     end: datetime,
@@ -581,6 +625,7 @@ def close_covered_stream_gaps_cursor(
             instrument_ids=instrument_ids,
             start=start,
             end=end,
+            confirmed_empty_plan_id=scope.plan_id,
         )
         if first_missing_minute_range(
             present,
@@ -645,6 +690,7 @@ def repair_advanced_stream_hole(
             ),
             start=start,
             end=end,
+            confirmed_empty_plan_id=scope.plan_id,
         )
     results = tuple(
         _repair_member(

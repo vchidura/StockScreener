@@ -1,0 +1,160 @@
+{
+  "version": "options-broad-selector-v2-proposal",
+  "description": "REPLAY ONLY: the proposal's own numbers before the baseline corrections (relative test 3 x median and p95; stock 0DTE 250 or $150k), every route ON. Never the scheduler's policy.",
+  "applied": false,
+  "decisions": {
+    "note": "the uncorrected proposal, for comparison"
+  },
+  "instrument_classes": {
+    "broad_etf": [
+      "SPY",
+      "QQQ",
+      "IWM",
+      "DIA"
+    ],
+    "sector_etf": [
+      "SMH",
+      "XLB",
+      "XLC",
+      "XLE",
+      "XLF",
+      "XLI",
+      "XLK",
+      "XLP",
+      "XLRE",
+      "XLU",
+      "XLV",
+      "XLY"
+    ],
+    "sector_etf_rule": "stock profiles, tagged ETF",
+    "zero_dte": "expiration date equals the session date"
+  },
+  "profiles": {
+    "ETF_0DTE": {
+      "absolute": {
+        "min_volume": 2000,
+        "min_premium": 500000,
+        "premium_only_min_volume": 100
+      },
+      "minimum_activity": {
+        "min_volume": 250,
+        "min_premium": 100000
+      },
+      "ratio": null,
+      "large_day": null
+    },
+    "ETF_OTHER": {
+      "absolute": {
+        "min_volume": 1000,
+        "min_premium": 250000,
+        "premium_only_min_volume": 50
+      },
+      "minimum_activity": {
+        "min_volume": 50,
+        "min_premium": 25000
+      },
+      "ratio": {
+        "min_open_interest": 250,
+        "min_day_volume": 500,
+        "min_volume_oi_ratio": 3
+      },
+      "large_day": {
+        "min_day_volume": 10000
+      }
+    },
+    "STOCK_0DTE": {
+      "absolute": {
+        "min_volume": 250,
+        "min_premium": 150000,
+        "premium_only_min_volume": 25
+      },
+      "minimum_activity": {
+        "min_volume": 50,
+        "min_premium": 25000
+      },
+      "ratio": null,
+      "large_day": null
+    },
+    "STOCK_OTHER": {
+      "absolute": {
+        "min_volume": 250,
+        "min_premium": 150000,
+        "premium_only_min_volume": 25
+      },
+      "minimum_activity": {
+        "min_volume": 25,
+        "min_premium": 10000
+      },
+      "ratio": {
+        "min_open_interest": 250,
+        "min_day_volume": 500,
+        "min_volume_oi_ratio": 3
+      },
+      "large_day": {
+        "min_day_volume": 5000
+      }
+    }
+  },
+  "routes": {
+    "BROAD_JUMP": "ON",
+    "UNUSUAL_PARTICIPATION": "ON",
+    "RELATIVE_ACTIVITY": "ON",
+    "LARGE_DAY": "ON"
+  },
+  "premium": {
+    "qualifying_bases": [
+      "VWAP_DIFFERENCE"
+    ],
+    "rule": "an estimate from the quote midpoint or the last trade never passes a premium test on its own"
+  },
+  "relative": {
+    "test": "P95",
+    "median_multiple": 3,
+    "minimum_sessions": 10,
+    "trailing_seconds": 900,
+    "span_seconds": [
+      780,
+      1020
+    ],
+    "off_before_session_seconds": 900,
+    "baseline_file": "rb_relative_baseline_legacy_v1.json",
+    "baseline_sha256": "1f1e3cdadb8b410c1a022e645409a67b9f02b03e49da4f0ea54411d7cb0d6e9d",
+    "baseline_sha256_of": "the canonical hash of the parsed file (contracts.canonical_sha256), independent of line endings",
+    "baseline_version": "rb_relative_baseline_legacy_v1",
+    "lookup": [
+      "DELTA",
+      "MONEYNESS",
+      "POOLED"
+    ],
+    "pooled": "only for a name with its own median daily option volume in the baseline: the pooled percentiles times that volume over the median of its class. A name without history is BASELINE_UNAVAILABLE",
+    "comparison": "the trailing 15 minutes at every capture against the 15-minute percentiles; the percentiles are never divided for a 5-minute test"
+  },
+  "pools": {
+    "ETF_0DTE": {
+      "slots": 20,
+      "per_underlying": 8
+    },
+    "ETF_OTHER": {
+      "slots": 20,
+      "per_underlying": 8
+    },
+    "STOCK": {
+      "slots": 40,
+      "per_underlying": 6,
+      "zero_dte_max": 12
+    }
+  },
+  "allocation": {
+    "order": "inside a pool round-robin by underlying, inside an underlying calls and puts in turn, each by rank",
+    "rank": [
+      "suitable quote first",
+      "strength (activity over its route's threshold) desc",
+      "estimated premium desc",
+      "volume change desc",
+      "contract_ticker asc"
+    ],
+    "borrow_unused_slots": true,
+    "relative_only_reserve": 8,
+    "relative_only_rule": "candidates whose only ON route is RELATIVE_ACTIVITY are taken first, at most this many in all, each using a slot of its own pool"
+  }
+}

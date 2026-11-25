@@ -70,6 +70,7 @@ from .advanced_options_provider_contract import (
 from .advanced_options_resident_barrier import (
     ResidentCompletion,
     ResidentCompletionBarrierState,
+    ResidentCompletionDivergence,
     ResidentCompletionMember,
     ResidentCompletionStatus,
     evaluate_resident_completion_barrier_cursor,
@@ -510,6 +511,9 @@ def _record_v3_stream_session_cursor(
         "EXCLUDED.subscribed_at),"
         "ended_at=EXCLUDED.ended_at,status=EXCLUDED.status,"
         "connection_attempt=EXCLUDED.connection_attempt,"
+        # Nov 24: an extension of the attempts (R100c) must reach the row; it never lowers the stored ceiling.
+        "connection_ceiling=GREATEST(rt.stream_sessions.connection_ceiling,"
+        "EXCLUDED.connection_ceiling),"
         "received_frame_count=EXCLUDED.received_frame_count,"
         "received_byte_count=EXCLUDED.received_byte_count,"
         "admitted_market_message_count="
@@ -533,7 +537,11 @@ def _record_v3_stream_session_cursor(
             authority.authorization_reference,
             authority.provider_budget_sha256,
             max(1, connection_attempts),
-            acquisition.connection_attempt_ceiling,
+            # Nov 24 incident: with the operator's attempt extension (R100c) the acquisition reached attempt 13 under
+            # a binding ceiling of 12; the row's CHECK (attempt <= ceiling) is evaluated on this proposed tuple even
+            # when the row exists, so the ingress crash-looped. The ceiling written is never below the attempt the
+            # acquisition has durably reached. While attempts <= the binding's ceiling this is the binding's ceiling.
+            max(acquisition.connection_attempt_ceiling, max(1, connection_attempts)),
             acquisition.decoded_byte_ceiling,
             decoded_messages,
             decoded_bytes,
@@ -605,7 +613,10 @@ def _terminal_journal_is_exact(
     return True
 
 
-def _v3_resident_dependencies(provider, binding, bundle):
+def _v3_resident_dependencies(provider, binding, bundle, *, failed_as_result: bool = False):
+    """`failed_as_result` (Nov 24): the continuous window loop asks for a FAILED barrier as a result
+    ({"status": "FAILED", "reason_codes": ...}) so that it can end THAT window and go on; without it a FAILED
+    barrier raises, as before (the single-window path)."""
     if (
         bundle.get("orchestration", {}).get("catalog_version")
         != STAGE_CATALOG_VERSION_V5
@@ -620,6 +631,11 @@ def _v3_resident_dependencies(provider, binding, bundle):
             journal_generation=control.source_flow.journal_generation,
         )
     if verdict.state is ResidentCompletionBarrierState.FAILED:
+        if failed_as_result:
+            return {
+                "status": "FAILED",
+                "reason_codes": verdict.reason_codes,
+            }
         raise RuntimeError(
             "P8 V3 resident completion failed: "
             + ",".join(verdict.reason_codes)
@@ -633,6 +649,35 @@ def _v3_resident_dependencies(provider, binding, bundle):
         member.member.value: dict(member.evidence)
         for member in verdict.members
     }
+
+
+RESIDENT_FAILURE_ROW_ENVIRONMENT = "REALTIME_V3_RESIDENT_FAILURE_ROW"
+
+
+def resident_failure_row_mode(environment=None) -> str:
+    """Nov 24 incident. A resident role that dies writes a FAILED member row for the window it is bound to; the row
+    is permanent, so that window can never complete - right when the role's error is about that window's data, wrong
+    when it is infrastructure: a database CHECK on an unrelated row made the ingress crash-loop for 15 minutes and
+    poisoned five windows, two of which the other members had already completed.
+    ALWAYS (unset, the default): as before, every role exception writes the row.
+    SKIP_INFRASTRUCTURE: a database error (psycopg2.Error) or an operating-system / connection error (OSError) is
+    logged and NOT written; the window then waits for the member (DEFERRED) until the role is back or its deadline
+    passes. Every other exception still writes the row. Any other value raises."""
+    import os
+
+    raw = (os.environ if environment is None else environment).get(RESIDENT_FAILURE_ROW_ENVIRONMENT)
+    value = (raw or "").strip().upper() or "ALWAYS"
+    if value not in ("ALWAYS", "SKIP_INFRASTRUCTURE"):
+        raise ValueError(
+            f"{RESIDENT_FAILURE_ROW_ENVIRONMENT} must be ALWAYS or SKIP_INFRASTRUCTURE, not {str(raw)[:40]!r}"
+        )
+    return value
+
+
+def _infrastructure_error(error: BaseException) -> bool:
+    from psycopg2 import Error as DatabaseError
+
+    return isinstance(error, (DatabaseError, OSError))
 
 
 def _record_v3_resident_failure(
@@ -656,6 +701,16 @@ def _record_v3_resident_failure(
         or bundle.get("orchestration", {}).get("catalog_version")
         != STAGE_CATALOG_VERSION_V5
     ):
+        return
+    try:
+        skip = resident_failure_row_mode() == "SKIP_INFRASTRUCTURE" and _infrastructure_error(error)
+    except ValueError:
+        skip = False        # an invalid switch value must not hide the role's error; the row is written as before
+    if skip:
+        _LOGGER.error(
+            "advanced_options_resident_failure_row_skipped kind=%s window=%s role_error=%s",
+            kind.value, binding.window_id, f"{type(error).__name__}: {str(error)[:200]}",
+        )
         return
     try:
         _owner_id, owner_epoch = _lease(provider, bundle, kind)
@@ -683,8 +738,17 @@ def _record_v3_resident_failure(
         reason_codes=(reason,),
         completed_at=datetime.now(UTC),
     )
-    with provider.transaction(APP_ROLE) as unit:
-        record_resident_completion_cursor(unit.cursor, completion)
+    try:
+        with provider.transaction(APP_ROLE) as unit:
+            record_resident_completion_cursor(unit.cursor, completion)
+    except ResidentCompletionDivergence as divergence:
+        # Nov 24: the bound window already has a completion row for this member (an earlier COMPLETE, or the FAILED
+        # row of a previous crash). Raising here replaced the role's real error in the log; say so and let the real
+        # error through.
+        _LOGGER.error(
+            "advanced_options_resident_failure_not_recorded kind=%s window=%s reason=%s role_error=%s",
+            kind.value, binding.window_id, str(divergence)[:120], f"{type(error).__name__}: {str(error)[:200]}",
+        )
 
 
 def _provider(environment):
@@ -3344,8 +3408,30 @@ def _run_window(
                     provider,
                     window_binding,
                     bundle,
+                    failed_as_result=True,
                 )
                 window_key = str(window_binding.window_id)
+                if (
+                    dependencies is not None
+                    and dependencies.get("status") == "FAILED"
+                ):
+                    # Nov 24 incident: a resident member recorded FAILED for this window (five windows, written by
+                    # an ingress crash loop). Raising here ended the whole role; it restarted, met the same oldest
+                    # window first and never reached the healthy windows behind it until that window's deadline
+                    # passed. The member row is permanent, so this window cannot complete: it is left to its
+                    # deadline (closed MISSED by the sweep, as an unreachable window is) and the loop goes on.
+                    results[window_key] = {
+                        "status": "FAILED",
+                        "reason_codes": list(dependencies["reason_codes"]),
+                    }
+                    _log_window_attempt(
+                        attempt_outcomes,
+                        window_key,
+                        results[window_key],
+                        0.0,
+                    )
+                    terminal_windows.add(window_binding.window_id)
+                    continue
                 if (
                     dependencies is not None
                     and dependencies.get("status") == "DEFERRED"

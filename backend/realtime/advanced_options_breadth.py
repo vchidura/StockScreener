@@ -146,6 +146,10 @@ class BreadthRow:
     # quote spot (`options_breadth_spot`), never stored.
     underlying_price_at: datetime | None = None
     underlying_timeframe: str | None = None
+    # G106 RB: the day block's VWAP and when the provider last updated the block. Read only by the versioned
+    # observations (`options_broad_scan`); rt.option_breadth_current does not store them.
+    day_vwap: Decimal | None = None
+    day_last_updated: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +190,10 @@ def _ratio(value) -> float | None:
 def _nanoseconds(value) -> datetime | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
-    return datetime.fromtimestamp(value / 1_000_000_000, tz=UTC)
+    try:
+        return datetime.fromtimestamp(value / 1_000_000_000, tz=UTC)
+    except (OverflowError, OSError, ValueError):  # an absurd provider timestamp is a missing one, not a failed capture
+        return None
 
 
 # R14 (Nov 11): since Nov 10 the chain also lists other products under an underlying (`O:B1SPY...`, `O:B1VDA...`); the
@@ -249,6 +256,8 @@ def parse_breadth_page(document: Mapping[str, object], *, underlying: str) -> tu
             underlying_price_at=_nanoseconds(asset.get("last_updated")),
             underlying_timeframe=(str(asset.get("timeframe")).strip().upper()[:16] or None)
             if asset.get("timeframe") is not None else None,
+            day_vwap=_decimal(day.get("vwap")),
+            day_last_updated=_nanoseconds(day.get("last_updated")),
         ))
     return rows, skipped
 
@@ -550,8 +559,11 @@ def capture_options_breadth(
     transport,
     deadline: datetime,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    observer: Callable[..., object] | None = None,
 ) -> dict[str, object]:
-    """Capture each underlying's chain; never raises for one underlying's failure."""
+    """Capture each underlying's chain; never raises for one underlying's failure. `observer` (G106 RB, None when
+    REALTIME_V3_OPTIONS_BROAD_SCAN is OFF: nothing below changes) is called after each stored capture with
+    `(captured, capture_id=, started_at=, observed_at=, equity_cutoff=)`; it never raises into the capture."""
     budget = breadth_budget(
         session_date=session_date, authorization_reference=authorization_reference,
         authorized_until=authorized_until,
@@ -659,7 +671,7 @@ def capture_options_breadth(
             )
         try:
             with provider.transaction(APP_ROLE) as unit:
-                persist_breadth_cursor(
+                capture_id = persist_breadth_cursor(
                     unit.cursor, session_date=session_date, equity_cutoff=equity_cutoff, started_at=started,
                     observed_at=max(observed, started), captured=captured, local=local,
                 )
@@ -668,6 +680,12 @@ def capture_options_breadth(
             summary[underlying] = {"state": "FAILED", "reason": f"PERSIST: {type(error).__name__}"}
             _report_capture_fault(underlying, equity_cutoff, summary[underlying])
             continue
+        if observer is not None:
+            try:
+                observer(captured, capture_id=capture_id, started_at=started, observed_at=max(observed, started),
+                         equity_cutoff=equity_cutoff)
+            except Exception as error:  # noqa: BLE001 - the versioned observations never fail a capture
+                _LOGGER.warning("options_breadth_observer_failed underlying=%s error=%s", underlying, error)
         summary[underlying] = {
             "state": captured.state, "contracts": len(captured.rows), "pages": captured.pages,
             "seconds": round((observed - started).total_seconds(), 1),

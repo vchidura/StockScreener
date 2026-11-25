@@ -53,6 +53,11 @@ from realtime.advanced_stream_gap_repair import (  # noqa: E402
     first_missing_minute_range,
     load_stored_minutes_cursor,
     load_stream_gap_repair_scope_cursor,
+    member_only_hole,
+)
+from realtime.confirmed_empty_minutes import (  # noqa: E402
+    load_confirmed_empty_minutes_cursor,
+    member_hole_grace_seconds,
 )
 from realtime.advanced_realtime_desired_state_repository import (  # noqa: E402
     load_effective_desired_state_reconciliation_cursor,
@@ -996,6 +1001,7 @@ def _load_hybrid_progress_cursor(
                 instrument_ids=instrument_ids,
                 start=session_open,
                 end=through,
+                confirmed_empty_plan_id=plan_id,
             ),
             instrument_ids=instrument_ids,
             start=session_open,
@@ -1399,6 +1405,8 @@ class _HybridRepairCoordinator:
         if stream_started_at is None:
             return
         self.stream_started_at = stream_started_at
+        if hole_start is None:
+            hole_start, hole_end = self._member_hole(now, through, instrument_ids)
         self.first_missing_minute = hole_start
         if hole_start is None:
             return
@@ -1475,6 +1483,48 @@ class _HybridRepairCoordinator:
             return
         self.instrument_ids = instrument_ids
 
+    def _member_hole(self, now, through, instrument_ids):
+        """Nov 24 (REALTIME_V2_MEMBER_HOLE_GRACE_SECONDS; unset = no read, as before): no hole is older than the
+        storage grace, so look at the minutes younger than it for a hole that only a few members have."""
+        grace = member_hole_grace_seconds()
+        if grace is None:
+            return None, None
+        start = max(self.session_open, through)
+        end = min(
+            (now - timedelta(seconds=grace)).replace(second=0, microsecond=0),
+            self.runtime_scope.authorized_end_at,
+        )
+        if end <= start:
+            return None, None
+        with self.provider.transaction(APP_ROLE, read_only=True) as unit:
+            present = load_stored_minutes_cursor(
+                unit.cursor,
+                cohort_id=self.runtime_scope.cohort_id,
+                instrument_ids=instrument_ids,
+                start=start,
+                end=end,
+                confirmed_empty_plan_id=self.runtime_scope.plan_id,
+            )
+        hole = member_only_hole(present, instrument_ids=instrument_ids, start=start, end=end)
+        if hole is None:
+            return None, None
+        print(
+            f"Advanced hybrid repair: member hole {hole[0].isoformat()} - {hole[1].isoformat()} planned after "
+            f"{grace} s",
+            file=sys.stderr,
+            flush=True,
+        )
+        return hole
+
+    def _confirmed_empty(self, cursor, requested_from, requested_to):
+        return load_confirmed_empty_minutes_cursor(
+            cursor,
+            plan_id=self.runtime_scope.plan_id,
+            instrument_ids=self.instrument_ids,
+            start=requested_from,
+            end=requested_to,
+        )
+
     def _verify_completed(self, now):
         identity = self.window.identity
         through = identity.repair_end or identity.gap_end
@@ -1491,6 +1541,7 @@ class _HybridRepairCoordinator:
                 requested_to=through,
                 instrument_ids=self.instrument_ids,
                 bars=bars,
+                confirmed_empty=self._confirmed_empty(unit.cursor, identity.gap_start, through),
             )
             if closure.complete_through != through:
                 _finish_hybrid_window_cursor(
@@ -1538,11 +1589,13 @@ class _HybridRepairCoordinator:
                 requested_from=identity.gap_start,
                 requested_to=through,
             )
+            confirmed_empty = self._confirmed_empty(unit.cursor, identity.gap_start, through)
         closure = reconcile_hybrid_minute_closure(
             requested_from=identity.gap_start,
             requested_to=through,
             instrument_ids=self.instrument_ids,
             bars=bars,
+            confirmed_empty=confirmed_empty,
         )
         return closure.complete_through == through
 
