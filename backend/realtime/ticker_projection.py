@@ -1792,6 +1792,43 @@ def summary_period_returns(chart, *, running=False, change_percent=None):
     return result
 
 
+# Nov 25 (user): the Dashboard and Market Conditions showed yesterday's close as today's price. While a session runs,
+# the 1d chart still ends with the session before it, and the overview row took close / 52-week distances from that
+# bar while its date and chg_pct were already today's (the quote's).
+# REALTIME_V2_SUMMARY_RUNNING_CLOSE (unset, blank or OFF = the rows as they were, byte for byte). ON, and only while
+# the session runs (the quote is dated after the 1d chart's last session, the test the period returns use):
+# - close = the quote's price (the newest 5m close);
+# - high_52w / low_52w include it, and pct_from_high / pct_from_low / dist_200 / dist_200w are measured from it, on
+#   the chart's own basis (the chart's last close moved by chg_pct, so an adjusted chart stays adjusted);
+# - open / high / low / volume stay the last completed session's, and one key, `bar_date`, says which session that
+#   is. Nothing is invented for today's range or volume.
+# At the close the chart ends with the session itself and the row is as before. Anything but OFF / ON raises.
+SUMMARY_RUNNING_CLOSE_SWITCH = "REALTIME_V2_SUMMARY_RUNNING_CLOSE"
+
+
+def summary_running_close_enabled(environ=None) -> bool:
+    import os
+
+    raw = (os.environ if environ is None else environ).get(SUMMARY_RUNNING_CLOSE_SWITCH)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "ON"):
+        raise ValueError(f"{SUMMARY_RUNNING_CLOSE_SWITCH} must be OFF or ON, not {raw!r}")
+    return value == "ON"
+
+
+def summary_running_price(quote, last_close):
+    """(the price to show, the same price on the chart's basis) for a running session, or None when the quote has no
+    usable price. The chart-basis price is the chart's last close moved by the quote's chg_pct; without a chg_pct
+    (no previous close) it is the quote's price itself."""
+    price = quote.get("price")
+    if isinstance(price, bool) or not isinstance(price, (int, float)) or not price > 0:
+        return None
+    change_percent = quote.get("change_percent")
+    if isinstance(change_percent, (int, float)) and not isinstance(change_percent, bool) and float(last_close) > 0:
+        return float(price), float(last_close) * (1 + float(change_percent) / 100)
+    return float(price), float(price)
+
+
 def _without_negative_zero(row):
     # jsonb has no negative zero, so a stored -0.0 would read back as 0.0 and fail its payload checksum.
     return {key: value + 0.0 if isinstance(value, float) else value for key, value in row.items()}
@@ -1834,6 +1871,7 @@ def produce_realtime_ticker_workspace_summary(
     overview, setup_rows = [], []
     references, workspaces = [], []
     period_returns = summary_period_returns_enabled()
+    running_close = summary_running_close_enabled()
     for snapshot in snapshots:
         _check_cancelled(should_stop)
         payload = snapshot.payload
@@ -1851,25 +1889,32 @@ def produce_realtime_ticker_workspace_summary(
         high = max(point["high"] for point in recent)
         low = min(point["low"] for point in recent)
         ma200 = technicals.get("ma200")
-        close = float(latest["close"])
+        close = basis = float(latest["close"])
+        # The session is running when the quote is dated after the 1d chart's last session.
+        running = str(quote["trade_date"]) > str(payload["chart_market_times"]["1d"])[:10]
+        live = summary_running_price(quote, close) if running_close and running else None
+        if live is not None:
+            close, basis = live
+            high, low = max(high, basis), min(low, basis)
         overview.append(_without_negative_zero(dict(
             ticker=payload["ticker"], sector=profile.get("sector"), date=quote["trade_date"],
             open=latest["open"], high=latest["high"], low=latest["low"], close=close,
             volume=int(latest["volume"]), chg_pct=quote.get("change_percent"),
             rel_vol=technicals.get("relative_volume"), high_52w=round(high, 2),
-            pct_from_high=round((close / high - 1) * 100, 2) if high else None,
-            low_52w=round(low, 2), pct_from_low=round((close / low - 1) * 100, 2) if low else None,
+            pct_from_high=round((basis / high - 1) * 100, 2) if high else None,
+            low_52w=round(low, 2), pct_from_low=round((basis / low - 1) * 100, 2) if low else None,
             sma_20=technicals.get("ma20"), sma_50=technicals.get("ma50"), sma_200=ma200,
-            dist_200=round((close / ma200 - 1) * 100, 2) if ma200 else None,
+            dist_200=round((basis / ma200 - 1) * 100, 2) if ma200 else None,
             wsma_50=round(wsma50, 4) if wsma50 is not None else None,
             wsma_200=round(wsma200, 4) if wsma200 is not None else None,
-            dist_200w=round((close / wsma200 - 1) * 100, 2) if wsma200 else None,
+            dist_200w=round((basis / wsma200 - 1) * 100, 2) if wsma200 else None,
         )))
+        if live is not None:
+            # open / high / low / volume above are the last completed session's: say which.
+            overview[-1]["bar_date"] = str(payload["chart_market_times"]["1d"])[:10]
         if period_returns:
-            # The session is running when the quote is dated after the 1d chart's last session.
             overview[-1]["period_returns"] = summary_period_returns(
-                chart, running=str(quote["trade_date"]) > str(payload["chart_market_times"]["1d"])[:10],
-                change_percent=quote.get("change_percent"))
+                chart, running=running, change_percent=quote.get("change_percent"))
         setup_rows.append(setup_summary_row({"ticker": payload["ticker"], "payload": setup}))
         references.append(snapshot.source_manifest["reference"])
         workspaces.append(dict(
