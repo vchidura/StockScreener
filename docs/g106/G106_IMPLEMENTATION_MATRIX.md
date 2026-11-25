@@ -351,3 +351,55 @@ Nov 21, same session: O1 review `G106_O1_REVIEW_20261121.md` (plan row SP7; fix 
 Nov 22 01:05 UTC, review session (user's go): **O1 as an activity observation built and rehearsed** (plan row SP7, review F1). Switch `REALTIME_V3_O1_ACTIVITY_OBSERVATION` (OFF default / RECORD / ON) on the Options window; patch `evidence/o1-observation-20261122/o1-observation.patch` (sha256 `dc6acedb...b165d0`) on the r158b tree `c9b60e9`, worktree `o1-observation`, **not committed, not in an image (r158b does not contain it)**. Gates: 13 new + 460 neighbouring tests pass (local Python), OFF parity 45 scenarios identical to r158b. ON replay over Nov 18-20: O1 trade alerts 16 / 38 / 36 -> 0, OS1 / OS2 / F0DTE alerts unchanged, shadow rows equal the stored alerts 90 of 90. **Nov 22 01:20 (user: live Monday): image r158c `stable-nov5-r158c-5a9d2d75761f95bd` sha256:18ca9013... = r158b + this patch (6 files differ, checked in the images); handover 0c and the start prompt name r158c with `REALTIME_V3_O1_ACTIVITY_OBSERVATION=ON` and `REALTIME_V3_O1DV_MARK_TOLERANCE` removed (section 12 row).** Gates in `rollout/monday-r158-20261123/o1obs/`. Details: `G106_O1_REVIEW_20261121.md` section 7.
 
 Nov 22 03:35 UTC, review session (user: "go ahead", away): **weekend package r158e + f44 is the Monday candidate** (`rollout/monday-r158-20261123/o1obs/WEEKEND_PACKAGE.md`; handover 0c "UPDATE Nov 22 03:30"). Backend r158e `sha256:b1d3dacd...` = c9b60e9 + O1 activity observation (ON), OS alert follow-up status `REALTIME_V3_OS_ALERT_FOLLOW` (ON; Active / Faded / Stopped / Reversed / Target reached on published OS1 / OS2 alerts, portal chip in f44), DQ2 / DQ3 `REALTIME_V3_OS_EXPRESSION_CATALOG` and DQ5 `REALTIME_V3_O3_GEOMETRY` (RECORD, moved up from Nov 24), six built-in Screener screens (O1's rule on the whole chain, U-SCAN, U-SCAN 0DTE, cash-secured put and credit-spread short-leg candidates) and the Screener open-interest change `REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE` (API, ON; D8 as two screens). In-image suite 2,274 passed, the same 7 failures as r158b. Not committed. **Corrections to rows above:** O1DV-T: ON was never built, the key is removed on Nov 23 (rows 174 and the section-14 note that say ON are superseded); D5-SSD stays RECORD (section 12), not ON; OP5 is in r158 and planned ON; H1's migration 055 is applied and the table holds Nov 9-20; D7 and AL12 are committed (c79e998) and live RECORD; the capacity row is closed by G102 R103; OP9 / the direction gate is not a candidate for ON (O1 review s.4) and with O1 as an observation its RECORD line counts alerts that are no longer published. Offline results of the same session: SP9 traps at prior-day / opening-range levels no edge; "exit when faded" not better than holding; delayed-data history (`stocks_db_fresh`, 16,227 observations, 31 sessions): contract type right 48.0%. The O1 open-interest floor value also builds the OS v2 confirmation policy: it is NOT an O1-only setting and stays 100.
+
+## 15. REST as a detector input (Nov 25 2026 03:50 UTC, build session; rows RB1-RB9)
+
+Filtering review Nov 25: [detector-specific ETF/stock proposal](G106_FILTER_PROPOSAL_20261125.md). Research seeds only,
+no switch changes: separate discovery from expression eligibility and directional evidence; four ETF/stock x
+0DTE/non-0DTE profiles; absolute burst plus relative-activity and signal-driven routes; class reservations with
+explicit total request costs. Disable ratio qualification for stock 0DTE as well as ETF 0DTE. Wire the currently
+unused STOCK_SIGNAL route and resolve the unbound quote/mark capability before expecting more tradable strikes.
+Compare against the user's 20/20/40 proposal on frozen captures; the first full RECORD day validates load/coverage,
+not profitability or final calibration. All thresholds still require a typed/versioned policy loader.
+
+Design and build state: `G106_REST_BREADTH_DESIGN_20261124.md` (takes the review feedback on
+`evidence/record-eval-20261124/DETECTORS_REST.md`; its section 2 lists which of that document's recommendations were
+replaced). **Nov 25: committed on main as r184 (`a4be63c3`, local, not pushed): r177 package + RB + eight review fixes
++ selector v2. Image `stable-nov5-r184-941bec45e5d214c6`.** Gates:
+`rollout/rest-breadth-selector-20261125/GATES-r184.md` (r184), `rollout/rest-breadth-review-20261125/GATES-r183.md`
+(review fixes), `rollout/rest-breadth-20261125/GATES-r182.md` (first rehearsal). r182 and r183 are superseded and their
+057 files must never be applied. User's decisions Nov 25: r184, 14-day retention, new selector routes in RECORD, and
+(~10:50 UTC) the OS input ON so the alerts show on the page for validation.
+
+**DEPLOYED Nov 25 before the session (live session stockscreener-fb, HANDOVER-20261125-LIVE.md NOV 25 LIVE LOG 11:45):**
+migration 057 applied on the VM 11:23 UTC (snapshot `stocks_realtime_v2-20261125T111507Z.dump` before it), hardened from
+r184; Options scheduler on r184 with `REALTIME_V3_OPTIONS_BROAD_SCAN=RECORD`, `REALTIME_V3_OPTIONS_REST_TRADES=RECORD`,
+`REALTIME_V3_OPTIONS_BROAD_SELECTOR=V2`; Options window on r184 with `REALTIME_V3_OS_ACTIVITY_INPUT=ON`. All other
+services stayed on older images and run against 057. From now on harden only from r184 or later.
+
+**First live day (Nov 25, from the live log):** first real `/v3/trades` calls at the 14:42 window: 340 requests, all
+HTTP 200, 3.2 s, 26,984 chain contracts first seen, routes 0 (no baseline yet). Then about 340-346 requests per window
+in 6-9 s; two windows had HTTP 503s, retried (15:26:38: 2; 20:12:24: 3); after 20:12 passes took 30-32 s as the
+provider answered more slowly, still inside the 40 s fetch / 60 s pass limits. Session total 23,210 of 30,000 by 20:16.
+From E:15:14 every window gained 5-8 OS confirmations from activity (`how` = ACTIVITY), and OS1 / OS2 went from
+COMPLETE_ZERO to COMPLETE_SELECTED; all were bearish and on the Nov 27 expiry (1 DTE), as the rehearsal predicted.
+`needs_stream_promotion` 5-7 per window. No window was failed by the RB code. The Options window lost that day,
+E:17:40, was OPTION_EVENT_UNDERLYING_NOT_ALIGNED (the Nov 24 E:19:55 cause, unrelated to RB).
+
+| Row | Item | State |
+|---|---|---|
+| RB1 | Versioned chain observations (`rt.option_breadth_observations`, with provider delta and IV) | LIVE Nov 25, RECORD (switch `REALTIME_V3_OPTIONS_BROAD_SCAN` OFF / RECORD / ON, default OFF) |
+| RB2 | Broad candidate selector on chain changes, caps measured per window | BUILT; replaced live by RB2b (V2) |
+| RB2b | Selector v2: four profiles, routes (absolute burst, volume / OI, large day, relative activity on the trailing 15 minutes against c6's baseline), pools 20 / 20 / 40, numbers in a policy file | LIVE Nov 25 (`REALTIME_V3_OPTIONS_BROAD_SELECTOR=V2`, policy sha `61f1015e`); `LARGE_DAY` and `RELATIVE_ACTIVITY` in RECORD |
+| RB3 | Targeted REST trade pass: batches, per-contract coverage with a settled tail, streaming fetch with limits, body hash in the trade key, restart recovery | LIVE Nov 25, RECORD (`REALTIME_V3_OPTIONS_REST_TRADES`, default OFF); first real provider responses that day |
+| RB4 | Contract activity rows; a window's batch selection stored in `rt.option_activity_selections` | LIVE Nov 25 |
+| RB5 | OS participation reads activity (`REALTIME_V3_OS_ACTIVITY_INPUT` OFF / RECORD / ON on the window role); only bound contracts reach the lanes, a signal only a broad contract would confirm is recorded as `needs_stream_promotion` | LIVE Nov 25, ON (user, for validation on the page); 5-8 confirmations gained per window from 15:14 UTC, all 1 DTE |
+| RB5b | O3 eligibility and O1 participation read activity | DESIGNED, integration points mapped; not built |
+| RB6 | Streaming allocation by need with hysteresis (in-session subscribe / unsubscribe) | DESIGNED; needs AL10 phases 2-3. Case for it: `needs_stream_promotion` 5-7 per window on Nov 25 |
+| RB7 | Retention: five relations in daily partitions, 14 days | 057 applied Nov 25 (policy rows, partitions to Dec 10). Expired partitions are dropped once the retention service runs r184 or later (its relation list comes from the registry and the policy seeds, which hold the five). That service still runs r158h: move it before ~Dec 9 |
+| RB8 | RB's own relative-activity baseline from 10-20 sessions of observations, replacing the legacy file (12 of 25 names) | NOT BUILT; needs the sessions first |
+| RB9 | `STOCK_SIGNAL` route wired from the window role | NOT BUILT |
+
+Open: REST `sequence_number` vs stream `q` (needs a provider re-fetch), the REST `correction` codes (now stored: read
+them from the Nov 25 rows), capture at the open (now recorded: Nov 25 14:42 onward), the 1 DTE ratio (the input is ON
+since Nov 25 and every gained confirmation was 1 DTE: calibrate from the Nov 25 RECORD lines and outcomes).
