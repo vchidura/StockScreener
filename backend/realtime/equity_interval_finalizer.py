@@ -609,6 +609,46 @@ def _advanced_gap_free_coverage_cursor(
     return int(cursor.fetchone()[0]) == 0
 
 
+def _member_minutes_confirmed_empty_cursor(
+    cursor,
+    *,
+    window: FiveMinuteFinalizerWindow,
+    instrument_id: int,
+    source_bars: Sequence[EquityBarRevision],
+) -> bool:
+    """Nov 25: whether every minute of the window this member has no 1m bar for is recorded provider-confirmed empty
+    on a REPAIRED gap of the member (`rt.stream_gaps.provider_confirmed_empty_starts`, the evidence the input gate
+    accepts for the same minute; REALTIME_V2_CONFIRMED_EMPTY_MINUTES, off = False and nothing is read).
+
+    Why: `_advanced_gap_free_coverage_cursor` needs a STOCKS stream session subscribed at or before the window's
+    start. The stream subscribes 1-4 s after 09:30 every day, so the session's first window never has it, and a
+    member with a minute without a trade stayed "pending" until the window's deadline and then became a GAP with no
+    5m bar; the window failed on the deferral limit first (Nov 25 E:14:35: TJX 14:30, AMT 14:31). The same holds for
+    a window in which the stream subscribed again. A minute the provider confirmed empty is known, whatever the
+    session's subscription time: the sparse window is then derived as on session coverage. Nothing is filled."""
+    from .confirmed_empty_minutes import confirmed_empty_minutes_enabled
+
+    if not confirmed_empty_minutes_enabled():
+        return False
+    expected = set()
+    minute = window.window_start
+    while minute < window.window_end:
+        expected.add(minute)
+        minute += timedelta(minutes=1)
+    missing = expected - {row.bar_start for row in source_bars}
+    if not missing:
+        return False
+    cursor.execute(
+        "SELECT DISTINCT empty_start FROM rt.stream_gaps AS gap "
+        "CROSS JOIN LATERAL unnest(gap.provider_confirmed_empty_starts) AS empty_start "
+        "WHERE gap.instrument_id=%s AND gap.recovery_status='REPAIRED' "
+        "AND gap.gap_start<%s AND gap.gap_end>%s AND empty_start>=%s AND empty_start<%s",
+        (instrument_id, window.window_end, window.window_start, window.window_start, window.window_end),
+    )
+    confirmed = {row[0] for row in cursor.fetchall()}
+    return missing <= confirmed
+
+
 def _load_finalizer_member_input_cursor(
     cursor,
     *,
@@ -642,6 +682,15 @@ def _load_finalizer_member_input_cursor(
         if window.provider_tier is ProviderTier.MASSIVE_ADVANCED
         else False
     )
+    if window.provider_tier is ProviderTier.MASSIVE_ADVANCED and not gap_free_coverage:
+        # No session covers the whole window (the session's first window, or one with a new subscription): the
+        # member's own missing minutes may still all be provider-confirmed empty.
+        gap_free_coverage = _member_minutes_confirmed_empty_cursor(
+            cursor,
+            window=window,
+            instrument_id=instrument_id,
+            source_bars=source_bars,
+        )
     return build_five_minute_finalizer_input(
         window,
         instrument_id=instrument_id,
