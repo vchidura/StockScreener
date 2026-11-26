@@ -153,6 +153,10 @@ def _run_market_state(monkeypatch, tmp_path, loop, mode, hold):
         "RawJournalReader": lambda *_a, **_k: object(),
         "PersistentRawJournalReader": KeptOpenReader,
         "_ResidentConsumerHoldController": _Controller,
+        # The R67 late start is permanent on the V3 loop since r189: an empty journal (no late point, no first-frame
+        # start) skips no window, so the V3 loop keeps the P8 loop's outcome.
+        "options_first_frame_start": lambda *_a, **_k: (False, None),
+        "options_late_start_point": lambda *_a, **_k: None,
     }.items():
         monkeypatch.setattr(roles_module, name, value)
     monkeypatch.setattr(roles_module.time, "monotonic", next_monotonic)

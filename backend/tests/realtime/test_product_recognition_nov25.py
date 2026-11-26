@@ -45,7 +45,6 @@ from realtime.advanced_options_product_recognition import (
 )
 from realtime.advanced_options_same_day_admission import SAME_DAY_ADMISSION_SETTING, SameDayAdmissionMode
 from realtime.advanced_options_selection_c6 import OptionSide
-from realtime.advanced_options_slot_selection import SLOT_SELECTION_SETTING, SlotSelectionMode
 from realtime.advanced_options_slot_side_balance import SLOT_SIDE_BALANCE_SETTING, SlotSideBalanceMode
 from realtime.advanced_options_stock_same_day import STOCK_SAME_DAY_SETTING, StockSameDayMode
 from tests.realtime.test_advanced_options_activity_momentum_c6 import _candidate, _expiry_calendar
@@ -297,7 +296,7 @@ def test_off_logs_nothing_and_a_failure_never_raises(thanksgiving_wednesday):
 # --- the executor: _allocate_capture end to end with the live switch set (AL8 / D5 / 0DTE RECORD, AL11 ON) -------------
 
 LIVE = {"_slot_side_balance": SlotSideBalanceMode.RECORD, "_stock_same_day": StockSameDayMode.RECORD,
-        "_same_day_admission": SameDayAdmissionMode.RECORD, "_slot_selection": SlotSelectionMode.ON}
+        "_same_day_admission": SameDayAdmissionMode.RECORD}
 
 
 def _holiday_capture():
@@ -430,7 +429,7 @@ def _lifecycle(monkeypatch, value):
 
     monkeypatch.setenv("POLYGON_API_KEY", "offline-fixture")
     monkeypatch.setenv("REALTIME_V3_OPTIONS_ADMISSION_PROFILE", V4_ACTIVITY_MOMENTUM_PROFILE_VERSION)
-    for key in (SLOT_SIDE_BALANCE_SETTING, SLOT_SELECTION_SETTING, STOCK_SAME_DAY_SETTING, SAME_DAY_ADMISSION_SETTING):
+    for key in (SLOT_SIDE_BALANCE_SETTING, STOCK_SAME_DAY_SETTING, SAME_DAY_ADMISSION_SETTING):
         monkeypatch.delenv(key, raising=False)
     if value is None:
         monkeypatch.delenv(PRODUCT_RECOGNITION_SETTING, raising=False)

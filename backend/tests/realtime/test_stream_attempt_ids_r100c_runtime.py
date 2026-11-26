@@ -62,7 +62,6 @@ def _stop_leftover_publishers():
 def _environment(monkeypatch):
     monkeypatch.setenv("REALTIME_V3_OPTIONS_JOURNAL_GUARD", "OFF")
     monkeypatch.delenv(UNIQUE_ATTEMPT_IDS_SETTING, raising=False)
-    monkeypatch.delenv(runtime.LOCAL_BACKOFF_SETTING, raising=False)
     monkeypatch.setattr(runtime, "_AcquisitionStatusPublisher", _TrackedPublisher)
     yield
     _stop_leftover_publishers()
@@ -401,6 +400,11 @@ def test_on_a_switch_back_to_off_keeps_reading_and_writing(tmp_path, monkeypatch
     with pytest.raises(AdvancedJournalDecodeError) as caught:
         _start(binding, tmp_path)  # attempt 2: today's id, which holds messages
     assert CONFLICT in str(caught.value.__cause__)
+    # R100d (permanent since r189): the conflict is a local failure, so the next start waits first; the test's stop
+    # ends the wait (PAUSED, no socket, the pending flag cleared), and the start after it connects at once.
+    waited = _start(binding, tmp_path)
+    assert waited["state"] == "PAUSED" and waited["connection_attempts"] == 2
+    assert waited["local_failures"]["pending"] is False and waited["local_failures"]["backoff_seconds"] == 15.0
     third = _start(binding, tmp_path)  # attempt 3 was never used
 
     assert third["state"] == "PAUSED"

@@ -27,11 +27,15 @@ def quote(instrument_id, bid, ask, volume=100, oi=1000, at=CUTOFF - timedelta(se
     return LegQuote(instrument_id, Decimal(str(bid)), Decimal(str(ask)), at, volume, oi)
 
 
-def test_switch_is_off_by_default(monkeypatch):
-    monkeypatch.delenv(o3.O3_INPUTS_SWITCH, raising=False)
-    assert o3.o3_inputs_enabled() is False
-    monkeypatch.setenv(o3.O3_INPUTS_SWITCH, "on")
+@pytest.mark.parametrize("old_key", (None, "OFF", "on"))
+def test_o3_inputs_are_permanent_whatever_the_old_key_says(monkeypatch, old_key):
+    # permanent since r189 (was REALTIME_V3_O3_INPUTS=ON); the key is ignored
+    if old_key is None:
+        monkeypatch.delenv("REALTIME_V3_O3_INPUTS", raising=False)
+    else:
+        monkeypatch.setenv("REALTIME_V3_O3_INPUTS", old_key)
     assert o3.o3_inputs_enabled() is True
+    assert not hasattr(o3, "O3_INPUTS_SWITCH")
 
 
 def test_pairs_follow_the_c6_pair_rule_and_roles():

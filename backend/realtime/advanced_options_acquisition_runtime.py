@@ -125,11 +125,12 @@ def effective_connection_attempt_ceiling(
     return min(ceiling + extra, MAXIMUM_EFFECTIVE_CONNECTION_ATTEMPTS)
 
 
-# --- G102 R100d (Nov 19 2026): restart backoff after a LOCAL failure (switch REALTIME_V3_ACQUISITION_LOCAL_BACKOFF).
+# --- G102 R100d (Nov 19 2026): restart backoff after a LOCAL failure. Permanent since r189 (Nov 26 2026); was
+# REALTIME_V3_ACQUISITION_LOCAL_BACKOFF=ON (the key is ignored now).
 # A local failure is one on our side of the socket: the journal pump or decoder died (AdvancedJournalDecodeError, incl.
 # ADVANCED_JOURNAL_PUMP_FAILED), the handoff to a dead pump filled up (GatewayOverload ADVANCED_HANDOFF_*), or another
 # non-transport error inside the session (state FAILED_INTERNAL). It ends the process, the container restarts at once and
-# reconnects: Nov 18 spent all 12 attempts in 5.3 min (14:37:50-14:43:08), about one every 30 s. With ON:
+# reconnects: Nov 18 spent all 12 attempts in 5.3 min (14:37:50-14:43:08), about one every 30 s. So:
 # - the process that ends on a local failure records `local_failures` in the status file: count (consecutive local
 #   failures since the last successful capture), total, last_at_utc, last_class, last_attempt, pending=true;
 # - the next start, when `pending`, waits min(2^(count-1) * 15 s, 300 s) BEFORE opening a socket (state
@@ -137,22 +138,11 @@ def effective_connection_attempt_ceiling(
 #   clears `pending` (an operator stop/start afterwards connects at once); no wait when no socket would be opened;
 # - a successful capture (state CAPTURING and new normalized events) resets count to 0;
 # - an in-process reconnect never opens a socket into a dead pump (it ends with the pump's error instead).
-# Transport failures keep today's in-process reconnect. Provider rejections (GatewayControlError) are not local.
-# OFF (unset/blank, the default) = today exactly: nothing recorded, no wait (an existing field is only carried along).
-LOCAL_BACKOFF_SETTING = "REALTIME_V3_ACQUISITION_LOCAL_BACKOFF"
+# Transport failures keep the in-process reconnect. Provider rejections (GatewayControlError) are not local.
 LOCAL_FAILURES = "local_failures"
 LOCAL_BACKOFF_BASE_SECONDS = 15.0
 LOCAL_BACKOFF_MAXIMUM_SECONDS = 300.0
 LOCAL_FAILURE_BACKOFF_STATE = "LOCAL_FAILURE_BACKOFF"
-
-
-def local_backoff_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """`REALTIME_V3_ACQUISITION_LOCAL_BACKOFF`: unset or blank is OFF. Anything but OFF or ON raises (before any socket)."""
-    raw = (os.environ if environ is None else environ).get(LOCAL_BACKOFF_SETTING)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in ("OFF", "ON"):
-        raise ValueError(f"{LOCAL_BACKOFF_SETTING} must be OFF or ON, not {raw!r}")
-    return value == "ON"
 
 
 def local_failure_backoff_seconds(consecutive: int) -> float:
@@ -1010,8 +1000,6 @@ def run_acquisition(
     default) calls nothing. It never changes the status file or the capture."""
     if not api_key.strip():
         raise ValueError("Options acquisition provider key is required")
-    # R100d: read (and validate) the switch before anything else, so an invalid value opens no socket.
-    local_backoff = local_backoff_enabled()
     # R100c unique attempt ids: same rule (an invalid value opens no socket).
     unique_attempt_ids = unique_attempt_ids_enabled()
     session: dict[str, object] = {}
@@ -1030,14 +1018,12 @@ def run_acquisition(
             monotonic_ns=monotonic_ns,
             diagnostic=diagnostic,
             journal_guard=journal_guard,
-            local_backoff=local_backoff,
             session=session,
             **({"unique_attempt_ids": True} if unique_attempt_ids else {}),
             **({} if status_observer is None else {"status_observer": status_observer}),
         )
     except BaseException as error:
-        if local_backoff:
-            _record_local_failure(session.get("publisher"), error, clock)
+        _record_local_failure(session.get("publisher"), error, clock)
         raise
 
 
@@ -1056,7 +1042,6 @@ def _run_acquisition(
     monotonic_ns: Callable[[], int],
     diagnostic: bool,
     journal_guard: OptionsJournalHeadroomGuard | None,
-    local_backoff: bool,
     session: dict[str, object],
     status_observer: Callable[[Callable[[], dict[str, object]]], None] | None = None,
     unique_attempt_ids: bool = False,
@@ -1090,7 +1075,7 @@ def _run_acquisition(
         binding,
         status,
     )
-    # R100d: the previous run's local failures (carried along whatever the switch; acted on only with ON).
+    # R100d: the previous run's local failures.
     carried_local_failures = (
         dict(status[LOCAL_FAILURES])
         if isinstance(status.get(LOCAL_FAILURES), Mapping)
@@ -1099,8 +1084,7 @@ def _run_acquisition(
     previous_local_failures = _local_failures(status)
     pending_backoff_seconds = None
     if (
-        local_backoff
-        and previous_local_failures.get("pending") is True
+        previous_local_failures.get("pending") is True
         and int(previous_local_failures["count"]) > 0
     ):
         pending_backoff_seconds = local_failure_backoff_seconds(
@@ -1111,9 +1095,7 @@ def _run_acquisition(
             "pending": False,
             "backoff_seconds": pending_backoff_seconds,
         }
-    reset_local_failures = [
-        local_backoff and int(previous_local_failures.get("count") or 0) > 0
-    ]
+    reset_local_failures = [int(previous_local_failures.get("count") or 0) > 0]
     event_baseline = [None]
     (
         decoded_messages,
@@ -1390,7 +1372,7 @@ def _run_acquisition(
                 )
                 stop_event.wait(wait_seconds)
                 continue
-            if local_backoff and _pump_failed(pump):
+            if _pump_failed(pump):
                 # R100d: never open a socket into a dead journal pump; end with the pump's error (a local failure).
                 break
             attempts += 1

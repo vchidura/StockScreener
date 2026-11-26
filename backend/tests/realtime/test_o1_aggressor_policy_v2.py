@@ -3,6 +3,10 @@
 STRICT (default, unset) is today's AL7 byte for byte. CONTRADICTION_ONLY keeps the same classification but drops only a
 clear contradiction: BOUGHT keeps the alert (direction = type), UNCLEAR keeps it (direction = type, marked O1AG_UNCLEAR),
 SOLD becomes an OBSERVATION without a package. Helpers and the fixture rows come from test_o1_gates.
+
+Since r189 the liquidity floor and the 0DTE gate are permanent and run first: in the fixture they take the thin 0DTE
+put and the 0DTE call, so the executor tests judge the early call (sold), the put and the late call (bought). An
+unclear event kept by v2 at the executor: test_v2_unreadable_prints_keep_todays_alerts.
 """
 import json
 
@@ -16,7 +20,6 @@ from realtime.advanced_options_o1_gates import (
     AGGRESSOR_SIDE_POLICY,
     MIN_DTE_POLICY,
     O1AG_INPUTS_UNAVAILABLE,
-    O1AG_NO_CLASSIFIED_PREMIUM,
     O1AG_NO_STORED_PRINTS,
     O1ZD_EXPIRES_TODAY,
     O1_AGGRESSOR_MIN_DOMINANCE_PCT_SETTING,
@@ -209,25 +212,26 @@ def test_v2_on_drops_only_the_contradicted_event(monkeypatch, capsys):
     capsys.readouterr()
     _v2(monkeypatch)
     result = _run(monkeypatch, aggressor="ON")
-    # CALL_EARLY sold (bid $40k) -> observation; PUT bought; both 0DTE events unclear -> kept; CALL_LATE bought.
-    assert _status(result) == {CALL_EARLY: "OBSERVATION", PUT: "SELECTED", ZDTE_C: "SELECTED",
-                               ZDTE_P: "SELECTED", CALL_LATE: "SELECTED"}
+    # CALL_EARLY sold (bid $40k) -> observation; PUT bought; CALL_LATE bought. The 0DTE events never reach the
+    # aggressor side (the permanent floor and 0DTE gate took them).
+    assert _status(result) == {CALL_EARLY: "OBSERVATION", PUT: "SELECTED", ZDTE_C: "NOT_SELECTED",
+                               ZDTE_P: "NOT_SELECTED", CALL_LATE: "SELECTED"}
     rows = _by_event(result)
-    for key in (PUT, ZDTE_C, ZDTE_P, CALL_LATE):
+    for key in (PUT, CALL_LATE):
         assert rows[key].package == off[key].package  # today's package, unchanged
     assert rows[CALL_EARLY].package is None
-    assert {key: rows[key].payload["direction"] for key in rows} == {
-        CALL_EARLY: None, PUT: -1, ZDTE_C: 1, ZDTE_P: -1, CALL_LATE: 1}
-    assert rows[ZDTE_C].payload["gate_reasons"] == ["O1AG_UNCLEAR", O1AG_NO_CLASSIFIED_PREMIUM]
-    assert rows[ZDTE_P].payload["gate_reasons"] == ["O1AG_UNCLEAR", O1AG_NO_STORED_PRINTS]
+    assert {key: rows[key].payload["direction"] for key in (CALL_EARLY, PUT, CALL_LATE)} == {
+        CALL_EARLY: None, PUT: -1, CALL_LATE: 1}
+    assert rows[ZDTE_C].payload["reasons"] == [O1ZD_EXPIRES_TODAY] and rows[ZDTE_C].payload["aggressor"] is None
     assert rows[CALL_EARLY].payload["gate_reasons"] == ["O1AG_SOLD"]
     assert rows[CALL_EARLY].payload["gate_aggressor_side"]["version"] == "option_participation_aggressor_side_v2"
     window = _lines(capsys, "O1_AGGRESSOR_WINDOW")[0]
     assert (window["applied"], window["policy"], window["aggressor_policy"]) == (
         True, "option_participation_aggressor_side_v2", "CONTRADICTION_ONLY")
-    assert (window["selected_without_gate"], window["selected_with_gate"], window["selected_with_strict"]) == (5, 4, 2)
-    assert (window["alerts_without_gate"], window["alerts_with_gate"], window["alerts_with_strict"]) == (4, 4, 2)
-    assert window["kept_unclear"] == 2 and window["alerts_refilled"] == 1
+    # No unclear event is left in this fixture, so v2 and strict keep the same alerts here.
+    assert (window["selected_without_gate"], window["selected_with_gate"], window["selected_with_strict"]) == (3, 2, 2)
+    assert (window["alerts_without_gate"], window["alerts_with_gate"], window["alerts_with_strict"]) == (2, 2, 2)
+    assert window["kept_unclear"] == 0 and window["alerts_refilled"] == 1
 
 
 def test_v2_on_session_alerts_move_to_the_next_uncontradicted_event(monkeypatch):
@@ -236,7 +240,7 @@ def test_v2_on_session_alerts_move_to_the_next_uncontradicted_event(monkeypatch)
     _on_rows, on_alerts = _session_alerts(_run(monkeypatch, aggressor="ON"))
     assert off_alerts[LONG_CALL.contract_id]["event_id"] == str(CALL_EARLY)
     assert on_alerts[LONG_CALL.contract_id]["event_id"] == str(CALL_LATE)
-    assert set(on_alerts) == set(off_alerts) and len(on_alerts) == 4
+    assert set(on_alerts) == set(off_alerts) == {LONG_CALL.contract_id, LONG_PUT.contract_id}  # 0DTE: gated first
 
 
 def test_v2_record_changes_nothing_and_says_what_each_policy_keeps(monkeypatch, capsys):
@@ -244,15 +248,16 @@ def test_v2_record_changes_nothing_and_says_what_each_policy_keeps(monkeypatch, 
     capsys.readouterr()
     _v2(monkeypatch)
     assert _run(monkeypatch, aggressor="RECORD") == off
-    lines = _all_lines(capsys)
-    assert [event for event, _ in lines] == ["O1_AGGRESSOR_RECORD"] * 5 + ["O1_AGGRESSOR_WINDOW"]
+    # The permanent floor and 0DTE gate log their own lines first; the aggressor side sees the 3 events they keep.
+    lines = [(event, doc) for event, doc in _all_lines(capsys) if event.startswith("O1_AGGRESSOR")]
+    assert [event for event, _ in lines] == ["O1_AGGRESSOR_RECORD"] * 3 + ["O1_AGGRESSOR_WINDOW"]
     events = {item["event_id"]: item for item in (json.loads(doc) for _, doc in lines[:-1])}
-    assert {key: events[str(key)]["with_gate"] for key in (CALL_EARLY, PUT, ZDTE_C, ZDTE_P, CALL_LATE)} == {
-        CALL_EARLY: "OBSERVATION", PUT: "SELECTED", ZDTE_C: "SELECTED", ZDTE_P: "SELECTED", CALL_LATE: "SELECTED"}
+    assert {key: events[str(key)]["with_gate"] for key in (CALL_EARLY, PUT, CALL_LATE)} == {
+        CALL_EARLY: "OBSERVATION", PUT: "SELECTED", CALL_LATE: "SELECTED"}
     window = json.loads(lines[-1][1])
     assert (window["mode"], window["applied"], window["policy_sha256"]) == (
         "RECORD", False, CONTRADICTION_POLICY_SHA256)
-    assert (window["alerts_with_gate"], window["alerts_with_strict"], window["alerts_all_gates"]) == (4, 2, 4)
+    assert (window["alerts_with_gate"], window["alerts_with_strict"], window["alerts_all_gates"]) == (2, 2, 2)
 
 
 def test_strict_record_window_has_no_v2_keys(monkeypatch, capsys):
@@ -283,10 +288,11 @@ def test_v2_unreadable_prints_keep_todays_alerts(monkeypatch, capsys):
     lane, _identity = loader._load_o1(GateCursor(list(ROWS), fail=True), _plan(), [])
     on = build_advanced_o1_executor(lane)(_context())
     assert on.state.value == "COMPLETE" and _status(on) == off  # no evidence of a contradiction: today's alerts
-    for row in on.evaluations:
-        assert row.payload["gate_reasons"] == ["O1AG_UNCLEAR", O1AG_INPUTS_UNAVAILABLE]
+    rows = _by_event(on)
+    for key in (CALL_EARLY, PUT, CALL_LATE):  # the 0DTE events: the permanent floor and 0DTE gate took them first
+        assert rows[key].payload["gate_reasons"] == ["O1AG_UNCLEAR", O1AG_INPUTS_UNAVAILABLE]
     window = _lines(capsys, "O1_AGGRESSOR_WINDOW")[0]
-    assert window["status"] == "INPUTS_UNAVAILABLE:RuntimeError" and window["kept_unclear"] == 5
+    assert window["status"] == "INPUTS_UNAVAILABLE:RuntimeError" and window["kept_unclear"] == 3
 
 
 def test_v2_on_puts_the_tallies_in_the_identity_as_strict_does(monkeypatch):

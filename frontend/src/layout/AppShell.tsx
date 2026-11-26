@@ -379,7 +379,7 @@ export default function AppShell({ children, realtimeOnly = false }: { children:
             const GroupIcon = group.icon
             if (group.collapsible === false) {
               return <div className="tm-rail__group tm-rail__group--static" key={group.id}>
-                <span className="tm-rail__group-label">{group.label}</span>
+                {group.label && <span className="tm-rail__group-label">{group.label}</span>}
                 {group.items.map(item => renderItem(item))}
               </div>
             }

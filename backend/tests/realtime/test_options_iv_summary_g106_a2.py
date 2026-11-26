@@ -80,10 +80,9 @@ def setup_function(_function):
     ivs._CACHE.clear()
 
 
-def test_switch_is_off_by_default():
-    assert ivs.options_iv_summary_read_enabled({}) is False
-    assert ivs.options_iv_summary_read_enabled({ivs.OPTIONS_IV_SUMMARY_READ_SWITCH: "on"}) is True
-    assert ivs.options_iv_summary_read_enabled({ivs.OPTIONS_IV_SUMMARY_READ_SWITCH: "RECORD"}) is False
+def test_the_read_has_no_switch():
+    # Permanent since r189 (Nov 26 2026); was REALTIME_V2_OPTIONS_IV_SUMMARY_READ=ON.
+    assert not hasattr(ivs, "options_iv_summary_read_enabled") and not hasattr(ivs, "OPTIONS_IV_SUMMARY_READ_SWITCH")
 
 
 def test_total_variance_interpolation_is_hand_checked():
@@ -255,15 +254,13 @@ def _client(rows):
     return TestClient(app), store
 
 
-def test_route_is_404_while_the_switch_is_off(monkeypatch):
-    monkeypatch.delenv(ivs.OPTIONS_IV_SUMMARY_READ_SWITCH, raising=False)
-    client, store = _client(_hand_checked_expiry())
-    response = client.get("/api/options/iv-summary", params={"underlyer": "SPY"})
-    assert response.status_code == 404 and store.cursor_object.statements == []
+def test_route_serves_with_the_old_switch_set_off(monkeypatch):
+    monkeypatch.setenv("REALTIME_V2_OPTIONS_IV_SUMMARY_READ", "OFF")
+    client, _store = _client(_hand_checked_expiry())
+    assert client.get("/api/options/iv-summary", params={"underlyer": "SPY"}).status_code == 200
 
 
-def test_route_serves_the_summary_when_on(monkeypatch):
-    monkeypatch.setenv(ivs.OPTIONS_IV_SUMMARY_READ_SWITCH, "ON")
+def test_route_serves_the_summary():
     client, store = _client(_hand_checked_expiry())
     response = client.get("/api/options/iv-summary", params={"underlyer": "spy"})
     assert response.status_code == 200

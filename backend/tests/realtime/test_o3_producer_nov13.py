@@ -268,13 +268,11 @@ def test_judged_leg_gate_reads_only_the_packages_legs(monkeypatch):
     assert loader._o3_judged_instrument_ids(Cursor(), plan) == (11, 12)
 
 
-def test_switch_is_off_by_default(monkeypatch):
+def test_o3_inputs_are_permanent(monkeypatch):
     from realtime.advanced_options_o3_inputs import o3_inputs_enabled
 
-    monkeypatch.delenv("REALTIME_V3_O3_INPUTS", raising=False)
-    assert not o3_inputs_enabled()
-    monkeypatch.setenv("REALTIME_V3_O3_INPUTS", "on")
-    assert o3_inputs_enabled()
+    monkeypatch.setenv("REALTIME_V3_O3_INPUTS", "OFF")  # ignored since r189 (was ON)
+    assert o3_inputs_enabled() is True
 
 
 def test_outcomes_name_each_underlyings_reasons():

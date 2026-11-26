@@ -67,19 +67,20 @@ SESSION_REQUEST_CEILING = 12_000
 # the Options scheduler (the only role that captures breadth). Unset / blank = SESSION_REQUEST_CEILING: the scope, its
 # sha256 and every reservation exactly as before. Otherwise a whole number in [MINIMUM, MAXIMUM]; anything else stops
 # the scheduler at start. The decoded-byte ceiling follows (requests x ACCOUNTED_RESPONSE_BYTE_CEILING) as before; the
-# provider account ceilings (`provider_budget`, 64,000 requests / 512 GiB) are not changed. The scope's sha256 includes
+# provider account ceilings (`provider_budget`, 1,000,000 requests since Nov 26 - was 64,000 - / 512 GiB) are not changed. The scope's sha256 includes
 # its ceiling, so a value changed mid-session starts a new breadth scope count (the requests already made still count
 # against the account ceiling): set it before the first window.
 SESSION_REQUEST_CEILING_ENV = "REALTIME_V3_BREADTH_SESSION_REQUEST_CEILING"
 SESSION_REQUEST_CEILING_SETTING_EVENT = "OPTIONS_BREADTH_REQUEST_CEILING_SETTING"
 MINIMUM_SESSION_REQUEST_CEILING = 1_000
-# Half of MASSIVE_ADVANCED_ACCOUNT_REQUEST_CEILING: every other scope of the session keeps at least 32,000 requests.
-MAXIMUM_SESSION_REQUEST_CEILING = 32_000
+# Nov 26 2026 (user: the data package sets no API request limit): was 32,000 (half of the old 64,000 account
+# ceiling). Now half of the 1,000,000 runaway guard, so the setting can follow need; the default stays 12,000.
+MAXIMUM_SESSION_REQUEST_CEILING = 500_000
 
 
 def session_request_ceiling(environ=None) -> int:
     """The breadth scope's request ceiling from REALTIME_V3_BREADTH_SESSION_REQUEST_CEILING (unset or blank = 12,000);
-    a value that is not a whole number in [1,000, 32,000] raises."""
+    a value that is not a whole number in [1,000, 500,000] raises."""
     raw = (os.environ if environ is None else environ).get(SESSION_REQUEST_CEILING_ENV)
     text = str(raw or "").strip()
     if not text:
@@ -851,26 +852,11 @@ def breadth_screener_row(row: Mapping[str, object]) -> dict[str, object]:
     }
 
 
-BREADTH_ROW_CACHE_SWITCH = "REALTIME_V2_FLOW_BREADTH_CACHE"
+# R47 (Nov 12) breadth row cache: the built rows are kept per process and reused while the stored rows are unchanged.
+# Permanent since r189 (Nov 26 2026); was REALTIME_V2_FLOW_BREADTH_CACHE=ON.
 _BREADTH_ROW_CACHE_SIZE = 2
 _BREADTH_ROW_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
 _BREADTH_ROW_CACHE_LOCK = threading.Lock()
-
-
-BREADTH_LATEST_CAPTURE_SWITCH = "REALTIME_V2_BREADTH_LATEST_CAPTURE_ONLY"
-
-
-def breadth_latest_capture_only() -> bool:
-    """R55 (Nov 12 night): the current-rows table keeps rows of contracts that left the band in earlier captures (4-86
-    per name at the Nov 12 close). `ON` reads only each underlying's latest capture (the rows sharing its newest
-    `observed_at`; a FAILED/PARTIAL capture writes no rows, R48, so that is the last COMPLETE one); anything else (the
-    default) reads every current row as before."""
-    return os.environ.get(BREADTH_LATEST_CAPTURE_SWITCH, "OFF").strip().upper() == "ON"
-
-
-def breadth_row_cache_enabled() -> bool:
-    """R47: `ON` keeps built breadth rows per process; anything else (the default) builds them on every read."""
-    return os.environ.get(BREADTH_ROW_CACHE_SWITCH, "OFF").strip().upper() == "ON"
 
 
 def _breadth_rows_identity(cursor, session_date, underlyings, available_by) -> tuple:
@@ -920,27 +906,27 @@ def load_breadth_screener_rows_cursor(
 ) -> tuple[list[dict[str, object]], dict[str, dict[str, object]]]:
     """The breadth rows visible at `available_by` and, per underlying, its latest capture (for the freshness label).
 
-    R47 (Nov 12): with `REALTIME_V2_FLOW_BREADTH_CACHE=ON` the built rows are kept per process and reused while the
-    stored rows are unchanged (one build per capture instead of one per page poll); off (the default) reads as before."""
-    cache_key, rows = None, None
-    if breadth_row_cache_enabled():
-        cache_key = (session_date, tuple(sorted({str(item) for item in underlyings})),
-                     _breadth_rows_identity(cursor, session_date, underlyings, available_by))
-        cached = _breadth_row_cache_get(cache_key)
-        rows = None if cached is None else list(cached)
+    R47 (Nov 12): the built rows are kept per process and reused while the stored rows are unchanged (one build per
+    capture instead of one per page poll). Permanent since r189 (Nov 26 2026); was REALTIME_V2_FLOW_BREADTH_CACHE=ON.
+    R55 (Nov 12 night): the current-rows table keeps rows of contracts that left the band in earlier captures (4-86 per
+    name at the Nov 12 close), so only each underlying's latest capture is read (the rows sharing its newest
+    `observed_at`; a FAILED/PARTIAL capture writes no rows, R48, so that is the last COMPLETE one). Permanent since
+    r189 (Nov 26 2026); was REALTIME_V2_BREADTH_LATEST_CAPTURE_ONLY=ON."""
+    cache_key = (session_date, tuple(sorted({str(item) for item in underlyings})),
+                 _breadth_rows_identity(cursor, session_date, underlyings, available_by))
+    cached = _breadth_row_cache_get(cache_key)
+    rows = None if cached is None else list(cached)
     if rows is None:
-        latest_only = breadth_latest_capture_only()
         cursor.execute(
             "SELECT breadth.*,catalog.contract_id FROM rt.option_breadth_current AS breadth "
             "LEFT JOIN ref.option_contracts AS catalog ON catalog.contract_ticker=breadth.contract_ticker "
             "WHERE breadth.session_date=%s AND breadth.underlying=ANY(%s) AND breadth.observed_at<=%s"
             # R55: one uncorrelated (hashed) subquery for every underlying's latest capture; a correlated max() per row
             # rescanned the underlying's rows for each row (no observed_at index): SPY 24 s cold on the r99 copy.
-            + (" AND (breadth.underlying,breadth.observed_at) IN (SELECT latest.underlying,max(latest.observed_at) "
-               "FROM rt.option_breadth_current AS latest WHERE latest.session_date=%s AND latest.underlying=ANY(%s) "
-               "AND latest.observed_at<=%s GROUP BY latest.underlying)" if latest_only else ""),
-            (session_date, list(underlyings), available_by,
-             *((session_date, list(underlyings), available_by) if latest_only else ())),
+            " AND (breadth.underlying,breadth.observed_at) IN (SELECT latest.underlying,max(latest.observed_at) "
+            "FROM rt.option_breadth_current AS latest WHERE latest.session_date=%s AND latest.underlying=ANY(%s) "
+            "AND latest.observed_at<=%s GROUP BY latest.underlying)",
+            (session_date, list(underlyings), available_by, session_date, list(underlyings), available_by),
         )
         # The API reads with a dict cursor; other callers with a tuple cursor. Both shapes give the same rows.
         columns = [column[0] for column in cursor.description]
@@ -948,9 +934,8 @@ def load_breadth_screener_rows_cursor(
             breadth_screener_row(dict(values) if isinstance(values, Mapping) else dict(zip(columns, values)))
             for values in cursor.fetchall()
         ]
-        if cache_key is not None:
-            _breadth_row_cache_put(cache_key, tuple(rows))
-            _LOGGER.info("advanced_options_breadth_rows_built rows=%d underlyings=%d", len(rows), len(cache_key[1]))
+        _breadth_row_cache_put(cache_key, tuple(rows))
+        _LOGGER.info("advanced_options_breadth_rows_built rows=%d underlyings=%d", len(rows), len(cache_key[1]))
     names = ("underlying", "state", "observed_at", "contracts", "reason")
 
     def latest(complete_only):

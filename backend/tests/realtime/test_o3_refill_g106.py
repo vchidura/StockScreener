@@ -1,4 +1,5 @@
-"""G106 O3 refill (Nov 19): REALTIME_V3_O3_REFILL OFF / RECORD / ON on the O3 input producer.
+"""G106 O3 refill (Nov 19) on the O3 input producer: ON permanently since r189 (was REALTIME_V3_O3_REFILL=ON; the key
+is ignored). The build function still takes OFF / RECORD / ON (the pure tests below pin all three).
 
 The review's case (G106_DETECTOR_QUALITY_REVIEW_20261118 section 3): SPY puts 585/588/591/594/597, structural
 invalidation 593. Today the two highest credit/width verticals (597/594, 594/591) take both slots and both fail; the
@@ -207,32 +208,23 @@ def shorts(build):
 
 # --- the switch and the policy ---------------------------------------------------------------------------------------
 
-def test_switch_values_and_invalid_value_raises():
-    from realtime.advanced_options_o3_refill import o3_refill_mode
+@pytest.mark.parametrize("old_key", (None, " ", "OFF", "RECORD", "bogus"))
+def test_the_refill_is_on_whatever_the_old_key_says(monkeypatch, old_key):
+    from realtime.advanced_options_o3_refill import o3_refill_mode, o3_refill_mode_or_off
 
-    assert o3_refill_mode({}) is O3RefillMode.OFF
-    assert o3_refill_mode({O3_REFILL_SETTING: " "}) is O3RefillMode.OFF
-    assert o3_refill_mode({O3_REFILL_SETTING: "record"}) is O3RefillMode.RECORD
-    assert o3_refill_mode({O3_REFILL_SETTING: " On "}) is O3RefillMode.ON
-    for bad in ("1", "TRUE", "RECORDING", "enabled"):
-        with pytest.raises(ValueError, match=O3_REFILL_SETTING):
-            o3_refill_mode({O3_REFILL_SETTING: bad})
-
-
-def test_producer_reads_an_invalid_value_as_off_and_never_raises(monkeypatch):
-    from realtime.advanced_options_o3_refill import o3_refill_mode_or_off
-
-    monkeypatch.setenv(O3_REFILL_SETTING, "bogus")
-    assert o3_refill_mode_or_off() is O3RefillMode.OFF
-    monkeypatch.setenv(O3_REFILL_SETTING, "RECORD")
-    assert o3_refill_mode_or_off() is O3RefillMode.RECORD
+    if old_key is None:
+        monkeypatch.delenv(O3_REFILL_SETTING, raising=False)
+    else:
+        monkeypatch.setenv(O3_REFILL_SETTING, old_key)
+    assert o3_refill_mode() is O3RefillMode.ON
+    assert o3_refill_mode({O3_REFILL_SETTING: "OFF"}) is O3RefillMode.ON
+    assert o3_refill_mode_or_off() is O3RefillMode.ON
 
 
-def test_window_service_start_checks_the_switch():
+def test_the_window_service_no_longer_checks_a_switch():
     source_text = (Path(producer.__file__).parents[1] / "scripts" / "run_advanced_options_v3_production.py").read_text(
         encoding="utf-8")
-    start = source_text.index("if kind is AdvancedOptionsProcessKind.WINDOW:")
-    assert "o3_refill_mode()" in source_text[start:source_text.index("provider = None", start)]
+    assert "o3_refill_mode" not in source_text
 
 
 def test_policy_is_pinned():
@@ -507,34 +499,19 @@ def _today_line(lines):
     return value
 
 
-@pytest.mark.parametrize("name", ["spy_593", "spy_595", "aapl_confirmed"])
-def test_record_writes_exactly_what_off_writes(monkeypatch, capsys, name):
-    off, off_writes, off_sql, off_lines = _produce(monkeypatch, capsys, None, name)
-    rec, rec_writes, rec_sql, rec_lines = _produce(monkeypatch, capsys, "RECORD", name)
-    assert off.status == rec.status == "COMPLETE"
-    assert rec_writes == off_writes and (rec.written, rec.records) == (off.written, off.records)
-    assert off_sql == [] and rec_sql == ["SAVEPOINT o3_refill_record", "RELEASE SAVEPOINT o3_refill_record"]
-    assert _today_line(rec_lines) == _today_line(off_lines)
-    assert not any(row.startswith("O3_REFILL") for row in off_lines)
-    refill_lines = [row for row in rec_lines if row.startswith("O3_REFILL")]
-    assert len(refill_lines) == 1 and refill_lines[0].startswith("O3_REFILL_RECORD {")
-
-
-def test_on_writes_the_refill_records(monkeypatch, capsys):
-    off, off_writes, _sql, _lines = _produce(monkeypatch, capsys, None, "spy_593")
-    on, on_writes, on_sql, on_lines = _produce(monkeypatch, capsys, "ON", "spy_593")
-    assert [row[0] for row in off_writes] == ["no_input"] and off.written == 0
+@pytest.mark.parametrize("old_key", (None, "OFF", "RECORD", "ON"))
+def test_the_producer_writes_the_refill_records(monkeypatch, capsys, old_key):
+    on, on_writes, on_sql, on_lines = _produce(monkeypatch, capsys, old_key, "spy_593")
     assert [row[0] for row in on_writes] == ["record", "record"] and on.written == 2 and on_sql == []
     assert sum(row.startswith("O3_REFILL_RECORD {") for row in on_lines) == 1
 
 
-def test_a_producer_failure_still_gives_one_failed_refill_line(monkeypatch, capsys):
-    result, writes, _sql, lines = _produce(monkeypatch, capsys, "RECORD", fail=True)
+@pytest.mark.parametrize("old_key", (None, "OFF"))
+def test_a_producer_failure_still_gives_one_failed_refill_line(monkeypatch, capsys, old_key):
+    result, writes, _sql, lines = _produce(monkeypatch, capsys, old_key, fail=True)
     assert result.status == "UNAVAILABLE" and writes == []
     refill_lines = [row for row in lines if row.startswith("O3_REFILL")]
     assert len(refill_lines) == 1 and refill_lines[0].startswith("O3_REFILL_RECORD_FAILED {")
-    off, _writes, _sql, off_lines = _produce(monkeypatch, capsys, None, fail=True)
-    assert off.status == "UNAVAILABLE" and not any(row.startswith("O3_REFILL") for row in off_lines)
 
 
 def test_build_cursor_passes_the_mode_and_the_savepoint(monkeypatch):

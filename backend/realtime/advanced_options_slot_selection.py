@@ -9,19 +9,15 @@ contracts held 10% of the tradable premium (16% of volume) at the close. Replaye
 23.5% / 27.3% of the tradable premium / volume overall (today's code 13.1% / 18.0%) and won on every day, with more
 debit-vertical-ready, OS (both sides) and O3 (adjacent strikes) contracts and about as many O1-ready (3x OI) ones.
 
-`REALTIME_V3_OPTIONS_SLOT_SELECTION`, read by the Options lifecycle service (`realtime-v3-options-lifecycle`,
-`scripts/run_advanced_options_v3_lifecycle.py`) at start; the selection runs in its CAPACITY_SHARDS stage
+Permanent since r189 (Nov 26 2026); was `REALTIME_V3_OPTIONS_SLOT_SELECTION=ON` and
+`REALTIME_V3_OPTIONS_SLOT_SELECTION_POLICY=v3` on the Options lifecycle service (`realtime-v3-options-lifecycle`; the
+keys are ignored now). The selection runs in its CAPACITY_SHARDS stage
 (`PostgresAutomaticOptionsPreparationExecutor._allocate_capture`, once per session, after the open capture), AFTER the
-AL8 allocation (whatever `REALTIME_V3_OPTIONS_SLOT_SIDE_BALANCE` decided is "today's set" here):
-| OFF (default, unset, blank) | today's allocation byte for byte: no database read, no second allocation, no log line |
-| RECORD | the allocation used and everything stored are exactly OFF's; the rule's set is computed alongside (the same
-           restricted allocation ON would store) and only logged: `OPTIONS_SLOT_SELECTION_RECORD {json}` lines (one
-           summary, then one per underlying); never raises (a failure logs `OPTIONS_SLOT_SELECTION_RECORD_FAILED`) |
-| ON | the rule's allocation is used and stored, the same lines with `applied` true. Any failure of the rule (input read,
-       restricted allocation, a shortfall it cannot repair) logs `OPTIONS_SLOT_SELECTION_RECORD_FAILED` and keeps
-       today's allocation: the stage never fails because of AL11 |
-Any other value (any case accepted for the three) and the lifecycle service refuses to start; a value other than OFF
-with a non-v4 admission profile also refuses.
+AL8 allocation (whatever `REALTIME_V3_OPTIONS_SLOT_SIDE_BALANCE` decided is "today's set" here): the rule's allocation
+(policy v3) is used and stored, with `OPTIONS_SLOT_SELECTION_RECORD {json}` lines (one summary, then one per
+underlying, `applied` true). Any failure of the rule (input read, restricted allocation, a shortfall it cannot repair)
+logs `OPTIONS_SLOT_SELECTION_RECORD_FAILED` and keeps today's allocation: the stage never fails because of AL11.
+It needs the v4 admission profile (another profile skips it).
 
 Rule (`SLOT_SELECTION_POLICY`, per underlying, same capacity: each underlying keeps exactly the number of contracts
 today's allocation gave it, 24 at 16 names, the same budget and shard limits):
@@ -46,8 +42,8 @@ The set is then allocated by the normal V4 allocation over the chosen candidates
 balance flag, allocation hash as usual); a name the allocation would not fully keep falls back to today's picks and the
 allocation runs once more.
 
-Policy v3 (Nov 19 2026, `REALTIME_V3_OPTIONS_SLOT_SELECTION_POLICY` on the same service: unset / blank / `v2` = the
-v2 rule above byte for byte, `v3` = this, anything else and the lifecycle service refuses to start). Cause: on Nov 18
+Policy v3 (Nov 19 2026; the only policy since r189: the v2 rule above runs inside it, for the `v2_minus_v3` /
+`v3_minus_v2` comparison only). Cause: on Nov 18
 the v2 rule held more premium and volume on every name but fewer O1-ready legs (28 vs 51) and one fewer O1 leg with a
 vertical partner (20 vs 21): its previous-volume ranking dropped nearly every SPY / QQQ / IWM leg that reached 3x its
 open interest (1 vs 18), mostly 1-2 DTE contracts. v3 keeps v2's ranking and, on the protected products (index ETFs
@@ -66,13 +62,11 @@ underlying line also lists the protected legs (and why) and the v2 picks it diff
 from __future__ import annotations
 
 import json
-import os
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from enum import Enum
 from types import MappingProxyType
 from typing import Callable, Iterable, Mapping
 
@@ -86,10 +80,8 @@ from .advanced_options_activity_momentum_c6 import (
 from .advanced_options_selection_c6 import OptionSide
 from .contracts import canonical_sha256
 
-SLOT_SELECTION_SETTING = "REALTIME_V3_OPTIONS_SLOT_SELECTION"
 SLOT_SELECTION_RECORD_EVENT = "OPTIONS_SLOT_SELECTION_RECORD"
 SLOT_SELECTION_RECORD_FAILED_EVENT = "OPTIONS_SLOT_SELECTION_RECORD_FAILED"
-SLOT_SELECTION_SETTING_EVENT = "OPTIONS_SLOT_SELECTION_SETTING"
 SLOT_SELECTION_POLICY = MappingProxyType({
     "version": "options-slot-selection-v2",
     "score": "PREVIOUS_SESSION_VOLUME_THEN_PRIOR_OI_THEN_TICKER",
@@ -105,8 +97,7 @@ SLOT_SELECTION_POLICY = MappingProxyType({
     "side_balance": "WHEN_REALTIME_V3_OPTIONS_SLOT_SIDE_BALANCE_IS_ON",
 })
 SLOT_SELECTION_POLICY_SHA256 = canonical_sha256(dict(SLOT_SELECTION_POLICY))
-# G106 AL11 v3 (Nov 19): which rule the selection runs; unset / blank / v2 = SLOT_SELECTION_POLICY above, unchanged.
-SLOT_SELECTION_POLICY_SETTING = "REALTIME_V3_OPTIONS_SLOT_SELECTION_POLICY"
+# G106 AL11 v3 (Nov 19; the only policy since r189): SLOT_SELECTION_POLICY above is its base and its v2 comparison.
 SLOT_SELECTION_POLICY_V3 = MappingProxyType({
     **SLOT_SELECTION_POLICY,
     "version": "options-slot-selection-v3",
@@ -125,56 +116,10 @@ SLOT_SELECTION_POLICY_V3 = MappingProxyType({
     "partner_minimum_previous_volume": 100,
 })
 SLOT_SELECTION_POLICY_V3_SHA256 = canonical_sha256(dict(SLOT_SELECTION_POLICY_V3))
-SLOT_SELECTION_POLICIES = MappingProxyType({"v2": SLOT_SELECTION_POLICY, "v3": SLOT_SELECTION_POLICY_V3})
 _MINIMUM_ABS_DELTA = Decimal(SLOT_SELECTION_POLICY["minimum_abs_delta"])
 _MAXIMUM_ABS_DELTA = Decimal(SLOT_SELECTION_POLICY["maximum_abs_delta"])
 # Docker splits a log line over 16 KiB: one line per underlying (24 contracts each way at most).
 _CONTRACT_LIST_LIMIT = 30
-
-
-class SlotSelectionMode(str, Enum):
-    OFF = "OFF"
-    RECORD = "RECORD"
-    ON = "ON"
-
-
-def slot_selection_mode(environ: Mapping[str, str] | None = None) -> SlotSelectionMode:
-    """`REALTIME_V3_OPTIONS_SLOT_SELECTION`; unset or blank is OFF. Anything but OFF, RECORD or ON raises."""
-    raw = (os.environ if environ is None else environ).get(SLOT_SELECTION_SETTING)
-    return parse_slot_selection_mode(raw)
-
-
-def parse_slot_selection_mode(raw: object) -> SlotSelectionMode:
-    if isinstance(raw, SlotSelectionMode):
-        return raw
-    if raw is not None and not isinstance(raw, str):
-        raise ValueError(f"{SLOT_SELECTION_SETTING} must be OFF, RECORD or ON, not {raw!r}")
-    value = (raw or "").strip().upper() or SlotSelectionMode.OFF.value
-    try:
-        return SlotSelectionMode(value)
-    except ValueError:
-        raise ValueError(f"{SLOT_SELECTION_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
-
-
-def parse_slot_selection_policy(raw: object) -> Mapping[str, object]:
-    """`REALTIME_V3_OPTIONS_SLOT_SELECTION_POLICY`: unset / blank / `v2` (or its version name) = v2, `v3` (or its
-    version name) = v3, any case. Anything else raises (the lifecycle service does not start)."""
-    if isinstance(raw, Mapping):
-        if any(raw is policy for policy in SLOT_SELECTION_POLICIES.values()):
-            return raw
-        raise ValueError(f"{SLOT_SELECTION_POLICY_SETTING} must be v2 or v3")
-    if raw is not None and not isinstance(raw, str):
-        raise ValueError(f"{SLOT_SELECTION_POLICY_SETTING} must be v2 or v3, not {raw!r}")
-    value = (raw or "").strip().lower() or "v2"
-    for key, policy in SLOT_SELECTION_POLICIES.items():
-        if value in (key, str(policy["version"])):
-            return policy
-    raise ValueError(f"{SLOT_SELECTION_POLICY_SETTING} must be v2 or v3, not {raw!r}")
-
-
-def slot_selection_policy(environ: Mapping[str, str] | None = None) -> Mapping[str, object]:
-    """The policy the lifecycle's selection runs (read once at start)."""
-    return parse_slot_selection_policy((os.environ if environ is None else environ).get(SLOT_SELECTION_POLICY_SETTING))
 
 
 def _print_line(event: str, document: Mapping[str, object]) -> None:
@@ -432,7 +377,7 @@ class SlotSelectionPlan:
     side_balance: bool
     previous: PreviousSessionChain | None
     underlyings: dict[str, UnderlyingPlan] = field(default_factory=dict)
-    policy: Mapping[str, object] = field(default_factory=lambda: SLOT_SELECTION_POLICY)
+    policy: Mapping[str, object] = field(default_factory=lambda: SLOT_SELECTION_POLICY_V3)
 
     @property
     def chosen(self) -> frozenset[str]:
@@ -458,11 +403,10 @@ def plan_slot_selection(
     session_date: date,
     previous: PreviousSessionChain | None,
     side_balance: bool,
-    policy: Mapping[str, object] | None = None,
 ) -> SlotSelectionPlan:
-    """Rules 1-6 per underlying of today's allocation (v3: after the protected legs); a pure function of its inputs."""
-    policy = parse_slot_selection_policy(SLOT_SELECTION_POLICY if policy is None else policy)
-    v3 = policy is SLOT_SELECTION_POLICY_V3
+    """Rules 1-6 per underlying of today's allocation, after policy v3's protected legs (the v2 picks kept for the
+    comparison); a pure function of its inputs."""
+    policy = SLOT_SELECTION_POLICY_V3
     off_rows = _selected_rows(off)
     by_underlying: dict[str, list[ActivityMomentumCandidate]] = {}
     for row in candidates:
@@ -544,13 +488,12 @@ def plan_slot_selection(
             return picks, same_day_count, topped_up
 
         protected: list[tuple[ActivityMomentumCandidate, str]] = []
-        if v3:
-            v2_picks, _, _ = rule_picks([])
-            entry.v2_chosen = tuple(sorted(row.contract_ticker for row in v2_picks[: entry.target]))
-            if product in policy["protect_products"]:
-                protected = protected_legs(today, target=entry.target, previous=previous, session_date=session_date,
-                                           policy=policy)
-            entry.protected = tuple((row.contract_ticker, why) for row, why in protected)
+        v2_picks, _, _ = rule_picks([])
+        entry.v2_chosen = tuple(sorted(row.contract_ticker for row in v2_picks[: entry.target]))
+        if product in policy["protect_products"]:
+            protected = protected_legs(today, target=entry.target, previous=previous, session_date=session_date,
+                                       policy=policy)
+        entry.protected = tuple((row.contract_ticker, why) for row, why in protected)
         picks, entry.same_day, entry.topped_up = rule_picks([row for row, _ in protected])
         entry.chosen = tuple(sorted(row.contract_ticker for row in picks[: entry.target]))
     return plan
@@ -635,7 +578,6 @@ def _contract(row: ActivityMomentumCandidate, session_date, previous) -> dict[st
 
 def slot_selection_documents(
     *,
-    mode: SlotSelectionMode,
     plan: SlotSelectionPlan,
     candidates: Iterable[ActivityMomentumCandidate],
     off: ActivityMomentumAllocation,
@@ -648,13 +590,13 @@ def slot_selection_documents(
     session_date = plan.session_date
     previous = plan.previous
     policy = plan.policy
-    v3 = policy is SLOT_SELECTION_POLICY_V3
     common = {
-        "mode": mode.value,
-        "applied": mode is SlotSelectionMode.ON,
+        # The selection is always used (r189): the fields keep their values of the ON mode.
+        "mode": "ON",
+        "applied": True,
         "session_date": str(session_date),
         "policy_version": policy["version"],
-        "policy_sha256": SLOT_SELECTION_POLICY_V3_SHA256 if v3 else SLOT_SELECTION_POLICY_SHA256,
+        "policy_sha256": SLOT_SELECTION_POLICY_V3_SHA256,
         "side_balance": plan.side_balance,
         "off_allocation_sha256": off.allocation_sha256,
         "selection_allocation_sha256": selected.allocation_sha256,
@@ -677,17 +619,15 @@ def slot_selection_documents(
         totals["dropped"] += len(dropped)
         totals["topped_up"] += entry.topped_up
         totals["same_day"] += entry.same_day
-        extra: dict[str, object] = {}
-        if v3:
-            why = Counter(reason for _, reason in entry.protected)
-            totals["protected_o1_ready"] += why["O1_READY"]
-            totals["protected_partner"] += why["PARTNER"]
-            v2_chosen = set(entry.chosen if entry.v2_chosen is None else entry.v2_chosen)
-            extra = {
-                "protected": [[ticker, reason] for ticker, reason in entry.protected],
-                "v2_minus_v3": sorted(v2_chosen - set(entry.chosen)),
-                "v3_minus_v2": sorted(set(entry.chosen) - v2_chosen),
-            }
+        why = Counter(reason for _, reason in entry.protected)
+        totals["protected_o1_ready"] += why["O1_READY"]
+        totals["protected_partner"] += why["PARTNER"]
+        v2_chosen = set(entry.chosen if entry.v2_chosen is None else entry.v2_chosen)
+        extra = {
+            "protected": [[ticker, reason] for ticker, reason in entry.protected],
+            "v2_minus_v3": sorted(v2_chosen - set(entry.chosen)),
+            "v3_minus_v2": sorted(set(entry.chosen) - v2_chosen),
+        }
         lines.append({
             **common,
             "part": "underlying",
@@ -743,16 +683,14 @@ def slot_selection_documents(
             "selection": _coverage(new_all, previous, None),
         },
         "policy": dict(policy),
+        "protected": {"o1_ready": totals["protected_o1_ready"], "partner": totals["protected_partner"]},
     }
-    if v3:
-        summary["protected"] = {"o1_ready": totals["protected_o1_ready"], "partner": totals["protected_partner"]}
     return [summary, *lines]
 
 
-# ------------------------------------------------------------------------------------------------- switch
+# ------------------------------------------------------------------------------------------------- allocation
 def allocate_with_slot_selection(
     *,
-    mode: SlotSelectionMode | str,
     used: ActivityMomentumAllocation,
     profile,
     resolution,
@@ -763,18 +701,12 @@ def allocate_with_slot_selection(
     resolve: Callable[[tuple[ActivityMomentumCandidate, ...]], object],
     allocate: Callable[[object], ActivityMomentumAllocation],
     emit: Callable[[str, Mapping[str, object]], None] = _print_line,
-    policy: Mapping[str, object] | str | None = None,
 ) -> ActivityMomentumAllocation:
-    """The lifecycle's allocation under the switch. `used` is today's (after AL8). OFF: `used`, nothing else (no read,
-    no call). RECORD: `used`; the rule's allocation is computed and logged only. ON: the rule's allocation, or `used`
-    when the rule fails (logged). Never raises once the mode is valid and the profile is v4. `policy`: v2 (None, the
-    default) or v3 (`parse_slot_selection_policy`); an invalid one raises."""
-    mode = parse_slot_selection_mode(mode)
-    policy = parse_slot_selection_policy(policy)
-    if mode is SlotSelectionMode.OFF:
-        return used
+    """The lifecycle's allocation (permanent since r189; was REALTIME_V3_OPTIONS_SLOT_SELECTION=ON, POLICY=v3). `used`
+    is today's (after AL8). The rule's allocation (policy v3), or `used` when the rule fails (logged). A profile other
+    than v4 keeps `used` (no read, no call). Never raises."""
     if profile.version != V4_ACTIVITY_MOMENTUM_PROFILE_VERSION:
-        raise ValueError(f"{SLOT_SELECTION_SETTING} requires the v4 admission profile")
+        return used
     rows = tuple(candidates)
     try:
         try:
@@ -782,7 +714,7 @@ def allocate_with_slot_selection(
         except Exception as error:  # noqa: BLE001 - a missing input keeps today's selection
             chain = None
             emit(SLOT_SELECTION_RECORD_FAILED_EVENT, {
-                "mode": mode.value,
+                "mode": "ON",
                 "session_date": str(session_date),
                 "stage": "PREVIOUS_CHAIN",
                 "error": f"{type(error).__name__}: {error}"[:500],
@@ -795,20 +727,18 @@ def allocate_with_slot_selection(
             session_date=session_date,
             previous=chain,
             side_balance=side_balance,
-            policy=policy,
         )
         selection = (
             used
             if not any(entry.applied for entry in plan.underlyings.values())
             else allocate_slot_selection(plan, candidates=rows, resolve=resolve, allocate=allocate)
         )
-        for document in slot_selection_documents(mode=mode, plan=plan, candidates=rows, off=used,
-                                                 selected=selection):
+        for document in slot_selection_documents(plan=plan, candidates=rows, off=used, selected=selection):
             emit(SLOT_SELECTION_RECORD_EVENT, document)
     except Exception as error:  # noqa: BLE001 - AL11 never fails the stage
         try:
             emit(SLOT_SELECTION_RECORD_FAILED_EVENT, {
-                "mode": mode.value,
+                "mode": "ON",
                 "session_date": str(session_date),
                 "stage": "SELECTION",
                 "kept": "TODAY",
@@ -817,18 +747,4 @@ def allocate_with_slot_selection(
         except Exception:  # noqa: BLE001
             pass
         return used
-    return selection if mode is SlotSelectionMode.ON else used
-
-
-def log_slot_selection_setting(mode: SlotSelectionMode, policy: Mapping[str, object] | None = None) -> None:
-    """One start line on the lifecycle service (the operator's check right after the deploy)."""
-    try:
-        policy = SLOT_SELECTION_POLICY if policy is None else policy
-        _print_line(SLOT_SELECTION_SETTING_EVENT, {
-            "mode": mode.value,
-            "setting": SLOT_SELECTION_SETTING,
-            "policy_version": policy["version"],
-            **({} if policy is SLOT_SELECTION_POLICY else {"policy_setting": SLOT_SELECTION_POLICY_SETTING}),
-        })
-    except Exception:  # noqa: BLE001
-        pass
+    return selection

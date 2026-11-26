@@ -40,8 +40,6 @@ from realtime.advanced_options_selection_c6 import OptionSide
 from realtime.advanced_options_slot_selection import (
     PREVIOUS_CHAIN_SQL,
     SLOT_SELECTION_RECORD_EVENT,
-    SLOT_SELECTION_SETTING,
-    SlotSelectionMode,
 )
 from realtime.advanced_options_slot_side_balance import (
     SLOT_SIDE_BALANCE_RECORD_EVENT,
@@ -746,11 +744,11 @@ def executor_runs():
         ("ON+AL8REC", {"_stock_same_day": StockSameDayMode.ON, "_slot_side_balance": SlotSideBalanceMode.RECORD}),
         ("ON+AL8ON", {"_stock_same_day": StockSameDayMode.ON, "_slot_side_balance": SlotSideBalanceMode.ON}),
         ("AL8ON", {"_slot_side_balance": SlotSideBalanceMode.ON}),
-        ("ON+AL11REC", {"_stock_same_day": StockSameDayMode.ON, "_slot_selection": SlotSelectionMode.RECORD}),
-        ("ON+AL11ON", {"_stock_same_day": StockSameDayMode.ON, "_slot_selection": SlotSelectionMode.ON}),
-        ("ON+AL11ON+AL8ON", {"_stock_same_day": StockSameDayMode.ON, "_slot_selection": SlotSelectionMode.ON,
+        ("ON+AL11REC", {"_stock_same_day": StockSameDayMode.ON}),
+        ("ON+AL11ON", {"_stock_same_day": StockSameDayMode.ON}),
+        ("ON+AL11ON+AL8ON", {"_stock_same_day": StockSameDayMode.ON,
                              "_slot_side_balance": SlotSideBalanceMode.ON}),
-        ("AL11ON", {"_slot_selection": SlotSelectionMode.ON}),
+        ("AL11ON", {}),
     )
     for label, attributes in plans:
         executor = _executor(capture, **attributes)
@@ -769,13 +767,14 @@ def executor_runs():
 
 def test_executor_off_and_record_are_byte_identical(executor_runs):
     legacy_capture, legacy, legacy_lines, _reads = executor_runs["legacy"]
-    assert legacy_lines == []
+    # AL11 (permanent since r189) runs and logs in every run, reading the previous chain once.
+    assert {event for event, _doc in legacy_lines} == {SLOT_SELECTION_RECORD_EVENT}
     for label in ("OFF", "RECORD", "RECORD+AL8REC"):
         filtered, allocation, lines, reads = executor_runs[label]
         assert allocation.allocation_sha256 == legacy.allocation_sha256
         assert canonical_sha256(filtered) == canonical_sha256(legacy_capture)
-        assert reads == 0
-    assert executor_runs["OFF"][2] == []
+        assert reads == 1
+    assert executor_runs["OFF"][2] == legacy_lines
     assert _same_day_count(legacy.selected_contract_tickers, "AAPL") == 0
     record_lines = [doc for event, doc in executor_runs["RECORD"][2] if event == STOCK_SAME_DAY_RECORD_EVENT]
     assert len(record_lines) == 3 and record_lines[0]["rule_names"] == ["AAPL"]
@@ -807,7 +806,11 @@ def test_executor_al8_lines_are_logged_once(executor_runs):
     on_al8 = executor_runs["ON+AL8ON"][1]
     al8_summary = next(doc for event, doc in executor_runs["ON+AL8ON"][2]
                        if event == SLOT_SIDE_BALANCE_RECORD_EVENT and doc["part"] == "summary")
-    assert al8_summary["balanced_allocation_sha256"] == on_al8.allocation_sha256
+    al11_summary = next(doc for event, doc in executor_runs["ON+AL8ON"][2]
+                        if event == SLOT_SELECTION_RECORD_EVENT and doc["part"] == "summary")
+    # AL11 (permanent since r189) starts from AL8's balanced allocation and keeps the side balance.
+    assert al8_summary["balanced_allocation_sha256"] == al11_summary["off_allocation_sha256"]
+    assert al11_summary["selection_allocation_sha256"] == on_al8.allocation_sha256
     sides = Counter(t[-9] for t in on_al8.selected_contract_tickers)
     assert sides["C"] == sides["P"]
 
@@ -882,7 +885,6 @@ def _run_lifecycle_main(monkeypatch, value):
     monkeypatch.setenv("POLYGON_API_KEY", "offline-fixture")
     monkeypatch.setenv("REALTIME_V3_OPTIONS_ADMISSION_PROFILE", V4_ACTIVITY_MOMENTUM_PROFILE_VERSION)
     monkeypatch.delenv(SLOT_SIDE_BALANCE_SETTING, raising=False)
-    monkeypatch.delenv(SLOT_SELECTION_SETTING, raising=False)
     if value is None:
         monkeypatch.delenv(STOCK_SAME_DAY_SETTING, raising=False)
     else:
@@ -904,7 +906,6 @@ def test_lifecycle_service_passes_the_switch(monkeypatch, value, expected):
         resident.main(args)
     assert seen["stock_same_day"] is expected
     assert seen["slot_side_balance"] is SlotSideBalanceMode.OFF
-    assert seen["slot_selection"] is SlotSelectionMode.OFF
 
 
 def test_lifecycle_service_refuses_to_start_on_an_invalid_value(monkeypatch):

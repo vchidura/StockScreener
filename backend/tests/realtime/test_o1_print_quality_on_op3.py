@@ -239,15 +239,23 @@ def test_on_a_failed_read_keeps_todays_selection(monkeypatch, capsys):
 
 
 def test_on_alone_without_the_floor_or_the_other_gates(monkeypatch):
+    """Until r189: print quality with the floor and the 0DTE gate unset. Both are permanent since r189, so with their
+    old keys unset or OFF the gate still runs after them: the 0DTE call is the 0DTE gate's, the thin 0DTE put the
+    floor's, and print quality judges the rest."""
     _lane, result = _window(monkeypatch, "ON", floor=None, zero_dte=None, aggressor=None)
+    _lane, old_off = _window(monkeypatch, "ON", floor="OFF", zero_dte="OFF", aggressor=None)
+    assert old_off == result
     rows = _by_event(result)
-    # Without the 0DTE gate the 0DTE call is judged here: multi-leg, dropped.
     assert {key: rows[key].selection_status for key in (CALL_EARLY, PUT, ZDTE_C, ZDTE_P, CALL_LATE)} == {
-        CALL_EARLY: "NOT_SELECTED", PUT: "NOT_SELECTED", ZDTE_C: "NOT_SELECTED", ZDTE_P: "SELECTED",
+        CALL_EARLY: "NOT_SELECTED", PUT: "NOT_SELECTED", ZDTE_C: "NOT_SELECTED", ZDTE_P: "NOT_SELECTED",
         CALL_LATE: "SELECTED"}
-    policy = ActivityGatePolicy(base_policy_sha256=ACTIVITY_POLICY.sha256, print_quality=PRINT_QUALITY_GATE_POLICY)
+    policy = ActivityGatePolicy(base_policy_sha256=ACTIVITY_LIQUIDITY_FLOOR_POLICY.sha256,
+                                minimum_dte=MIN_DTE_POLICY, print_quality=PRINT_QUALITY_GATE_POLICY)
     assert {row.payload["detector_policy_sha256"] for row in rows.values()} == {policy.sha256}
-    assert rows[ZDTE_C].payload["reasons"] == [O1PQ_MULTI_LEG_TRIGGER]
+    assert rows[ZDTE_C].payload["reasons"] == [O1ZD_EXPIRES_TODAY]
+    assert rows[ZDTE_P].payload["reasons"] == ["O1LF_OPEN_INTEREST_BELOW_POLICY"]
+    for key in (CALL_EARLY, PUT):
+        assert rows[key].payload["reasons"] == [O1PQ_MULTI_LEG_TRIGGER]
 
 
 def test_on_the_aggressor_side_judges_only_what_the_gate_kept(monkeypatch, capsys):

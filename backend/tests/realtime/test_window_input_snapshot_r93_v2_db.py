@@ -15,7 +15,7 @@ from realtime.advanced_options_reference_producer import (
     PostgresAdvancedOptionsReferenceProducer,
     build_advanced_options_reference_producer_plan,
 )
-from realtime.advanced_options_window_snapshot import WINDOW_INPUT_SNAPSHOT_SETTING
+WINDOW_INPUT_SNAPSHOT_SETTING = "REALTIME_V3_WINDOW_INPUT_SNAPSHOT"  # ignored since r189 (permanent ON)
 from realtime.database_access_v2 import OWNER_POOL, V2AccessConfig, V2ConnectionProvider
 from realtime.option_source_flow import persist_option_contract_scope_cursor, persist_option_flow_policy_cursor
 from tests.realtime.test_advanced_options_reference_producer import _mixed_enrollment

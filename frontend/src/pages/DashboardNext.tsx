@@ -133,14 +133,14 @@ export default function DashboardNext() {
   const byKey = useMemo(() => new Map(instruments.map(item => [item.key, item])), [instruments])
 
   usePublishPageContext({
-    eyebrow: 'Console · what needs attention',
-    title: 'Dashboard',
+    eyebrow: 'What needs attention',
+    title: 'Market Board',
     detail: 'The session at a glance: is the data current, where the market and sectors stand, what was alerted, what is moving and what is setting up.',
     status: [{ label: 'Session', value: board?.session ?? 'Unavailable' }],
   })
 
-  if (boardQuery.isLoading) return <div className="options-flow-page"><div className="flow-state"><Database size={20} /><div><strong>Loading the dashboard</strong><span>Reading the stored market board.</span></div></div></div>
-  if (!board) return <div className="options-flow-page"><div className="flow-state flow-state--warning" role="alert"><AlertTriangle size={20} /><div><strong>Dashboard unavailable</strong>
+  if (boardQuery.isLoading) return <div className="options-flow-page"><div className="flow-state"><Database size={20} /><div><strong>Loading the market board</strong><span>Reading the stored market board.</span></div></div></div>
+  if (!board) return <div className="options-flow-page"><div className="flow-state flow-state--warning" role="alert"><AlertTriangle size={20} /><div><strong>Market Board unavailable</strong>
     <span>{boardQuery.error instanceof Error ? boardQuery.error.message : 'The stored market board could not be read.'}</span>
     <button type="button" className="ov-link" onClick={() => void boardQuery.refetch()}>Try again</button></div></div></div>
 
@@ -262,7 +262,7 @@ export default function DashboardNext() {
       </div>
 
       <Section icon={<Layers size={17} />} title="Options positioning" detail="Dealer gamma levels from the stored chain (assumes dealers long calls, short puts) and the options tide from stored large prints"
-        aside={<More to="/options/overview">Options Overview</More>}>
+        aside={<More to="/options/overview">Options Research</More>}>
         <div className="db-positions">
           {POSITIONING.map((underlyer, index) => <Positioning key={underlyer} underlyer={underlyer} exposure={exposures[index]?.data} tide={tides[index]?.data} />)}
         </div>

@@ -79,15 +79,10 @@ P8_ROLE_STOP_POLL_SECONDS = 5
 
 
 def _role_stop_seconds(kind, environment) -> int:
+    # G102 R90 safe stop: permanent on the window since r189 (was REALTIME_V3_WINDOW_SAFE_STOP=ON there).
     if kind is not AdvancedOptionsProcessKind.WINDOW:
         return P8_ROLE_STOP_SECONDS
-    from .advanced_options_p8_window import window_safe_stop_enabled
-
-    return (
-        P8_WINDOW_CLAIMED_STOP_SECONDS
-        if window_safe_stop_enabled(environment)
-        else P8_ROLE_STOP_SECONDS
-    )
+    return P8_WINDOW_CLAIMED_STOP_SECONDS
 
 
 P8_EFFECT_DENIALS = {

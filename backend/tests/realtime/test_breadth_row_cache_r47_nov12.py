@@ -1,6 +1,6 @@
 """R47 (Nov 12): the API process segfaulted in garbage collection while building the ~18,000 breadth rows of the Flow
-read, once per page poll. With `REALTIME_V2_FLOW_BREADTH_CACHE=ON` the built rows are kept per process and reused while
-the stored rows are unchanged; off (the default) reads exactly as before."""
+read, once per page poll. The built rows are kept per process and reused while the stored rows are unchanged. Permanent
+since r189 (Nov 26 2026); was REALTIME_V2_FLOW_BREADTH_CACHE=ON (the key, if still set, has no effect)."""
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
@@ -66,17 +66,7 @@ def _read(cursor):
         cursor, session_date=SESSION, underlyings=("SPY",), available_by=AT)
 
 
-def test_switch_off_by_default_builds_on_every_read_and_reads_no_identity(monkeypatch):
-    monkeypatch.delenv(breadth.BREADTH_ROW_CACHE_SWITCH, raising=False)
-    cursor = _Cursor([_row("O:SPY261120C00600000")])
-    first, second = _read(cursor), _read(cursor)
-    assert first == second
-    assert cursor.builds() == 2 and cursor.identity_reads() == 0
-    assert not breadth._BREADTH_ROW_CACHE
-
-
-def test_switch_on_builds_once_while_the_stored_rows_are_unchanged(monkeypatch):
-    monkeypatch.setenv(breadth.BREADTH_ROW_CACHE_SWITCH, "ON")
+def test_builds_once_while_the_stored_rows_are_unchanged():
     cursor = _Cursor([_row("O:SPY261120C00600000"), _row("O:SPY261120P00600000")])
     first = _read(cursor)
     second = _read(cursor)
@@ -85,18 +75,24 @@ def test_switch_on_builds_once_while_the_stored_rows_are_unchanged(monkeypatch):
     assert first[0] is not second[0]  # each caller gets its own list
 
 
-def test_switch_on_and_off_give_identical_results(monkeypatch):
+def test_a_cached_read_equals_a_fresh_build():
     rows = [_row("O:SPY261120C00600000"), _row("O:SPY261120P00600000")]
-    monkeypatch.delenv(breadth.BREADTH_ROW_CACHE_SWITCH, raising=False)
-    off = _read(_Cursor(rows))
-    monkeypatch.setenv(breadth.BREADTH_ROW_CACHE_SWITCH, "ON")
+    fresh = _read(_Cursor(rows))
+    breadth._BREADTH_ROW_CACHE.clear()
     cursor = _Cursor(rows)
     _read(cursor)
-    assert _read(cursor) == off
+    assert _read(cursor) == fresh and cursor.builds() == 1
 
 
-def test_a_new_capture_rebuilds(monkeypatch):
-    monkeypatch.setenv(breadth.BREADTH_ROW_CACHE_SWITCH, "ON")
+def test_the_old_switch_set_off_changes_nothing(monkeypatch):
+    monkeypatch.setenv("REALTIME_V2_FLOW_BREADTH_CACHE", "OFF")
+    cursor = _Cursor([_row("O:SPY261120C00600000")])
+    _read(cursor)
+    _read(cursor)
+    assert cursor.builds() == 1 and cursor.identity_reads() == 2
+
+
+def test_a_new_capture_rebuilds():
     cursor = _Cursor([_row("O:SPY261120C00600000")])
     _read(cursor)
     later = AT.replace(minute=13)
@@ -106,8 +102,7 @@ def test_a_new_capture_rebuilds(monkeypatch):
     assert rows[0]["market_data_time"] == later.isoformat()
 
 
-def test_the_cache_holds_a_bounded_number_of_builds(monkeypatch):
-    monkeypatch.setenv(breadth.BREADTH_ROW_CACHE_SWITCH, "ON")
+def test_the_cache_holds_a_bounded_number_of_builds():
     cursor = _Cursor([_row("O:SPY261120C00600000")])
     for minute in range(5):
         cursor.rows = [_row("O:SPY261120C00600000", AT.replace(minute=minute))]
@@ -115,12 +110,11 @@ def test_the_cache_holds_a_bounded_number_of_builds(monkeypatch):
     assert len(breadth._BREADTH_ROW_CACHE) == breadth._BREADTH_ROW_CACHE_SIZE
 
 
-def test_tuple_cursor_identity(monkeypatch):
+def test_tuple_cursor_identity():
     class _TupleCursor(_Cursor):
         def fetchall(self):
             return [tuple(item.values()) if isinstance(item, dict) else item for item in super().fetchall()]
 
-    monkeypatch.setenv(breadth.BREADTH_ROW_CACHE_SWITCH, "ON")
     cursor = _TupleCursor([_row("O:SPY261120C00600000")])
     identity = breadth._breadth_rows_identity(cursor, SESSION, ("SPY",), AT)
     assert identity[0][0] == "SPY" and identity[0][1] == "1"

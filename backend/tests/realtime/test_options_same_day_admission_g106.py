@@ -40,8 +40,6 @@ from realtime.advanced_options_same_day_admission import (
 )
 from realtime.advanced_options_slot_selection import (
     SLOT_SELECTION_RECORD_EVENT,
-    SLOT_SELECTION_SETTING,
-    SlotSelectionMode,
 )
 from realtime.advanced_options_slot_side_balance import (
     SLOT_SIDE_BALANCE_RECORD_EVENT,
@@ -351,14 +349,12 @@ def executor_runs():
                            "_slot_side_balance": SlotSideBalanceMode.RECORD}),
         ("ON+AL8REC", {"_same_day_admission": SameDayAdmissionMode.ON,
                        "_slot_side_balance": SlotSideBalanceMode.RECORD}),
-        ("AL11ON+D5ON", {"_slot_selection": SlotSelectionMode.ON, "_stock_same_day": StockSameDayMode.ON}),
-        ("RECORD+AL11ON+D5ON", {"_same_day_admission": SameDayAdmissionMode.RECORD,
-                                "_slot_selection": SlotSelectionMode.ON, "_stock_same_day": StockSameDayMode.ON}),
-        ("ON+AL11ON+D5ON", {"_same_day_admission": SameDayAdmissionMode.ON, "_slot_selection": SlotSelectionMode.ON,
+        ("AL11ON+D5ON", {"_stock_same_day": StockSameDayMode.ON}),
+        ("RECORD+AL11ON+D5ON", {"_same_day_admission": SameDayAdmissionMode.RECORD, "_stock_same_day": StockSameDayMode.ON}),
+        ("ON+AL11ON+D5ON", {"_same_day_admission": SameDayAdmissionMode.ON,
                             "_stock_same_day": StockSameDayMode.ON}),
-        ("AL11REC+D5REC", {"_slot_selection": SlotSelectionMode.RECORD, "_stock_same_day": StockSameDayMode.RECORD}),
+        ("AL11REC+D5REC", {"_stock_same_day": StockSameDayMode.RECORD}),
         ("RECORD+AL11REC+D5REC", {"_same_day_admission": SameDayAdmissionMode.RECORD,
-                                  "_slot_selection": SlotSelectionMode.RECORD,
                                   "_stock_same_day": StockSameDayMode.RECORD}),
     )
     return capture, {label: _run_capture(capture, **attributes) for label, attributes in plans}
@@ -382,7 +378,8 @@ def test_executor_off_and_record_are_byte_identical_with_the_same_sub_switch_lin
     assert reads == off_reads  # the previous-session chain is read once (AL11) or not at all
     assert [line for line in lines if line[0] != SAME_DAY_ADMISSION_RECORD_EVENT] == off_lines
     if record == "OFF":
-        assert lines == off_lines == []
+        # AL11 (permanent since r189) logs its lines in every run; nothing else is logged with every switch OFF.
+        assert lines == off_lines and {event for event, _doc in lines} == {SLOT_SELECTION_RECORD_EVENT}
     else:
         assert lines[-1][0] == SAME_DAY_ADMISSION_RECORD_EVENT or any(
             event == SAME_DAY_ADMISSION_RECORD_EVENT for event, _doc in lines)
@@ -497,7 +494,7 @@ def _lifecycle(monkeypatch, value):
 
     monkeypatch.setenv("POLYGON_API_KEY", "offline-fixture")
     monkeypatch.setenv("REALTIME_V3_OPTIONS_ADMISSION_PROFILE", V4_ACTIVITY_MOMENTUM_PROFILE_VERSION)
-    for key in (SLOT_SIDE_BALANCE_SETTING, SLOT_SELECTION_SETTING, STOCK_SAME_DAY_SETTING):
+    for key in (SLOT_SIDE_BALANCE_SETTING, STOCK_SAME_DAY_SETTING):
         monkeypatch.delenv(key, raising=False)
     if value is None:
         monkeypatch.delenv(SAME_DAY_ADMISSION_SETTING, raising=False)

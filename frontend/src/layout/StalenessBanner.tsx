@@ -52,9 +52,12 @@ function describe(status: MaterializationStatus): string {
   const asOf = formatMarketTime(status.oldest_stale_market_time ?? status.last_market_time)
   const intervals = status.stale_intervals.join(', ')
   const scope = intervals ? ` Affected timeframes: ${intervals}.` : ''
-  const sessions = status.staleness_sessions === 1
-    ? '1 session behind.'
-    : `${status.staleness_sessions} sessions behind.`
+  // Nov 25: "0 sessions behind" read as a contradiction next to STALE; a lag inside today's session is said as such.
+  const sessions = status.staleness_sessions === 0
+    ? 'Behind within the current session.'
+    : status.staleness_sessions === 1
+      ? '1 session behind.'
+      : `${status.staleness_sessions} sessions behind.`
   return `Showing the latest retained content. ${sessions} Oldest published timestamp: ${asOf}.${scope}`
 }
 

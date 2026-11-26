@@ -6,10 +6,10 @@ volume never caught up (R65). None of these consumers needs the session's histor
 market-state keeps one current quote and trade (and up to 8 recent quotes) per contract; the detector router and flow
 start WARMING (flow's session volume baselines reconcile from the chain snapshot, SNAPSHOT_RECONCILED).
 
-With REALTIME_V3_OPTIONS_LATE_START=ON, a consumer that has NO checkpoint starts at the journal point two minutes before
-now instead of 0, and the resident barrier skips windows cut before that point (they were never consumed; they stay
-missed instead of being marked complete with later state). A consumer that has a checkpoint resumes from it as before.
-Off (the default) changes nothing.
+A consumer that has NO checkpoint starts at the journal point two minutes before now instead of 0, and the resident
+barrier skips windows cut before that point (they were never consumed; they stay missed instead of being marked complete
+with later state). A consumer that has a checkpoint resumes from it as before. Permanent since r189 (Nov 26 2026; was
+REALTIME_V3_OPTIONS_LATE_START=ON on market-state and flow, the only roles that run it, live since Nov 13).
 
 G102 R67 follow-up (Nov 21, the OP5 companion; `evidence/consumer-start-20261120/RESULT.md`): with the fast preparation
 the stream starts minutes before the first window binding, so a fixed read-back of 120 s would skip the opening prints.
@@ -31,17 +31,8 @@ from datetime import datetime, timedelta, timezone
 
 from .journal import RawJournalReader
 
-OPTIONS_LATE_START_SWITCH = "REALTIME_V3_OPTIONS_LATE_START"
 OPTIONS_LATE_START_LOOKBACK = timedelta(seconds=120)
 WARMING_LATE_START = "WARMING_LATE_START"
-
-
-def options_late_start_enabled(environment: Mapping[str, str] | None = None) -> bool:
-    values = environment if isinstance(environment, Mapping) else os.environ
-    value = values.get(OPTIONS_LATE_START_SWITCH)
-    if value is None and values is not os.environ:
-        value = os.environ.get(OPTIONS_LATE_START_SWITCH)
-    return str(value or "").strip().upper() == "ON"
 
 
 OPTIONS_STALE_CHECKPOINT_AGE = timedelta(minutes=10)

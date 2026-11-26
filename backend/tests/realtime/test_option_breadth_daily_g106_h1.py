@@ -14,11 +14,6 @@ from realtime.relation_registry import RELATIONS, grants
 UTC = timezone.utc
 
 
-def test_switch_is_off_by_default():
-    assert daily.snapshot_enabled({}) is False
-    assert daily.snapshot_enabled({daily.SNAPSHOT_SWITCH: " on "}) is True
-
-
 def test_snapshot_is_allowed_from_the_exchange_close_plus_twenty_minutes():
     assert daily.snapshot_allowed_at(date(2026, 11, 16)) == datetime(2026, 11, 16, 21, 20, tzinfo=UTC)
     # Day after Thanksgiving: early close 13:00 New York.
@@ -79,12 +74,6 @@ class _Provider:
         return [(self.newest_session,)]
 
 
-def test_the_scheduler_hook_does_nothing_while_off():
-    provider = _Provider(date(2026, 11, 16))
-    snapshotter = daily.ClosedSessionSnapshotter(provider, environment={})
-    assert snapshotter.maybe_run() is None and provider.transactions == []
-
-
 def test_the_scheduler_hook_waits_for_the_close_then_copies_once(monkeypatch):
     calls = []
 
@@ -96,7 +85,7 @@ def test_the_scheduler_hook_waits_for_the_close_then_copies_once(monkeypatch):
     clock = [datetime(2026, 11, 17, 21, 6, tzinfo=UTC)]
     provider = _Provider(date(2026, 11, 17))
     snapshotter = daily.ClosedSessionSnapshotter(
-        provider, clock=lambda: clock[0], environment={daily.SNAPSHOT_SWITCH: "ON"},
+        provider, clock=lambda: clock[0],
     )
     assert snapshotter.maybe_run() is None  # 21:06 < 21:20
     assert snapshotter.maybe_run() is None and len(provider.transactions) == 1  # waits until 21:20 without reading
@@ -120,7 +109,7 @@ def test_the_scheduler_hook_reports_a_failure_and_retries_later(monkeypatch):
     monkeypatch.setattr(daily, "snapshot_session_cursor", broken)
     clock = [datetime(2026, 11, 17, 21, 30, tzinfo=UTC)]
     snapshotter = daily.ClosedSessionSnapshotter(
-        _Provider(date(2026, 11, 17)), clock=lambda: clock[0], environment={daily.SNAPSHOT_SWITCH: "ON"},
+        _Provider(date(2026, 11, 17)), clock=lambda: clock[0],
         retry_seconds=300,
     )
     failed = snapshotter.maybe_run()
@@ -158,57 +147,6 @@ def test_live_plan_from_054_has_exactly_055_pending():
     assert [item.version for item in plan.pending][:1] == ["055_g106_option_breadth_daily"]
 
 
-# ---- r138 (Nov 18): the switch refuses an invalid value, like the scheduler's other switches ---------------------------
-
-@pytest.mark.parametrize("raw, expected", [
-    (None, "OFF"), ("", "OFF"), ("   ", "OFF"), ("off", "OFF"), (" OFF ", "OFF"), ("on", "ON"), (" On ", "ON"), ("ON", "ON"),
-])
-def test_switch_values(raw, expected):
-    environment = {} if raw is None else {daily.SNAPSHOT_SWITCH: raw}
-    assert daily.snapshot_mode(environment) == expected
-    assert daily.snapshot_enabled(environment) is (expected == "ON")
-    assert daily.ClosedSessionSnapshotter(object(), environment=environment).enabled is (expected == "ON")
-
-
-@pytest.mark.parametrize("raw", ["RECORD", "BOGUS", "1", "true", "yes", "ENABLED"])
-def test_an_invalid_switch_value_raises_naming_the_key(raw):
-    with pytest.raises(ValueError, match=daily.SNAPSHOT_SWITCH):
-        daily.snapshot_mode({daily.SNAPSHOT_SWITCH: raw})
-    with pytest.raises(ValueError, match=daily.SNAPSHOT_SWITCH):
-        daily.ClosedSessionSnapshotter(object(), environment={daily.SNAPSHOT_SWITCH: raw})
-    with pytest.raises(ValueError, match=daily.SNAPSHOT_SWITCH):
-        daily.parse_snapshot_mode(1)
-
-
-def test_the_options_scheduler_refuses_to_start_on_an_invalid_value(monkeypatch):
-    import importlib
-
-    from realtime.migrations import EXPECTED_V2_DATABASE_NAME
-
-    script = importlib.import_module("scripts.run_advanced_options_v3_scheduler")
-    argv = ["--database", EXPECTED_V2_DATABASE_NAME, "--confirm-database-name", EXPECTED_V2_DATABASE_NAME,
-            "--continuous", "--execute"]
-    monkeypatch.setenv(daily.SNAPSHOT_SWITCH, "RECORD")
-    with pytest.raises(ValueError, match=daily.SNAPSHOT_SWITCH):
-        script.parse_args(argv)
-    for good in ("", "OFF", "off", "ON", " on "):
-        monkeypatch.setenv(daily.SNAPSHOT_SWITCH, good)
-        assert script.parse_args(argv).continuous
-    monkeypatch.delenv(daily.SNAPSHOT_SWITCH)
-    assert script.parse_args(argv).continuous
-
-
-class _NoDatabase:
-    """Any database use fails the test: OFF must not read or write."""
-
-    def __init__(self):
-        self.calls = []
-
-    def transaction(self, *args, **kwargs):
-        self.calls.append((args, kwargs))
-        raise AssertionError("OFF must not touch the database")
-
-
 def _scheduler_service(monkeypatch, value, provider, statuses):
     import importlib
     import threading
@@ -217,9 +155,9 @@ def _scheduler_service(monkeypatch, value, provider, statuses):
     script = importlib.import_module("scripts.run_advanced_options_v3_scheduler")
     stop = threading.Event()
     if value is None:
-        monkeypatch.delenv(daily.SNAPSHOT_SWITCH, raising=False)
+        monkeypatch.delenv("REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT", raising=False)
     else:
-        monkeypatch.setenv(daily.SNAPSHOT_SWITCH, value)
+        monkeypatch.setenv("REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT", value)
     for key in ("REALTIME_V3_OPTIONS_SLOT_ROTATION", "REALTIME_V3_OPTIONS_LEVELS"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("POLYGON_API_KEY", "test-key")
@@ -243,19 +181,10 @@ def _scheduler_service(monkeypatch, value, provider, statuses):
     assert script.main(argv) == 0
 
 
-@pytest.mark.parametrize("value", [None, "", "OFF", " off "])
-def test_off_scheduler_is_unchanged_no_line_no_database(monkeypatch, capsys, value):
-    provider = _NoDatabase()
-    _scheduler_service(monkeypatch, value, provider, ["WAITING_FOR_MATERIALIZED_E", "WAITING_FOR_SESSION",
-                                                      "WAITING_FOR_SESSION"])
-    captured = capsys.readouterr()
-    assert provider.calls == []
-    assert captured.out.splitlines() == ['{"status": "WAITING_FOR_MATERIALIZED_E"}', '{"status": "WAITING_FOR_SESSION"}',
-                                         '{"status": "WAITING_FOR_SESSION"}']
-    assert "BREADTH_DAILY" not in captured.out + captured.err
-
-
-def test_on_scheduler_logs_its_setting_once_and_copies_after_the_decision_stop(monkeypatch, capsys):
+@pytest.mark.parametrize("value", [None, "OFF", "ON"])
+def test_the_scheduler_copies_after_the_decision_stop_whatever_the_retired_key(monkeypatch, capsys, value):
+    """r189: the copy is permanent (was REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT=ON); the key has no effect and no
+    setting line is printed."""
     calls = []
 
     def fake_snapshot(cursor, *, session_date, now, calendar=None):
@@ -264,11 +193,9 @@ def test_on_scheduler_logs_its_setting_once_and_copies_after_the_decision_stop(m
 
     monkeypatch.setattr(daily, "snapshot_session_cursor", fake_snapshot)
     provider = _Provider(date(2026, 11, 16))  # a closed session: the copy is allowed whenever the test runs
-    _scheduler_service(monkeypatch, "ON", provider, ["WAITING_FOR_MATERIALIZED_E", "WAITING_FOR_SESSION"])
+    _scheduler_service(monkeypatch, value, provider, ["WAITING_FOR_MATERIALIZED_E", "WAITING_FOR_SESSION"])
     captured = capsys.readouterr()
-    assert captured.err.count(daily.SNAPSHOT_SETTING_EVENT + " ") == 1
-    assert json.loads(captured.err.split(daily.SNAPSHOT_SETTING_EVENT + " ", 1)[1].splitlines()[0]) == {
-        "margin_minutes": 20, "mode": "ON", "setting": daily.SNAPSHOT_SWITCH}
+    assert "OPTIONS_BREADTH_DAILY_SNAPSHOT_SETTING" not in captured.err
     lines = captured.out.splitlines()
     assert lines[:2] == ['{"status": "WAITING_FOR_MATERIALIZED_E"}', '{"status": "WAITING_FOR_SESSION"}']
     assert json.loads(lines[2]) == {"status": "BREADTH_DAILY_SNAPSHOT", "session_date": "2026-11-16", "inserted": 3,

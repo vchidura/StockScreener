@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import re
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -126,12 +125,8 @@ ADVANCED_CURRENT_MARK_STALE_SECONDS = 900
 _ALERT_SOURCE_FACTS = BoundedCache(4096)
 # OA1 (Nov 12): an alert leg's IV and Greeks at its source time never change either; complete values are kept.
 _ALERT_VALUATIONS = BoundedCache(4096)
-OPTIONS_ALERT_VALUATION_SWITCH = "REALTIME_V2_OPTIONS_ALERT_VALUATION"
-
-
-def options_alert_valuation_enabled() -> bool:
-    """OA1/OA2: `ON` values alert legs at read time; anything else (the default) leaves the rows as stored."""
-    return os.environ.get(OPTIONS_ALERT_VALUATION_SWITCH, "OFF").strip().upper() == "ON"
+# OA1/OA2: alert legs are valued at read time. Permanent since r189 (Nov 26 2026); was
+# REALTIME_V2_OPTIONS_ALERT_VALUATION=ON.
 
 
 # A stored close snapshot's open interest does not change: the previous session's values are kept per session, previous
@@ -1488,12 +1483,8 @@ class RealtimeOptionsAlertsPageRepository(_RealtimeCompatibilityRepository):
         return envelope
 
     def _advanced_alert_valuation_switched(self, cursor, envelope):
-        """OA1/OA2 only with `REALTIME_V2_OPTIONS_ALERT_VALUATION=ON`. Off (the default) serves the rows as before OA1,
-        with no optional read listed. Nov 12 r95 rehearsal: the API role has no SELECT on
-        `rt.advanced_options_reference_states` (relation registry, api=False), so every read fell back; the switch
-        goes on after that grant is in place (a hardening run: the user's yes)."""
-        if not options_alert_valuation_enabled():
-            return envelope
+        """OA1/OA2: the alert legs valued at read time (reported as an optional read). Permanent since r189 (Nov 26
+        2026); was REALTIME_V2_OPTIONS_ALERT_VALUATION=ON."""
         return self._advanced_alert_valuation_reported(cursor, envelope)
 
     def _advanced_alert_valuation_reported(self, cursor, envelope):

@@ -61,13 +61,9 @@ class O1LiquidityFloorMode(str, Enum):
 
 
 def o1_liquidity_floor_mode(environ: Mapping[str, str] | None = None) -> O1LiquidityFloorMode:
-    """The switch value; unset or blank is OFF. Anything but OFF, RECORD or ON raises (fails loudly, never silently)."""
-    raw = (os.environ if environ is None else environ).get(O1_LIQUIDITY_FLOOR_SETTING)
-    value = (raw or "").strip().upper() or O1LiquidityFloorMode.OFF.value
-    try:
-        return O1LiquidityFloorMode(value)
-    except ValueError:
-        raise ValueError(f"{O1_LIQUIDITY_FLOOR_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+    """Permanent since r189 (Nov 26 2026): was REALTIME_V3_O1_LIQUIDITY_FLOOR=ON
+    on the Options window, live since Nov 17; the key is ignored."""
+    return O1LiquidityFloorMode.ON
 
 
 def non_negative_int_setting(environ: Mapping[str, str], key: str, default: int) -> int:

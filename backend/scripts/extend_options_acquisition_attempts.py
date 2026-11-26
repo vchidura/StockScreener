@@ -38,8 +38,8 @@ alpha-research-realtime-v2-advanced-journals -> /var/lib/realtime-v2-advanced):
  3. Same command with --apply. Keep the printed APPLIED document.
  4. Start acquisition: docker start stock-screener-realtime-v3-options-acquisition
  5. Check the logs: one `ACQUISITION_ATTEMPT_EXTENSION {...}` line (effective ceiling, next attempt), then state
-    CONNECTING -> CAPTURING with connection_attempts 13 or more. With REALTIME_V3_ACQUISITION_LOCAL_BACKOFF=ON and a
-    previous local failure, one `ACQUISITION_LOCAL_FAILURE_BACKOFF {...}` wait (<= 300 s) comes first; stop + start again
+    CONNECTING -> CAPTURING with connection_attempts 13 or more. After a previous local failure (R100d, permanent
+    since r189), one `ACQUISITION_LOCAL_FAILURE_BACKOFF {...}` wait (<= 300 s) comes first; stop + start again
     skips it (the wait clears its pending flag when it starts).
  NEVER edit `connection_attempts` by hand, and never lower it: a re-used attempt number re-uses its stream session id and
  collides in the journal. Fix the local cause first (new image), or the extra attempts burn like the first 12.

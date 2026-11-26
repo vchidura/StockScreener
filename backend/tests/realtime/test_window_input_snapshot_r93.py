@@ -1,9 +1,8 @@
-"""G102 R93 (Nov 18 night): the Options window reads its inputs in a REPEATABLE READ READ ONLY snapshot behind
-REALTIME_V3_WINDOW_INPUT_SNAPSHOT (OFF / ON).
+"""G102 R93 (Nov 18 night): the Options window reads its inputs in a REPEATABLE READ READ ONLY snapshot, permanent since
+r189 (was REALTIME_V3_WINDOW_INPUT_SNAPSHOT=ON; the key is ignored).
 
-OFF parity: every producer opens exactly today's transactions (one SERIALIZABLE read-write transaction that assembles
-and persists; the native load in SERIALIZABLE READ ONLY) and returns the same value. ON: the assemble runs in a
-REPEATABLE READ READ ONLY transaction, the persist alone in SERIALIZABLE, and the result is identical."""
+The assemble runs in a REPEATABLE READ READ ONLY transaction, the persist alone in SERIALIZABLE (the native load in
+REPEATABLE READ READ ONLY), whatever the old key says."""
 import inspect
 from contextlib import contextmanager
 from pathlib import Path
@@ -41,7 +40,6 @@ from realtime.advanced_options_rolling_producer import (
     RollingProducerStatus,
 )
 from realtime.advanced_options_window_snapshot import (
-    WINDOW_INPUT_SNAPSHOT_SETTING,
     SnapshotReadProvider,
     window_input_reads,
     window_input_snapshot_enabled,
@@ -51,6 +49,9 @@ from test_advanced_options_mark_producer import _plan as _mark_plan, _preflight 
 from test_advanced_options_native_loader import _plan as _native_plan, _preflight as _native_preflight
 from test_advanced_options_reference_producer import _plan as _reference_plan
 from test_advanced_options_rolling_producer import _plan as _rolling_plan
+
+WINDOW_INPUT_SNAPSHOT_SETTING = "REALTIME_V3_WINDOW_INPUT_SNAPSHOT"  # ignored since r189 (permanent ON)
+
 
 
 class _RetryableError(PsycopgError):
@@ -92,24 +93,19 @@ def _set(monkeypatch, value):
         monkeypatch.setenv(WINDOW_INPUT_SNAPSHOT_SETTING, value)
 
 
-# --- switch ----------------------------------------------------------------------------------------------------------
+# --- permanent: the old key has no effect -----------------------------------------------------------------------------
 
-def test_switch_values_and_loud_failure():
-    assert window_input_snapshot_enabled({}) is False
-    assert window_input_snapshot_enabled({WINDOW_INPUT_SNAPSHOT_SETTING: " "}) is False
-    assert window_input_snapshot_enabled({WINDOW_INPUT_SNAPSHOT_SETTING: "off"}) is False
-    assert window_input_snapshot_enabled({WINDOW_INPUT_SNAPSHOT_SETTING: " On "}) is True
-    for bad in ("YES", "1", "RECORD", "SNAPSHOT", "TRUE"):
-        with pytest.raises(ValueError, match=WINDOW_INPUT_SNAPSHOT_SETTING):
-            window_input_snapshot_enabled({WINDOW_INPUT_SNAPSHOT_SETTING: bad})
+@pytest.mark.parametrize("old_key", (None, "OFF", " off ", "junk"))
+def test_the_snapshot_is_always_on_whatever_the_old_key_says(monkeypatch, old_key):
+    _set(monkeypatch, old_key)
+    assert window_input_snapshot_enabled() is True
+    assert window_input_snapshot_enabled({WINDOW_INPUT_SNAPSHOT_SETTING: "OFF"}) is True
 
 
-def test_window_service_start_checks_the_switch():
+def test_the_window_service_no_longer_checks_a_switch():
     source = (Path(reference_module.__file__).parents[1] / "scripts"
               / "run_advanced_options_v3_production.py").read_text(encoding="utf-8")
-    start = source.index("if kind is AdvancedOptionsProcessKind.WINDOW:")
-    end = source.index("provider = None", start)
-    assert "window_input_snapshot_enabled()" in source[start:end]
+    assert "window_input_snapshot_enabled" not in source
 
 
 # --- the read proxy --------------------------------------------------------------------------------------------------
@@ -134,12 +130,10 @@ def test_reads_proxy_moves_only_default_isolation_reads():
     assert proxy.wrapped is provider
 
 
-def test_off_reads_are_the_provider_itself(monkeypatch):
+@pytest.mark.parametrize("old_key", (None, "OFF", "ON"))
+def test_window_reads_are_always_the_snapshot_proxy(monkeypatch, old_key):
     provider = _Recorder()
-    assert window_input_reads(provider) is provider
-    _set(monkeypatch, "OFF")
-    assert window_input_reads(provider) is provider
-    _set(monkeypatch, "ON")
+    _set(monkeypatch, old_key)
     proxy = window_input_reads(provider)
     assert isinstance(proxy, SnapshotReadProvider) and window_input_reads(proxy) is proxy
 
@@ -160,7 +154,7 @@ def test_window_routes_its_default_isolation_reads_through_the_proxy():
         assert producer in source, producer
 
 
-# --- producers: OFF parity and ON shape --------------------------------------------------------------------------------
+# --- producers: the snapshot shape --------------------------------------------------------------------------------
 
 def _run_reference(monkeypatch, value, *, ready=True, fail_write_once=False):
     _set(monkeypatch, value)
@@ -186,19 +180,10 @@ def _run_reference(monkeypatch, value, *, ready=True, fail_write_once=False):
     return producer, provider, state, waits
 
 
-def test_reference_off_is_one_serializable_transaction(monkeypatch):
-    for value in (None, "OFF", " off "):
-        producer, provider, state, _ = _run_reference(monkeypatch, value)
-        assert producer.produce() == state
-        assert provider.transactions == [(False, "SERIALIZABLE")]
-        assert provider.events == [("assemble", 0), ("persist", 0)]
-
-
-def test_reference_on_assembles_in_a_snapshot_and_writes_alone(monkeypatch):
-    off_producer, *_ = _run_reference(monkeypatch, "OFF")
-    off = off_producer.produce()
-    producer, provider, state, _ = _run_reference(monkeypatch, "ON")
-    assert producer.produce() == state == off
+@pytest.mark.parametrize("old_key", (None, "OFF", "ON"))
+def test_reference_assembles_in_a_snapshot_and_writes_alone(monkeypatch, old_key):
+    producer, provider, state, _ = _run_reference(monkeypatch, old_key)
+    assert producer.produce() == state
     assert provider.transactions == [(True, "REPEATABLE READ"), (False, "SERIALIZABLE")]
     assert provider.events == [("assemble", 0), ("persist", 1)]
 
@@ -244,13 +229,10 @@ def _run_rolling(monkeypatch, value, *, ready=True, fail_write_once=False):
     return producer, provider, state, waits
 
 
-def test_rolling_off_parity_and_on_shape(monkeypatch):
-    producer, provider, state, _ = _run_rolling(monkeypatch, None)
-    off = producer.produce()
-    assert off == state and provider.transactions == [(False, "SERIALIZABLE")]
-    assert provider.events == [("assemble", 0), ("persist", 0)]
-    producer, provider, state, _ = _run_rolling(monkeypatch, "ON")
-    assert producer.produce() == off
+@pytest.mark.parametrize("old_key", (None, "OFF", "ON"))
+def test_rolling_snapshot_shape(monkeypatch, old_key):
+    producer, provider, state, _ = _run_rolling(monkeypatch, old_key)
+    assert producer.produce() == state
     assert provider.transactions == [(True, "REPEATABLE READ"), (False, "SERIALIZABLE")]
     assert provider.events == [("assemble", 0), ("persist", 1)]
 
@@ -304,14 +286,10 @@ def _run_marks(monkeypatch, value, *, blocked=False, fail_write_once=False):
     return producer, provider, waits
 
 
-def test_marks_off_parity_and_on_shape(monkeypatch):
-    producer, provider, _ = _run_marks(monkeypatch, None)
-    off = producer.produce()
-    assert off == ("stored:mark-a", "stored:mark-b")
-    assert provider.transactions == [(False, "SERIALIZABLE")]
-    assert provider.events == [("assemble", 0), ("persist", 0, "mark-a"), ("persist", 0, "mark-b")]
-    producer, provider, _ = _run_marks(monkeypatch, "ON")
-    assert producer.produce() == off
+@pytest.mark.parametrize("old_key", (None, "OFF", "ON"))
+def test_marks_snapshot_shape(monkeypatch, old_key):
+    producer, provider, _ = _run_marks(monkeypatch, old_key)
+    assert producer.produce() == ("stored:mark-a", "stored:mark-b")
     assert provider.transactions == [(True, "REPEATABLE READ"), (False, "SERIALIZABLE")]
     assert provider.events == [("assemble", 0), ("persist", 1, "mark-a"), ("persist", 1, "mark-b")]
 
@@ -325,9 +303,9 @@ def test_marks_on_blocked_and_retry(monkeypatch):
     assert producer.produce() == ("stored:mark-a", "stored:mark-b") and waits == [0.01]
 
 
-def test_native_load_reads_in_a_snapshot_only_when_on(monkeypatch):
+def test_native_load_always_reads_in_a_snapshot(monkeypatch):
     bundles = {}
-    for value, isolation in ((None, "SERIALIZABLE"), ("OFF", "SERIALIZABLE"), ("ON", "REPEATABLE READ")):
+    for value, isolation in ((None, "REPEATABLE READ"), ("OFF", "REPEATABLE READ"), ("ON", "REPEATABLE READ")):
         _set(monkeypatch, value)
         plan = _native_plan()
         preflight = _native_preflight(plan)
@@ -340,7 +318,7 @@ def test_native_load_reads_in_a_snapshot_only_when_on(monkeypatch):
     assert bundles[None] == bundles["OFF"] == bundles["ON"]
 
 
-def test_preflights_are_unchanged_snapshots_in_both_modes(monkeypatch):
+def test_preflights_are_unchanged_snapshots(monkeypatch):
     for value in (None, "ON"):
         _set(monkeypatch, value)
         provider = _Recorder()

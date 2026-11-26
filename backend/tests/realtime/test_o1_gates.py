@@ -1,7 +1,8 @@
-"""G106 AL6 / AL7 (Nov 17): the O1 0DTE gate (REALTIME_V3_O1_ZERO_DTE) and the O1 aggressor-side direction
-(REALTIME_V3_O1_AGGRESSOR_SIDE), each OFF / RECORD / ON, applied in the O1 executor after the AL4 liquidity floor
-(floor, then the 0DTE gate, then the aggressor side). OFF keeps today's O1 byte for byte; RECORD keeps it and logs; ON
-applies (0DTE: NOT_DETECTED; aggressor: BOUGHT keeps the alert with direction = type, SOLD / UNCLEAR -> OBSERVATION).
+"""G106 AL6 / AL7 (Nov 17): the O1 0DTE gate and the O1 aggressor-side direction (REALTIME_V3_O1_AGGRESSOR_SIDE, OFF /
+RECORD / ON), applied in the O1 executor after the AL4 liquidity floor (floor, then the 0DTE gate, then the aggressor
+side). Since r189 the liquidity floor, the 0DTE gate (0DTE: NOT_DETECTED) and the O1 debit vertical are permanent (the
+REALTIME_V3_O1_LIQUIDITY_FLOOR / _O1_ZERO_DTE / _O1_DEBIT_VERTICAL keys are ignored); the aggressor side stays a switch
+(ON: BOUGHT keeps the alert with direction = type, SOLD / UNCLEAR -> OBSERVATION).
 """
 import json
 from datetime import timedelta
@@ -183,8 +184,7 @@ def _all_lines(capsys):
 
 # --- switches and policies ---------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("parse,key", [(o1_zero_dte_mode, O1_ZERO_DTE_SETTING),
-                                       (o1_aggressor_side_mode, O1_AGGRESSOR_SIDE_SETTING)])
+@pytest.mark.parametrize("parse,key", [(o1_aggressor_side_mode, O1_AGGRESSOR_SIDE_SETTING)])
 def test_switch_values_and_loud_failure(parse, key):
     assert parse({}) is O1GateMode.OFF
     assert parse({key: "  "}) is O1GateMode.OFF
@@ -194,6 +194,14 @@ def test_switch_values_and_loud_failure(parse, key):
     for bad in ("YES", "1", "RECORDED", "TRUE", "ENABLED"):
         with pytest.raises(ValueError, match=key):
             parse({key: bad})
+
+
+@pytest.mark.parametrize("old_value", [None, "OFF", "RECORD", "YES"])
+def test_the_0dte_gate_is_permanent_and_the_old_key_has_no_effect(monkeypatch, old_value):
+    if old_value is not None:
+        monkeypatch.setenv(O1_ZERO_DTE_SETTING, old_value)
+    assert o1_zero_dte_mode() is O1GateMode.ON
+    assert o1_zero_dte_mode({O1_ZERO_DTE_SETTING: "OFF"}) is O1GateMode.ON
 
 
 def test_built_in_policies_and_their_hashes():
@@ -244,19 +252,19 @@ def test_window_service_start_checks_both_switches_and_thresholds():
     start = source.index("kind = AdvancedOptionsProcessKind(")
     block = source[start:source.index("provider = None", start)]
     assert "if kind is AdvancedOptionsProcessKind.WINDOW:" in block
-    for check in ("o1_zero_dte_mode()", "o1_min_dte_policy()", "o1_aggressor_side_mode()", "o1_aggressor_side_policy()"):
+    for check in ("o1_min_dte_policy()", "o1_aggressor_side_mode()", "o1_aggressor_side_policy()"):
         assert check in block
+    assert "o1_zero_dte_mode()" not in block  # the 0DTE gate is permanent since r189: no switch to check
 
 
 @pytest.mark.parametrize("key,value", [
-    (O1_ZERO_DTE_SETTING, "MAYBE"), (O1_AGGRESSOR_SIDE_SETTING, "YES"), (O1_MIN_DTE_SETTING, "x"),
+    (O1_AGGRESSOR_SIDE_SETTING, "YES"), (O1_MIN_DTE_SETTING, "x"),
     (O1_AGGRESSOR_MIN_DOMINANCE_PCT_SETTING, "50"), (O1_AGGRESSOR_MIN_SIDE_PREMIUM_SETTING, "1e5"),
 ])
 def test_the_start_checks_raise_on_an_invalid_value(monkeypatch, key, value):
-    """The four calls the window service makes at start (previous test) raise, naming the key."""
+    """The three calls the window service makes at start (previous test) raise, naming the key."""
     monkeypatch.setenv(key, value)
     with pytest.raises(ValueError, match=key):
-        o1_zero_dte_mode()
         o1_min_dte_policy()
         o1_aggressor_side_mode()
         o1_aggressor_side_policy()
@@ -399,89 +407,80 @@ def test_v3_finding_refuses_tampering():
 
 # --- the O1 executor through the switches --------------------------------------------------------------------------------
 
-def test_off_is_todays_o1_byte_for_byte(monkeypatch, capsys):
+# Since r189 the floor takes the thin 0DTE put and the 0DTE gate the 0DTE call in every run; what is left for the
+# aggressor side: the early call, the put and the late call.
+BASELINE = {CALL_EARLY: "SELECTED", PUT: "SELECTED", ZDTE_C: "NOT_SELECTED", ZDTE_P: "NOT_SELECTED",
+            CALL_LATE: "SELECTED"}
+
+
+def test_aggressor_off_is_the_permanent_gates_alone(monkeypatch, capsys):
     unset = _run(monkeypatch)
-    assert capsys.readouterr().err == ""
-    explicit = _run(monkeypatch, zero_dte="OFF", aggressor="OFF")
-    assert capsys.readouterr().err == ""
-    assert unset == explicit
-    assert set(_status(unset).values()) == {"SELECTED"}
-    lane, _identity, _cursor = _load(monkeypatch)
-    for invocation in lane.invocations:  # the payload main stores: the v1 finding
-        assert _by_event(unset)[invocation.event_id].payload == adapters._plain(_v1(invocation.source))
+    unset_events = [event for event, _ in _all_lines(capsys)]
+    explicit = _run(monkeypatch, aggressor="OFF")
+    assert [event for event, _ in _all_lines(capsys)] == unset_events
+    assert unset == explicit and _status(unset) == BASELINE
+    assert not any(event.startswith("O1_AGGRESSOR") for event in unset_events)
+    assert "O1_ZERO_DTE_RECORD" in unset_events and "O1_LIQUIDITY_FLOOR_WINDOW" in unset_events
 
 
-def test_record_changes_nothing_and_logs(monkeypatch, capsys):
+@pytest.mark.parametrize("old_value", ["OFF", "RECORD", "YES"])
+def test_the_old_zero_dte_and_floor_keys_have_no_effect(monkeypatch, old_value):
+    baseline = _run(monkeypatch)
+    assert _run(monkeypatch, floor=old_value, zero_dte=old_value) == baseline
+
+
+def test_aggressor_record_changes_nothing_and_logs(monkeypatch, capsys):
     off = _run(monkeypatch)
     capsys.readouterr()
-    record = _run(monkeypatch, zero_dte="RECORD", aggressor="RECORD")
+    record = _run(monkeypatch, aggressor="RECORD")
     assert record == off
     lines = _all_lines(capsys)
-    assert [event for event, _ in lines] == ["O1_ZERO_DTE_RECORD"] + ["O1_AGGRESSOR_RECORD"] * 5 + [
-        "O1_AGGRESSOR_WINDOW"]
-    zero = json.loads(lines[0][1])
-    assert (zero["mode"], zero["applied"], zero["minimum_dte"], zero["policy_sha256"]) == (
-        "RECORD", False, 1, MIN_DTE_POLICY_SHA256)
-    assert (zero["detected"], zero["would_drop"], zero["would_drop_selected"]) == (5, 2, 2)
-    assert (zero["alerts_without_gate"], zero["alerts_with_gate"], zero["alerts_dropped"]) == (4, 2, 2)
-    assert zero["reasons"] == {O1ZD_EXPIRES_TODAY: 2} and zero["by_type"] == {"CALL": 1, "PUT": 1}
-    assert [(e["event_id"], e["dte"], e["without_gate"], e["with_gate"], e["window_alert"], e["below_floor"])
-            for e in zero["events"]] == [(str(ZDTE_C), 0, "SELECTED", "NOT_SELECTED", True, None),
-                                         (str(ZDTE_P), 0, "SELECTED", "NOT_SELECTED", True, None)]
-    assert zero["events"][0]["entry_mark"] == "2.20"
-    events = {item["event_id"]: item for item in (json.loads(doc) for _, doc in lines[1:-1])}
-    early, put, zc, late = (events[str(key)] for key in (CALL_EARLY, PUT, ZDTE_C, CALL_LATE))
+    aggressor = [event for event, _ in lines if event.startswith("O1_AGGRESSOR")]
+    assert aggressor == ["O1_AGGRESSOR_RECORD"] * 3 + ["O1_AGGRESSOR_WINDOW"]  # what the floor and 0DTE gate left
+    events = {item["event_id"]: item for item in (json.loads(doc) for event, doc in lines
+                                                   if event == "O1_AGGRESSOR_RECORD")}
+    early, put, late = (events[str(key)] for key in (CALL_EARLY, PUT, CALL_LATE))
     assert (early["aggressor_class"], early["today_direction"], early["implied_direction"]) == ("SOLD", 1, -1)
     assert (early["bid_premium"], early["ask_premium"], early["inside_premium"], early["prints"]) == (
         "40000", "0", "5000", 2)
     assert (early["bid_share"], early["coverage_share"], early["with_gate"]) == ("1.0000", "0.8889", "OBSERVATION")
     assert (late["aggressor_class"], late["ask_share"], late["with_gate"]) == ("BOUGHT", "0.6923", "SELECTED")
     assert (put["aggressor_class"], put["implied_direction"], put["stale_premium"]) == ("BOUGHT", -1, "9000")
-    assert (zc["aggressor_class"], zc["reasons"], zc["low_confidence_premium"], zc["zero_dte_would_drop"]) == (
-        "UNCLEAR", [O1AG_NO_CLASSIFIED_PREMIUM], "90000", True)
-    window = json.loads(lines[-1][1])
-    assert (window["mode"], window["status"], window["applied"], window["detected"]) == ("RECORD", "OK", False, 5)
-    assert window["by_class"] == {"BOUGHT": 2, "SOLD": 1, "UNCLEAR": 2}
-    assert window["by_type"] == {"CALL": {"BOUGHT": 1, "SOLD": 1, "UNCLEAR": 1}, "PUT": {"BOUGHT": 1, "UNCLEAR": 1}}
-    assert window["implied_vs_today"] == {"agrees": 2, "none": 2, "opposite": 1}
-    assert (window["alerts_without_gate"], window["alerts_with_gate"], window["alerts_refilled"]) == (4, 2, 1)
-    assert window["alerts_all_gates"] == 2  # the 0DTE gate drops the unclear 0DTE call anyway
-    assert window["contracts"] == 4 and window["premium_latest_per_contract"]["ask"] == "150000"
+    window = json.loads([doc for event, doc in lines if event == "O1_AGGRESSOR_WINDOW"][0])
+    assert (window["mode"], window["status"], window["applied"], window["detected"]) == ("RECORD", "OK", False, 3)
+    assert window["by_class"] == {"BOUGHT": 2, "SOLD": 1}
     assert (window["minimum_dominance_pct"], window["minimum_side_premium"], window["policy_sha256"]) == (
         200, 25_000, AGGRESSOR_POLICY_SHA256)
 
 
-def test_zero_dte_on_drops_0dte_events_and_carries_the_v3_finding(monkeypatch, capsys):
-    off = _by_event(_run(monkeypatch))
-    capsys.readouterr()
-    result = _run(monkeypatch, zero_dte="ON")
-    assert _status(result) == {CALL_EARLY: "SELECTED", PUT: "SELECTED", ZDTE_C: "NOT_SELECTED",
-                               ZDTE_P: "NOT_SELECTED", CALL_LATE: "SELECTED"}
+def test_the_0dte_gate_drops_0dte_events_and_carries_the_v3_finding(monkeypatch, capsys):
+    result = _run(monkeypatch)
+    assert _status(result) == BASELINE
     rows = _by_event(result)
-    assert rows[ZDTE_C].package is None and rows[CALL_LATE].package == off[CALL_LATE].package
-    policy = ActivityGatePolicy(base_policy_sha256=ACTIVITY_POLICY.sha256, minimum_dte=MIN_DTE_POLICY)
+    assert rows[ZDTE_C].package is None and rows[ZDTE_P].package is None
+    policy = ActivityGatePolicy(base_policy_sha256=ACTIVITY_LIQUIDITY_FLOOR_POLICY.sha256, minimum_dte=MIN_DTE_POLICY)
     for row in rows.values():
         assert row.payload["schema_version"] == "option_participation_finding_v3"
         assert row.payload["detector_policy_sha256"] == policy.sha256
-        assert row.payload["base_finding"] == off[row.event_id].payload
+        assert row.payload["base_finding"]["schema_version"] == "option_participation_finding_v2"
     assert rows[ZDTE_C].payload["reasons"] == [O1ZD_EXPIRES_TODAY]
+    assert rows[ZDTE_P].payload["reasons"] == ["O1LF_OPEN_INTEREST_BELOW_POLICY"]  # the floor took it first
     zero = _lines(capsys, "O1_ZERO_DTE_RECORD")[0]
-    assert zero["applied"] is True and zero["would_drop"] == 2
+    assert zero["mode"] == "ON" and zero["applied"] is True and zero["would_drop"] == 1
 
 
 def test_aggressor_on_keeps_bought_alerts_with_direction_and_makes_others_observations(monkeypatch, capsys):
     off = _by_event(_run(monkeypatch))
     capsys.readouterr()
     result = _run(monkeypatch, aggressor="ON")
-    assert _status(result) == {CALL_EARLY: "OBSERVATION", PUT: "SELECTED", ZDTE_C: "OBSERVATION",
-                               ZDTE_P: "OBSERVATION", CALL_LATE: "SELECTED"}
+    assert _status(result) == {CALL_EARLY: "OBSERVATION", PUT: "SELECTED", ZDTE_C: "NOT_SELECTED",
+                               ZDTE_P: "NOT_SELECTED", CALL_LATE: "SELECTED"}
     rows = _by_event(result)
     assert rows[CALL_EARLY].package is None and rows[PUT].package == off[PUT].package
     assert (rows[PUT].payload["direction"], rows[CALL_LATE].payload["direction"]) == (-1, 1)
     assert rows[CALL_EARLY].payload["direction"] is None
     assert rows[CALL_EARLY].payload["aggressor"]["implied_direction"] == -1
     assert rows[CALL_EARLY].payload["gate_reasons"] == ["O1AG_SOLD"]
-    assert rows[ZDTE_P].payload["gate_reasons"] == ["O1AG_UNCLEAR", O1AG_NO_STORED_PRINTS]
     window = _lines(capsys, "O1_AGGRESSOR_WINDOW")[0]
     assert window["applied"] is True and window["selected_with_gate"] == 2
 
@@ -492,7 +491,7 @@ def test_aggressor_on_reruns_selection_so_a_later_bought_event_becomes_the_alert
     assert off_alerts[LONG_CALL.contract_id]["event_id"] == str(CALL_EARLY)
     assert on_alerts[LONG_CALL.contract_id]["event_id"] == str(CALL_LATE)
     assert set(on_alerts) == {LONG_CALL.contract_id, LONG_PUT.contract_id}
-    assert len(off_alerts) == 4
+    assert set(off_alerts) == {LONG_CALL.contract_id, LONG_PUT.contract_id}  # the floor and 0DTE gate took the 0DTE
 
 
 def test_order_floor_then_0dte_then_aggressor(monkeypatch, capsys):
@@ -516,18 +515,6 @@ def test_order_floor_then_0dte_then_aggressor(monkeypatch, capsys):
     assert zero["would_drop"] == 1  # the 0DTE put never reaches the gate: the floor took it
 
 
-def test_record_gates_with_the_floor_on_flag_what_the_floor_would_drop(monkeypatch, capsys):
-    floor_only = _run(monkeypatch, floor="ON")
-    capsys.readouterr()
-    assert _run(monkeypatch, floor="ON", zero_dte="RECORD", aggressor="RECORD") == floor_only
-    capsys.readouterr()
-    _run(monkeypatch, floor="RECORD", zero_dte="RECORD", aggressor="RECORD")
-    lines = _all_lines(capsys)
-    zero = json.loads([doc for event, doc in lines if event == "O1_ZERO_DTE_RECORD"][0])
-    assert {e["event_id"]: e["below_floor"] for e in zero["events"]} == {str(ZDTE_C): False, str(ZDTE_P): True}
-    assert zero["would_drop_below_floor_too"] == 1
-
-
 def test_hold_switch_still_wins(monkeypatch):
     monkeypatch.setattr(adapters, "O1_PACKAGE_SELECTION_ENABLED", False)
     result = _run(monkeypatch, zero_dte="ON", aggressor="ON")
@@ -535,40 +522,31 @@ def test_hold_switch_still_wins(monkeypatch):
                                ZDTE_P: "NOT_SELECTED", CALL_LATE: "OBSERVATION"}
 
 
-def test_a_gate_failure_never_fails_the_window(monkeypatch, capsys):
-    off = _run(monkeypatch)
-    capsys.readouterr()
-
+def test_a_gate_failure_never_fails_the_window(monkeypatch):
     def broken(*args, **kwargs):
         raise ValueError("boom")
 
     monkeypatch.setattr(gates, "o1_gate_entry", broken)
-    assert _run(monkeypatch, zero_dte="RECORD", aggressor="RECORD") == off  # RECORD: today's O1
-    zero = _lines(capsys, "O1_ZERO_DTE_RECORD")[0]
-    assert zero["gate_failures"] == {"O1GATE_FAILED:ValueError": 5}
-    on = _run(monkeypatch, zero_dte="ON")  # ON: fail closed, every event left out, the lane says why
+    on = _run(monkeypatch)  # the 0DTE gate is always ON: fail closed, every event left out, the lane says why
     assert on.state.value == "UNAVAILABLE" and on.reason_codes == ("O1GATE_FAILED:VALUEERROR",)
 
 
 def test_record_logging_failure_never_fails_the_window(monkeypatch, capsys):
-    off = _run(monkeypatch)
+    baseline = _run(monkeypatch)
     capsys.readouterr()
 
     def broken(**kwargs):
         raise RuntimeError("record")
 
     monkeypatch.setattr(gates, "o1_zero_dte_document", broken)
-    assert _run(monkeypatch, zero_dte="RECORD", aggressor="RECORD") == off
+    assert _run(monkeypatch, aggressor="RECORD") == baseline
     lines = _all_lines(capsys)
-    assert [event for event, _ in lines] == ["O1_ZERO_DTE_RECORD", "O1_AGGRESSOR_WINDOW"]
-    assert all('"status": "RECORD_FAILED"' in doc for _, doc in lines)
+    gate_lines = [(event, doc) for event, doc in lines if event in ("O1_ZERO_DTE_RECORD", "O1_AGGRESSOR_WINDOW")]
+    assert [event for event, _ in gate_lines] == ["O1_ZERO_DTE_RECORD", "O1_AGGRESSOR_WINDOW"]
+    assert all('"status": "RECORD_FAILED"' in doc for _, doc in gate_lines)
 
 
-def test_invalid_switch_fails_the_o1_lane_loudly(monkeypatch):
-    lane, _identity, _cursor = _load(monkeypatch)
-    monkeypatch.setenv(O1_ZERO_DTE_SETTING, "YES")
-    with pytest.raises(ValueError, match=O1_ZERO_DTE_SETTING):
-        build_advanced_o1_executor(lane)(_context())
+def test_invalid_aggressor_switch_fails_the_o1_lane_loudly(monkeypatch):
     monkeypatch.setenv(O1_AGGRESSOR_SIDE_SETTING, "YES")
     with pytest.raises(ValueError, match=O1_AGGRESSOR_SIDE_SETTING):
         _load(monkeypatch, aggressor="YES")
@@ -578,12 +556,12 @@ def test_invalid_switch_fails_the_o1_lane_loudly(monkeypatch):
 
 def test_loader_reads_nothing_more_when_off_and_keeps_the_identity_in_record(monkeypatch):
     lane_off, identity_off, cursor_off = _load(monkeypatch)
-    _, identity_zero, cursor_zero = _load(monkeypatch, zero_dte="RECORD")
     lane_record, identity_record, cursor_record = _load(monkeypatch, aggressor="RECORD")
-    assert identity_off == identity_zero == identity_record
-    assert cursor_off.statements == cursor_zero.statements and len(cursor_off.statements) == 2
-    assert cursor_record.statements[:2] == cursor_off.statements
-    assert [sql.split(" ", 1)[0] for sql in cursor_record.statements[2:]] == ["SAVEPOINT", "SELECT", "RELEASE"]
+    assert identity_off == identity_record
+    base = len(cursor_off.statements)
+    assert cursor_record.statements[:base] == cursor_off.statements
+    assert [sql.split(" ", 1)[0] for sql in cursor_record.statements[base:]] == ["SAVEPOINT", "SELECT", "RELEASE"]
+    assert not any("event.side_confidence" in sql for sql in cursor_off.statements)
     assert all(row.aggressor is None for row in lane_off.invocations)
     assert lane_record == lane_off  # the tallies are never compared
     params = cursor_record.params[0]
@@ -596,7 +574,7 @@ def test_loader_reads_only_contracts_at_the_ratio(monkeypatch):
     rows = (_row("low", LONG_CALL, minute=4, open_interest=1000, day_volume=2999),
             _row("none", LONG_PUT, minute=3, open_interest=0, day_volume=500))
     _, _, cursor = _load(monkeypatch, rows=rows, aggressor="RECORD")
-    assert len(cursor.statements) == 2 and cursor.params == []  # nothing can be detected: no read
+    assert cursor.params == [] and not any("o1_aggressor" in sql for sql in cursor.statements)  # no prints read
 
 
 def test_loader_on_puts_the_tallies_in_the_identity(monkeypatch):
@@ -618,8 +596,10 @@ def test_a_failed_prints_read_never_fails_the_window(monkeypatch, capsys):
     assert build_advanced_o1_executor(lane)(_context()) == off  # RECORD: today's O1
     window = _lines(capsys, "O1_AGGRESSOR_WINDOW")[0]
     assert window["status"] == "INPUTS_UNAVAILABLE:RuntimeError"
-    assert window["unclear_reasons"] == {O1AG_INPUTS_UNAVAILABLE: 5}
+    assert window["unclear_reasons"] == {O1AG_INPUTS_UNAVAILABLE: 3}  # what the floor and the 0DTE gate left
     _env(monkeypatch, aggressor="ON")
     lane, _identity = loader._load_o1(GateCursor(list(ROWS), fail=True), _plan(), [])
     on = build_advanced_o1_executor(lane)(_context())  # ON: no package without aggressor evidence
-    assert on.state.value == "COMPLETE" and set(_status(on).values()) == {"OBSERVATION"}
+    assert on.state.value == "COMPLETE"
+    assert _status(on) == {CALL_EARLY: "OBSERVATION", PUT: "OBSERVATION", ZDTE_C: "NOT_SELECTED",
+                           ZDTE_P: "NOT_SELECTED", CALL_LATE: "OBSERVATION"}

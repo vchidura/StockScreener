@@ -131,65 +131,30 @@ from .stage_runners_v2 import (
 UTC = timezone.utc
 _LOGGER = logging.getLogger(__name__)
 
-# --- G102 R90 (Nov 18 night): REALTIME_V3_WINDOW_SAFE_STOP on the window service (OFF default = today). ON:
-# (1) the stop signal handler takes no lock (`run_advanced_options_v3_production.relayed_stop_handler`: today's
-#     handler deadlocks when the wrapper's second SIGTERM lands inside the first one's Event.set(), the R90 root cause);
+# --- G102 R90 (Nov 18 night) safe stop on the window service, permanent since r189 (Nov 26 2026; was
+# REALTIME_V3_WINDOW_SAFE_STOP=ON, live since Nov 18):
+# (1) the stop signal handler takes no lock (`run_advanced_options_v3_production.relayed_stop_handler`: the old
+#     handler deadlocked when the wrapper's second SIGTERM landed inside the first one's Event.set(), the R90 root cause);
 # (2) an attempt that has not claimed its window ends at the next pre-stage checkpoint once a stop is requested before
 #     the session's end (the window stays PENDING for the next container, as after a blocked preflight);
 # (3) a claimed window gets up to 170 s (inside the 180 s compose grace) to finish, instead of 60 s.
-# Invalid value: the window service refuses to start.
-WINDOW_SAFE_STOP_SETTING = "REALTIME_V3_WINDOW_SAFE_STOP"
 
 
-def window_safe_stop_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """`REALTIME_V3_WINDOW_SAFE_STOP`; unset or blank is OFF. Anything but OFF or ON raises."""
-    import os
-
-    raw = (os.environ if environ is None else environ).get(WINDOW_SAFE_STOP_SETTING)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in ("OFF", "ON"):
-        raise ValueError(f"{WINDOW_SAFE_STOP_SETTING} must be OFF or ON, not {raw!r}")
-    return value == "ON"
-
-
-# --- G102 R110 (Nov 20): REALTIME_V3_EVIDENCE_OBSERVATION_CAP on the window service (OFF default = r151, unchanged).
+# --- G102 R110 (Nov 20): the evidence observation cap on the window service, permanent since r189 (was
+# REALTIME_V3_EVIDENCE_OBSERVATION_CAP=ON with the default count, live since Nov 20).
 # Since R35 each evaluation's evidence carries every stored flow print of its own event's contract that the window read
 # (the session's newest 10,000 events). Busy contracts gain prints all session, so on Nov 20 the stored evidence per
 # evaluation grew from 9.7 KB (14:52) to 36 KB (17:45) at a flat O1 count, and the window's evidence build + write grew
 # with it (about 29 + 33 ms to 41 + 65 ms per evaluation; attempts reached 298 s of the 300 s deadline).
-# ON: that evidence keeps only the newest N prints (REALTIME_V3_EVIDENCE_OBSERVATION_CAP_COUNT, default 50), plus the
+# That evidence keeps only the newest N prints (50), plus the
 # print of the evaluation's own event and of its package's event whenever they were among the rows. Detection,
 # selection, packages, marks and alerts never read this list. F0DTE evidence (one print) and OS v2 evidence (confirming
-# contracts) are unchanged. Invalid value: the window service refuses to start.
-EVIDENCE_OBSERVATION_CAP_SETTING = "REALTIME_V3_EVIDENCE_OBSERVATION_CAP"
-EVIDENCE_OBSERVATION_CAP_COUNT_SETTING = "REALTIME_V3_EVIDENCE_OBSERVATION_CAP_COUNT"
+# contracts) are unchanged.
 EVIDENCE_OBSERVATION_CAP_DEFAULT_COUNT = 50
 
 
-def evidence_observation_cap(environ: Mapping[str, str] | None = None) -> int | None:
-    """None when `REALTIME_V3_EVIDENCE_OBSERVATION_CAP` is OFF (unset or blank); the print count when ON.
-    Anything but OFF or ON, or a count that is not a whole number of at least 1, raises."""
-    import os
-
-    env = os.environ if environ is None else environ
-    raw = env.get(EVIDENCE_OBSERVATION_CAP_SETTING)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in ("OFF", "ON"):
-        raise ValueError(f"{EVIDENCE_OBSERVATION_CAP_SETTING} must be OFF or ON, not {raw!r}")
-    raw_count = env.get(EVIDENCE_OBSERVATION_CAP_COUNT_SETTING)
-    text = (raw_count or "").strip()
-    if not text:
-        count = EVIDENCE_OBSERVATION_CAP_DEFAULT_COUNT
-    elif not text.isdigit() or int(text) < 1:
-        raise ValueError(f"{EVIDENCE_OBSERVATION_CAP_COUNT_SETTING} must be a whole number of at least 1, "
-                         f"not {raw_count!r}")
-    else:
-        count = int(text)
-    return count if value == "ON" else None
-
-
 def _cap_observations(rows, cap, keep_event_ids):
-    """R110 ON: the newest `cap` rows (event time, then event id), plus each older row whose event is in
+    """R110: the newest `cap` rows (event time, then event id), plus each older row whose event is in
     `keep_event_ids`, kept in the order given (the evidence SHA is over the rows as given): a subsequence of r151's."""
     rows = tuple(rows)
     if len(rows) <= cap:
@@ -603,7 +568,7 @@ def _evidence_builder(
     # the day and crossed its 300 s deadline (E:19:55 OPTIONS_CYCLE STAGE_TIMEOUT). Each evidence now carries the
     # observations of its own event's contract; an evaluation whose event is not a flow event carries its underlyer's.
     observations_by_event = {row.event_id: row for row in flow_observations}
-    observation_cap = evidence_observation_cap()  # G102 R110: None (OFF) leaves every evidence as in r151
+    observation_cap = EVIDENCE_OBSERVATION_CAP_DEFAULT_COUNT  # G102 R110: permanent since r189
     observations_by_contract: dict[str, list] = {}
     observations_by_underlyer: dict[str, list] = {}
     for row in flow_observations:
@@ -641,7 +606,7 @@ def _evidence_builder(
             row.event_id == package.event_id for row in rows
         ):
             rows = [*rows, observations_by_event[package.event_id]]
-        if observation_cap is not None:  # G102 R110 ON: the newest prints only (own and package events kept)
+        if observation_cap:  # G102 R110: the newest prints only (own and package events kept)
             return _cap_observations(rows, observation_cap, {
                 evaluation.event_id, *(() if package is None else (package.event_id,))})
         return tuple(rows)
@@ -1255,6 +1220,15 @@ def build_and_run_p8_serial_window(
     if native_preflight.status is not NativeInputPlanStatus.READY:
         raise AdvancedOptionsNativePreflightBlocked(native_preflight)
     _stop_checkpoint(stop_requested, "NATIVE_PREFLIGHT")
+    # --- G106 X5 (Nov 26): REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES (OFF = returns at once: nothing read, nothing
+    # fetched, no line). RECORD: after K and after the first native assembly (which names RB5's needs_stream_promotion
+    # contracts), before the plan freezes: the as-of-cutoff REST quotes of the window's promotion set are fetched
+    # (bounded), stored and pinned once, with one OPTIONS_REST_CUTOFF_QUOTES_RECORD line; a window already pinned keeps its
+    # pin. The lanes, the plan and every identity are untouched; never raises. ON is refused at the service's start. ---
+    from .options_rest_cutoff_quotes import run_window_rest_cutoff_quotes
+
+    run_window_rest_cutoff_quotes(provider, native_candidate, window_id=binding.window_id)
+    # --- end G106 X5 ---
     native_plan = freeze_advanced_options_native_input_plan(
         native_candidate,
         native_preflight,
@@ -1474,6 +1448,12 @@ def build_and_run_p8_serial_window(
 
     record_os_activity_input(cutoff=cutoff, window_id=str(binding.window_id))
     # --- end G106 RB5 ---
+    # --- G106 RB5b (Nov 25): REALTIME_V3_O1_O3_ACTIVITY_SHADOW (OFF = returns at once). RECORD: one
+    # O1_O3_ACTIVITY_SHADOW_RECORD line with what the native input assembly kept; no read here. ---
+    from .advanced_options_o1_o3_activity_shadow import record_o1_o3_activity_shadow
+
+    record_o1_o3_activity_shadow(cutoff=cutoff, window_id=str(binding.window_id))
+    # --- end G106 RB5b ---
     if started.enabled != frozenset(runners):
         raise RuntimeError("P8 serial stage membership changed")
     return {

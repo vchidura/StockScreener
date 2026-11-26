@@ -180,13 +180,9 @@ class OSParticipationMode(str, Enum):
 
 
 def os_participation_mode(environ: Mapping[str, str] | None = None) -> OSParticipationMode:
-    """The switch value; unset or blank is OFF. Anything but OFF, RECORD or ON raises (fails loudly, never silently)."""
-    raw = (os.environ if environ is None else environ).get(OS_PARTICIPATION_SETTING)
-    value = (raw or "").strip().upper() or OSParticipationMode.OFF.value
-    try:
-        return OSParticipationMode(value)
-    except ValueError:
-        raise ValueError(f"{OS_PARTICIPATION_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+    """Permanent since r189 (Nov 26 2026): was REALTIME_V3_OS_PARTICIPATION=ON
+    on the Options window, live since Nov 19 (r146); the key is ignored."""
+    return OSParticipationMode.ON
 
 
 class OSRefillMode(str, Enum):
@@ -196,13 +192,9 @@ class OSRefillMode(str, Enum):
 
 
 def os_refill_mode(environ: Mapping[str, str] | None = None) -> OSRefillMode:
-    """`REALTIME_V3_OS_REFILL`; unset or blank is OFF. Anything but OFF, RECORD or ON raises (the window refuses start)."""
-    raw = (os.environ if environ is None else environ).get(OS_REFILL_SETTING)
-    value = (raw or "").strip().upper() or OSRefillMode.OFF.value
-    try:
-        return OSRefillMode(value)
-    except ValueError:
-        raise ValueError(f"{OS_REFILL_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+    """Permanent since r189 (Nov 26 2026): was REALTIME_V3_OS_REFILL=ON
+    on the Options window, live since Nov 19 (r146); the key is ignored."""
+    return OSRefillMode.ON
 
 
 class OSZeroDteGateMode(str, Enum):
@@ -212,14 +204,9 @@ class OSZeroDteGateMode(str, Enum):
 
 
 def os_zero_dte_gate_mode(environ: Mapping[str, str] | None = None) -> OSZeroDteGateMode:
-    """`REALTIME_V3_OS_ZERO_DTE_GATE`; unset or blank is OFF. Anything but OFF, RECORD or ON raises (the window service
-    reads the v2 policy at start, so it refuses to start)."""
-    raw = (os.environ if environ is None else environ).get(OS_ZERO_DTE_GATE_SETTING)
-    value = (raw or "").strip().upper() or OSZeroDteGateMode.OFF.value
-    try:
-        return OSZeroDteGateMode(value)
-    except ValueError:
-        raise ValueError(f"{OS_ZERO_DTE_GATE_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+    """Permanent since r189 (Nov 26 2026): was REALTIME_V3_OS_ZERO_DTE_GATE=ON
+    on the Options window, live since Nov 20; the key is ignored."""
+    return OSZeroDteGateMode.ON
 
 
 def contract_expiration(ticker: str) -> date | None:

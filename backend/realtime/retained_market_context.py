@@ -166,7 +166,7 @@ def retained_market_conditions(summary):
         else "NEUTRAL"
     )
     expected_session = publication["expected_market_time"][:10]
-    return {
+    result = {
         "status": publication["status"],
         "price_basis": publication["price_basis"],
         "session": publication["session"],
@@ -203,6 +203,10 @@ def retained_market_conditions(summary):
         "refresh_mode": "STORED_RETAINED_RELEASE",
         "provider_fetch_performed": False,
     }
+    if publication.get("bar_date"):
+        # Nov 25: running-close rows - `as_of` is the live price's time; open / high / low / volume are this session's.
+        result["bar_date"] = publication["bar_date"]
+    return result
 
 
 def retained_sector_intelligence(summary, leader_limit=5):

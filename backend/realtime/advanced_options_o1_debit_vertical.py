@@ -65,15 +65,9 @@ class O1DebitVerticalMode(str, Enum):
 
 
 def o1_debit_vertical_mode(environ=None) -> O1DebitVerticalMode:
-    """The switch value; unset or blank is OFF. Anything but OFF, RECORD or ON raises (fails loudly, never silently)."""
-    raw = (os.environ if environ is None else environ).get(O1_DEBIT_VERTICAL_SETTING)
-    value = (raw or "").strip().upper() or O1DebitVerticalMode.OFF.value
-    try:
-        return O1DebitVerticalMode(value)
-    except ValueError:
-        raise ValueError(
-            f"{O1_DEBIT_VERTICAL_SETTING} must be OFF, RECORD or ON, not {raw!r}"
-        ) from None
+    """Permanent since r189 (Nov 26 2026): was REALTIME_V3_O1_DEBIT_VERTICAL=ON
+    on the Options window, live since Nov 16; the key is ignored."""
+    return O1DebitVerticalMode.ON
 
 
 @dataclass(frozen=True, slots=True)

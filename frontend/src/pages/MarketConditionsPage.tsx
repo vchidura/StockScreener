@@ -529,7 +529,7 @@ export default function MarketConditionsPage() {
       <section className="flow-command__context ov-stamp" aria-label="Data stamp">
         <Radio size={15} />
         <span><strong>Session {formatSession(board.session, true)} · prices as of {new Date(board.as_of).toLocaleString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' })} ET{query.isFetching ? ' · updating…' : ''}</strong>
-          {instruments.filter(item => item.ticker).length} tracked tickers · {board.daily_sessions} stored daily sessions · seasonality from stored monthly bars{season?.first_month ? ` since ${season.first_month}` : ''}
+          {instruments.filter(item => item.ticker).length} tracked tickers · {board.daily_sessions} stored daily sessions{board.bar_date ? ` through ${formatSession(board.bar_date)}, plus today's live price` : ''} · seasonality from stored monthly bars{season?.first_month ? ` since ${season.first_month}` : ''}
           {missing.length > 0 && ` · no daily history: ${missing.join(', ')}`}
           {board.unclassified.length > 0 && ` · not in a sector (other ETFs, or stocks with no sector mapping): ${board.unclassified.join(', ')}`}
         </span>

@@ -607,6 +607,8 @@ def test_rolling_producer_retries_one_serialization_failure(monkeypatch):
         lambda _cursor, value: value,
     )
 
+    # The window input snapshot is permanent since r189: the failed read-only snapshot is retried once, then the
+    # snapshot read and the short write each open their own transaction.
     assert producer.produce() == state
-    assert provider.attempts == 2
+    assert provider.attempts == 3
     assert waits == [0.01]

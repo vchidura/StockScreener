@@ -61,13 +61,13 @@ def test_unset_is_the_scope_as_before(environ, monkeypatch):
 
 
 @pytest.mark.parametrize(("raw", "ceiling"), [("18000", 18_000), (" 18000 ", 18_000), ("1000", 1_000),
-                                              ("32000", 32_000), ("12000", 12_000)])
+                                              ("32000", 32_000), ("500000", 500_000), ("12000", 12_000)])
 def test_a_whole_number_in_range_sets_the_scope_only(raw, ceiling):
     scope = _budget({SWITCH: raw})
     assert scope.request_ceiling == ceiling
     assert scope.decoded_byte_ceiling == ceiling * breadth.ACCOUNTED_RESPONSE_BYTE_CEILING
     # The account ceilings never change.
-    assert scope.account_request_ceiling == MASSIVE_ADVANCED_ACCOUNT_REQUEST_CEILING == 64_000
+    assert scope.account_request_ceiling == MASSIVE_ADVANCED_ACCOUNT_REQUEST_CEILING == 1_000_000  # Nov 26: was 64,000
     assert scope.account_decoded_byte_ceiling == MASSIVE_ADVANCED_ACCOUNT_DECODED_BYTE_CEILING
     before = _scope_before()
     for name in ("account_alias", "session_date", "authorization_reference", "provider_authorization_reference",
@@ -77,7 +77,7 @@ def test_a_whole_number_in_range_sets_the_scope_only(raw, ceiling):
     assert (scope.sha256 == before.sha256) == (ceiling == 12_000)
 
 
-@pytest.mark.parametrize("raw", ["999", "0", "32001", "64000", "-1", "18,000", "18_000", "18000.0", "1.8e4", "abc",
+@pytest.mark.parametrize("raw", ["999", "0", "500001", "1000000", "-1", "18,000", "18_000", "18000.0", "1.8e4", "abc",
                                  "ON", "١٨٠٠٠"])
 def test_anything_else_refuses(raw):
     with pytest.raises(ValueError, match=SWITCH):
@@ -95,7 +95,7 @@ def test_setting_line_only_when_the_key_is_set(capsys):
     assert len(lines) == 1 and lines[0].startswith(breadth.SESSION_REQUEST_CEILING_SETTING_EVENT + " ")
     assert json.loads(lines[0].split(" ", 1)[1]) == {
         "setting": SWITCH, "request_ceiling": 18_000, "default": 12_000,
-        "decoded_byte_ceiling": 18_000 * 4_000_001, "account_request_ceiling": 64_000,
+        "decoded_byte_ceiling": 18_000 * 4_000_001, "account_request_ceiling": 1_000_000,
     }
 
 
@@ -132,6 +132,10 @@ class _LedgerCursor:
 
 
 def _reserve(scope, scope_requests, account_requests):
+    # Each call models a separate ledger state: forget the per-process running count (Nov 26) so it is read.
+    from realtime.provider_budget import reset_provider_budget_counts
+
+    reset_provider_budget_counts()
     reservation = ProviderRequestReservation(
         request_id=uuid4(), account_alias="MASSIVE_ADVANCED", lane=ProviderRequestLane.OPTIONS_CHAIN,
         endpoint_class=breadth.ENDPOINT_CLASS, request_sha256="0" * 64, reserved_at=UNTIL, cohort_id=uuid4(),
@@ -151,7 +155,7 @@ def test_the_raised_ceiling_admits_past_12000_and_the_account_ceiling_still_bind
     with pytest.raises(ProviderBudgetExceeded, match="scope request ceiling"):
         _reserve(raised, 18_000, 19_000)
     with pytest.raises(ProviderBudgetExceeded, match="account request ceiling"):
-        _reserve(raised, 12_000, 64_000)
+        _reserve(raised, 12_000, 1_000_000)
 
 
 def test_the_scheduler_refuses_to_start_on_an_invalid_value_and_logs_a_set_value(monkeypatch, capsys):
@@ -160,7 +164,7 @@ def test_the_scheduler_refuses_to_start_on_an_invalid_value_and_logs_a_set_value
     script = importlib.import_module("scripts.run_advanced_options_v3_scheduler")
     argv = ["--database", EXPECTED_V2_DATABASE_NAME, "--confirm-database-name", EXPECTED_V2_DATABASE_NAME,
             "--continuous", "--execute"]
-    monkeypatch.setenv(SWITCH, "50000")
+    monkeypatch.setenv(SWITCH, "500001")
     with pytest.raises(ValueError, match=SWITCH):
         script.parse_args(argv)
     for good in ("", "18000"):

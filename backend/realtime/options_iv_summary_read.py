@@ -19,14 +19,13 @@ stops at 60 days, so 60 is often just past the last expiry) takes the nearest ex
 unavailable (TENOR_OUTSIDE_COVERAGE). Put/call ratios are over every contract of the capture.
 
 Reads the latest capture only (G102 R55: the current-rows table keeps rows of contracts that left the band in earlier
-captures), and keeps one computation per capture. Research observation; behind `REALTIME_V2_OPTIONS_IV_SUMMARY_READ` on
-the API (off by default: the route answers 404). `iv_summary_from_daily_cursor` computes the same summary for a past
+captures), and keeps one computation per capture. Research observation, served by the API. Permanent since r189 (Nov
+26 2026); was REALTIME_V2_OPTIONS_IV_SUMMARY_READ=ON. `iv_summary_from_daily_cursor` computes the same summary for a past
 session from `rt.option_breadth_daily` (H1), the input of IV rank and percentile once history exists.
 """
 from __future__ import annotations
 
 import math
-import os
 import threading
 from collections import OrderedDict
 from datetime import date, datetime
@@ -35,7 +34,6 @@ from statistics import median
 from typing import Mapping, Sequence
 from uuid import UUID
 
-OPTIONS_IV_SUMMARY_READ_SWITCH = "REALTIME_V2_OPTIONS_IV_SUMMARY_READ"
 IV_SUMMARY_CONTRACT = "options-iv-summary-read-v1"
 TENOR_DAYS = (7, 30, 60)
 FLAT_EXTRAPOLATION_DAYS = 5
@@ -51,11 +49,6 @@ ROW_NAMES = (
     "dividend_yield", "observed_at",
 )
 _LEGACY_REASONS = {"DEVELOPER_QUOTES_NOT_AVAILABLE"}
-
-
-def options_iv_summary_read_enabled(environment=None) -> bool:
-    value = (os.environ if environment is None else environment).get(OPTIONS_IV_SUMMARY_READ_SWITCH, "OFF")
-    return str(value).strip().upper() == "ON"
 
 
 def _row(values, names=ROW_NAMES):

@@ -634,6 +634,34 @@ def _running_session(calendar, generated_at):
     return day if opens <= stamp < closes else None
 
 
+# Nov 25 (live): a bar is due at its boundary, but it is in a publication only after the Equity window that holds it
+# publishes: about 50-55 s later, 73-107 s at the :00 / :30 cutoffs and 122-180 s on a cold window after a restart.
+# Compared with the boundary itself, every 30m bar (and 1h at :30) read STALE for a minute or two after each :00 / :30
+# and the ticker banner showed "STALE DATA ... 0 sessions behind" while nothing was late.
+# REALTIME_V2_TICKER_PUBLICATION_GRACE_SECONDS (API role): unset, blank, OFF or 0 = every Ticker Workspace freshness
+# label exactly as before. N (1..300) = a bar that is due but was due less than N seconds ago is READY: the read is
+# fresh when its market time reaches the watermark N seconds earlier. A bar older than that is STALE as before,
+# counted against the current watermark. The "ahead of the provider-qualified watermark" refusal never moves.
+# At most 300 s, so no more than one 5m bar can be pending. Anything else raises (here and when the repository starts).
+PUBLICATION_GRACE_SWITCH = "REALTIME_V2_TICKER_PUBLICATION_GRACE_SECONDS"
+MAX_PUBLICATION_GRACE_SECONDS = 300
+
+
+def publication_grace_seconds(environ=None) -> int:
+    import os
+    import re
+
+    raw = (os.environ if environ is None else environ).get(PUBLICATION_GRACE_SWITCH)
+    value = (raw or "").strip().upper()
+    if value in ("", "OFF"):
+        return 0
+    if re.fullmatch(r"[0-9]{1,3}", value) is None or int(value) > MAX_PUBLICATION_GRACE_SECONDS:
+        raise ValueError(
+            f"{PUBLICATION_GRACE_SWITCH} must be OFF or whole seconds 0-{MAX_PUBLICATION_GRACE_SECONDS}, not {raw!r}"
+        )
+    return int(value)
+
+
 def _availability(market_time, cutoff, interval, provider_tier):
     if provider_tier not in {"MASSIVE_ADVANCED", "MASSIVE_DEVELOPER"}:
         raise ValueError("Ticker availability requires a supported provider tier")
@@ -652,8 +680,47 @@ def _availability(market_time, cutoff, interval, provider_tier):
             "Ticker source is ahead of the provider-qualified watermark: "
             f"interval={interval} actual={actual.isoformat()} expected={expected.isoformat()}"
         )
+    grace = publication_grace_seconds()
+    if grace:
+        minimum = latest_expected_market_time(
+            cutoff - timedelta(minutes=delay) - timedelta(seconds=grace),
+            interval,
+        )
+        # Due within the allowance (or current): READY against the earlier watermark, so 0 sessions behind.
+        state = (
+            staleness_state(actual, minimum, is_fresh=True)
+            if actual >= minimum
+            else staleness_state(actual, expected, is_fresh=False)
+        )
+        return dict(state, expected_market_time=expected.isoformat(),
+                    minimum_fresh_market_time=minimum.isoformat(), publication_grace_seconds=grace)
     state = staleness_state(actual, expected, is_fresh=actual == expected)
     return dict(state, expected_market_time=expected.isoformat())
+
+
+def _carries_running_close(payload):
+    """Nov 25 (r186): every overview row of the summary shows the running session's quote as its close (the rows
+    then name the completed session of their open / high / low / volume in `bar_date`). Without the key - the switch
+    OFF, a closed session, or any row still on yesterday's close - the summary is read exactly as before."""
+    overview = payload.get("overview") or ()
+    return bool(overview) and all(item.get("bar_date") for item in overview)
+
+
+def _running_close_market_time(payload, members):
+    """The market time of a running-close summary's prices: the oldest quote of the member workspaces the rows were
+    built from, as stored. None (keep the 1d basis) when a row's session differs from its workspace quote's, or the
+    quotes are not between the 1d chart's time and the summary's own generation."""
+    quotes = {item["ticker"]: item.get("quote") for item in members}
+    stamps = []
+    for item in payload["overview"]:
+        quote = quotes.get(item["ticker"])
+        if not quote or not quote.get("as_of") or str(quote.get("trade_date")) != str(item.get("date")):
+            return None
+        stamps.append((_stamp(quote["as_of"]), quote["as_of"]))
+    oldest, newest = min(stamps), max(stamps)
+    if not _stamp(payload["market_time"]) < oldest[0] or newest[0] > _stamp(payload["generated_at"]):
+        return None
+    return oldest[1]
 
 
 def _reference_matches(reference, rows):
@@ -771,6 +838,9 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
         self._snapshot_load_locks = {}
         # Nov 24 (serving S1): REALTIME_V2_API_QUOTE_BY_INSTRUMENT, read once; an invalid value refuses the start.
         self._quote_by_instrument = quote_by_instrument_enabled()
+        # Nov 25: REALTIME_V2_TICKER_PUBLICATION_GRACE_SECONDS is read at every freshness check; an invalid value
+        # refuses the start here as well.
+        publication_grace_seconds()
 
     def _load_lock(self, key):
         with self._cache_guard:
@@ -1329,6 +1399,9 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                         or any(item["date"] != payload["session"] for item in payload["overview"])):
                     raise TickerPublicationUnavailable("All Tickers publication does not match the selected session close")
             workspaces = payload["workspaces"]
+            # Nov 25: rows written with REALTIME_V2_SUMMARY_RUNNING_CLOSE=ON while the session runs carry `bar_date`.
+            running_close = row.get("snapshot_class") != "SESSION_CLOSE" and _carries_running_close(payload)
+            price_market_time = None
             if row.get("snapshot_class") == "SESSION_CLOSE":
                 setup_evidence_refs = deepcopy(payload.get("setup_evidence_refs", {}))
                 require_member_set(manifest.get("setup_evidence_set", mapping_identity({})),
@@ -1338,6 +1411,7 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 cursor.execute(
                     "SELECT snapshot.snapshot_key AS ticker, snapshot.payload->'multi' AS multi, "
                     "COALESCE(snapshot.payload->'evidence_index', snapshot.payload->'evidence') AS evidence, "
+                    + ("snapshot.payload->'quote' AS quote, " if running_close else "") +
                     "snapshot.source_manifest->'reference' AS reference "
                     "FROM " + SNAPSHOT_RELATION + " "
                     "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_id=ANY(%s::uuid[])",
@@ -1350,14 +1424,19 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                     cursor, item, cohort_id=cohort_id, security_id=item["reference"]["security_id"], cutoff=cutoff,
                     frames=("1d",),
                 )["1d"] for item in members}
+                if running_close:
+                    price_market_time = _running_close_market_time(payload, members)
         read_state = row.get("_retained_read_state")
         availability_interval = (
             "1d"
             if row.get("snapshot_class") == "SESSION_CLOSE"
             else "5m"
         )
+        # The publication's clock is the market time of the prices its rows show: the 1d chart's (the completed
+        # session) as before, or, for running-close rows, the oldest member quote they took their close from.
+        market_time = payload["market_time"] if price_market_time is None else price_market_time
         state = _read_availability(
-            payload["market_time"],
+            market_time,
             cutoff,
             availability_interval,
             read_state,
@@ -1367,13 +1446,20 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             cohort_id=str(cohort_id),
             snapshot_id=str(row["snapshot_id"]), payload_sha256=row["payload_sha256"],
             status=state["status"], session=payload["session"],
-            market_time=payload["market_time"], generated_at=payload["generated_at"],
+            market_time=market_time, generated_at=payload["generated_at"],
             read_at=cutoff.isoformat(), expected_market_time=state["expected_market_time"],
             scope_note="Retained Ticker Workspace summary; Dashboard-only scanner fields are unavailable.",
             price_basis="ADJUSTED_DAILY_WITH_RETAINED_QUOTE",
             missing_producers=payload["missing_producers"],
             strategy_ticker_available=False,
         )
+        if price_market_time is not None:
+            # Only close (and what is measured from it) is live: open / high / low / volume are still the completed
+            # session's, named here as on the rows.
+            publication.update(
+                bar_date=min(item["bar_date"] for item in payload["overview"]),
+                daily_market_time=payload["market_time"],
+            )
         if read_state is not None:
             publication.update(read_state)
             publication["current_data_available"] = read_state["current_data_available"] and state["status"] == "READY"

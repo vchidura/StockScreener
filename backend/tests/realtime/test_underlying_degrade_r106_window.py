@@ -761,7 +761,9 @@ def _o3_mark(instrument_id, generation, session):
 
 
 def test_o3_a_degraded_names_older_mark_cannot_raise_or_block_the_lane(monkeypatch):
-    monkeypatch.delenv("REALTIME_V3_O3_INPUTS", raising=False)
+    # O3 inputs are permanent since r189 (was REALTIME_V3_O3_INPUTS=ON): the lane judges the legs of the packages its
+    # accepted inputs name. These four contracts stand for those legs, so the mark rule below runs as intended.
+    monkeypatch.setattr(loader, "_o3_judged_instrument_ids", lambda _cursor, _plan: (11, 12, 21, 22))
     generation, session, yesterday = uuid4(), uuid4(), uuid4()
     stored = [_o3_mark(11, generation, session), _o3_mark(12, generation, session),
               _o3_mark(21, yesterday, uuid4())]  # AMZN: one contract's only mark is an earlier session's, one has none
@@ -781,7 +783,9 @@ def test_o3_a_degraded_names_older_mark_cannot_raise_or_block_the_lane(monkeypat
 
 
 def test_o3_the_mark_rule_name_is_covered_through_the_windows_note(monkeypatch):
-    monkeypatch.delenv("REALTIME_V3_O3_INPUTS", raising=False)
+    # O3 inputs are permanent since r189 (was REALTIME_V3_O3_INPUTS=ON): the lane judges the legs of the packages its
+    # accepted inputs name. These four contracts stand for those legs, so the mark rule below runs as intended.
+    monkeypatch.setattr(loader, "_o3_judged_instrument_ids", lambda _cursor, _plan: (11, 12, 21, 22))
     generation, session = uuid4(), uuid4()
     plan = _o3_plan(degraded=(), unmarked=(21, 22), generation=generation, session=session)
     degrade.note_window_unavailable(plan.control_plane.cohort_id, plan.cutoff,
@@ -801,7 +805,9 @@ def test_o3_only_the_degraded_names_unmarked_contracts_are_set_aside():
 
 
 def test_o3_another_names_missing_mark_still_blocks_the_lane_as_today(monkeypatch):
-    monkeypatch.delenv("REALTIME_V3_O3_INPUTS", raising=False)
+    # O3 inputs are permanent since r189 (was REALTIME_V3_O3_INPUTS=ON): the lane judges the legs of the packages its
+    # accepted inputs name. These four contracts stand for those legs, so the mark rule below runs as intended.
+    monkeypatch.setattr(loader, "_o3_judged_instrument_ids", lambda _cursor, _plan: (11, 12, 21, 22))
     generation, session = uuid4(), uuid4()
     plan = _o3_plan(degraded=(("AMZN", 2, 2, ()),), unmarked=(12, 21, 22), generation=generation, session=session)
     evidence = []

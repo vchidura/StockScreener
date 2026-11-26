@@ -28,7 +28,6 @@ from realtime.options_late_start import (
     CONSUMER_START_FIRST_FRAME_MAX_JOURNAL_AGE,
     CONSUMER_START_FROM_FIRST_FRAME_SETTING,
     CONSUMER_START_FROM_FIRST_FRAME_SETTING_EVENT,
-    OPTIONS_LATE_START_SWITCH,
     WARMING_LATE_START,
     consumer_start_from_first_frame_mode,
     log_consumer_start_from_first_frame_setting,
@@ -147,8 +146,10 @@ class _Router:
 
 def _run_market_state(monkeypatch, tmp_path, *, first_frame, late_start, journal_age, stored=None,
                       loop="V3", router=False):
+    # `late_start`: ignored. The R67 late start is permanent since r189 (was REALTIME_V3_OPTIONS_LATE_START=ON); the
+    # old key is set as given to show it has no effect.
     _set(monkeypatch, CONSUMER_START_FROM_FIRST_FRAME_SETTING, first_frame)
-    _set(monkeypatch, OPTIONS_LATE_START_SWITCH, late_start)
+    _set(monkeypatch, "REALTIME_V3_OPTIONS_LATE_START", late_start)
     _Router.created = []
     path = tmp_path / "options.sqlite"
     if journal_age is not None and not path.exists():
@@ -331,21 +332,24 @@ def test_market_state_a_stored_checkpoint_resumes(monkeypatch, tmp_path, first_f
     assert starts == {0: (33,), 1: (33,)}  # the stored states, as loaded
 
 
-@pytest.mark.parametrize("loop", ("P8", "V3"))
-def test_market_state_without_the_late_start_on_changes_nothing_and_reads_nothing(monkeypatch, tmp_path, capsys,
-                                                                                 caplog, loop):
-    # no journal file at all: ON must not open it when the late start is off (or the loop is P8)
-    off = _run_market_state(monkeypatch, tmp_path, first_frame=None, late_start=None, journal_age=None, loop=loop,
+def test_market_state_p8_loop_never_late_starts_and_reads_nothing(monkeypatch, tmp_path, capsys, caplog):
+    # R67 is V3-only: the P8 loop starts at 0 and never opens the journal (no journal file at all here)
+    off = _run_market_state(monkeypatch, tmp_path, first_frame=None, late_start=None, journal_age=None, loop="P8",
                             router=True)
     off_err, off_log = capsys.readouterr().err, _messages(caplog)
-    on = _run_market_state(monkeypatch, tmp_path, first_frame="ON", late_start=None, journal_age=None, loop=loop,
+    on = _run_market_state(monkeypatch, tmp_path, first_frame="ON", late_start="ON", journal_age=None, loop="P8",
                            router=True)
     assert on == off and capsys.readouterr().err == off_err and _messages(caplog) == off_log
     assert off[2] == {0: None, 1: None} and off[3] == [None] and off[4] == []
-    if loop == "P8":  # R67 is V3-only: P8 with the late start ON also starts at 0 and never reads the journal age
-        p8 = _run_market_state(monkeypatch, tmp_path, first_frame="ON", late_start="ON", journal_age=None, loop=loop,
-                               router=True)
-        assert p8 == off
+
+
+@pytest.mark.parametrize("old_key", (None, "OFF", "ON", "junk"))
+def test_market_state_late_start_is_permanent_whatever_the_old_key_says(monkeypatch, tmp_path, old_key):
+    reference = _run_market_state(monkeypatch, tmp_path, first_frame="OFF", late_start="ON", journal_age=YOUNG,
+                                  router=True)
+    other = _run_market_state(monkeypatch, tmp_path, first_frame="OFF", late_start=old_key, journal_age=YOUNG,
+                              router=True)
+    assert other == reference and reference[4]  # the late point was read: the late start ran
 
 
 def test_market_state_role_refuses_an_invalid_value(monkeypatch, tmp_path):
@@ -375,8 +379,9 @@ class _PathSource:
 
 
 def _flow(monkeypatch, tmp_path, *, first_frame, late_start, journal_age, database=None, cohort_id=None):
+    # `late_start`: ignored (permanent since r189); the old key is set "OFF" when False to show it has no effect.
     _set(monkeypatch, CONSUMER_START_FROM_FIRST_FRAME_SETTING, first_frame)
-    monkeypatch.setattr(runners, "options_late_start_enabled", lambda: late_start)
+    _set(monkeypatch, "REALTIME_V3_OPTIONS_LATE_START", None if late_start else "OFF")
     late_reads = []
 
     def late_point(path):
@@ -418,9 +423,6 @@ def test_flow_on_young_journal_without_checkpoint_starts_at_offset_zero(monkeypa
     assert session.late_cutoff is None and late_reads == []
     assert outcome.reason_codes == ("OPTIONS_FLOW_WARMING:NO_CHECKPOINT",)
     assert "options flow first-frame start from_first_frame=True" in caplog.text
-    # the same start as a consumer that never had the late start
-    never = _flow(monkeypatch, tmp_path, first_frame=None, late_start=False, journal_age=YOUNG)
-    assert _flow_view(*never[1:]) == _flow_view(outcome, session, late_reads)
 
 
 def test_flow_on_old_journal_keeps_the_late_start(monkeypatch, tmp_path):
@@ -444,11 +446,10 @@ def test_flow_a_stored_checkpoint_resumes(monkeypatch, tmp_path, first_frame):
     assert session.late_cutoff is None and late_reads == []
 
 
-def test_flow_without_the_late_start_on_reads_nothing(monkeypatch, tmp_path):
-    # no journal file: ON must not open it when the late start is off
-    off = _flow(monkeypatch, tmp_path, first_frame=None, late_start=False, journal_age=None)
-    on = _flow(monkeypatch, tmp_path, first_frame="ON", late_start=False, journal_age=None)
-    assert _flow_view(*on[1:]) == _flow_view(*off[1:]) and on[2].start.offset == 0
+def test_flow_late_start_is_permanent_with_the_old_key_off(monkeypatch, tmp_path):
+    on = _flow(monkeypatch, tmp_path, first_frame=None, late_start=True, journal_age=YOUNG)
+    old_off = _flow(monkeypatch, tmp_path, first_frame=None, late_start=False, journal_age=YOUNG)
+    assert _flow_view(*old_off[1:]) == _flow_view(*on[1:]) and on[2].start.reason == WARMING_LATE_START
 
 
 def test_flow_stage_fails_its_start_on_an_invalid_value(monkeypatch, tmp_path, caplog):

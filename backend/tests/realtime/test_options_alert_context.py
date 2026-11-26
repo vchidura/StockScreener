@@ -179,6 +179,11 @@ class _Refuse:
         raise AssertionError("OFF reads nothing")
 
 
+def _context_lines(err):
+    """This lane's own lines (the permanent O1 lanes, ON since r189, log theirs beside it)."""
+    return [line for line in err.splitlines() if "ALERT_CONTEXT" in line]
+
+
 def test_off_notes_nothing_reads_nothing_logs_nothing(monkeypatch, capsys):
     off = _run(monkeypatch)
     assert drain_alert_context_notes() == []
@@ -186,10 +191,10 @@ def test_off_notes_nothing_reads_nothing_logs_nothing(monkeypatch, capsys):
     assert drain_alert_context_notes() == []
     assert record_options_alert_context(_Refuse(), session_date=SESSION, cutoff=CUTOFF,
                                         equity_cutoff=EQUITY_CUTOFF) is None
-    assert capsys.readouterr().err == ""
+    assert _context_lines(capsys.readouterr().err) == []
     monkeypatch.setenv(ALERT_CONTEXT_SETTING, "OFF")
     assert _run(monkeypatch) == off
-    assert drain_alert_context_notes() == [] and capsys.readouterr().err == ""
+    assert drain_alert_context_notes() == [] and _context_lines(capsys.readouterr().err) == []
 
 
 # ---- RECORD: the notes -------------------------------------------------------------------------------------------------
@@ -200,7 +205,7 @@ def test_record_notes_o1_selections_and_changes_nothing(monkeypatch, capsys):
     monkeypatch.setenv(ALERT_CONTEXT_SETTING, "RECORD")
     record = _run(monkeypatch)
     assert record == off  # the window's evaluations are today's
-    assert capsys.readouterr().err == ""  # the executor only notes; the window logs after its run
+    assert _context_lines(capsys.readouterr().err) == []  # the executor only notes; the window logs after its run
     notes = drain_alert_context_notes()
     selected = {row.event_id for row in record.evaluations if row.selection_status in ("SELECTED", "OBSERVATION")}
     assert {UUID(note.key) for note in notes} == selected and len(notes) == len(selected)
@@ -217,7 +222,9 @@ def test_record_notes_o1_aggressor_class_when_the_gate_records(monkeypatch):
     monkeypatch.setenv(ALERT_CONTEXT_SETTING, "RECORD")
     _run(monkeypatch, aggressor="RECORD")
     classes = {note.detail.get("aggressor_class") for note in drain_alert_context_notes()}
-    assert classes == {"BOUGHT", "SOLD", "UNCLEAR"}
+    # The permanent O1 liquidity floor and 0DTE gate (r189) take out the thin 0DTE events before the aggressor gate,
+    # the UNCLEAR one among them.
+    assert classes == {"BOUGHT", "SOLD"}
     _run(monkeypatch, aggressor="ON")
     notes = drain_alert_context_notes()
     assert {note.kind for note in notes} == {"SELECTED", "OBSERVATION"}

@@ -945,11 +945,8 @@ def create_realtime_portal_app(
 
     @app.get("/api/options/iv-summary")
     def option_iv_summary(underlyer: str, session_date: date | None = None):
-        """G106 A2 (Nov 17 night): research read behind `REALTIME_V2_OPTIONS_IV_SUMMARY_READ` (off by default: 404)."""
-        from .options_iv_summary_read import options_iv_summary_read_enabled
-
-        if not options_iv_summary_read_enabled():
-            raise HTTPException(404, "Options IV summary read is off")
+        """G106 A2 (Nov 17 night): research read. Permanent since r189 (Nov 26 2026); was
+        REALTIME_V2_OPTIONS_IV_SUMMARY_READ=ON."""
         if repositories.option_flow is None:
             raise HTTPException(503, "Realtime Options Flow repository is unavailable")
         try:
@@ -962,11 +959,8 @@ def create_realtime_portal_app(
 
     @app.get("/api/options/gamma")
     def option_gamma(underlyer: str, session_date: date | None = None):
-        """G106 A3 (Nov 12 night): research read behind `REALTIME_V2_OPTIONS_GAMMA_READ` (off by default: 404)."""
-        from .options_gamma_read import options_gamma_read_enabled
-
-        if not options_gamma_read_enabled():
-            raise HTTPException(404, "Options gamma read is off")
+        """G106 A3 (Nov 12 night): research read. Permanent since r189 (Nov 26 2026); was
+        REALTIME_V2_OPTIONS_GAMMA_READ=ON."""
         if repositories.option_flow is None:
             raise HTTPException(503, "Realtime Options Flow repository is unavailable")
         try:
@@ -999,12 +993,9 @@ def create_realtime_portal_app(
         scope: Literal["0dte", "7d", "all"] = "all",
         session_date: date | None = None,
     ):
-        """G106 OV1 (Nov 16): Options Overview exposure read behind `REALTIME_V2_OPTIONS_EXPOSURE_READ` (off by default:
-        404); each Greek also needs `REALTIME_V2_OPTIONS_EXPOSURE_GREEKS` (default gamma,delta)."""
-        from .options_exposure_read import options_exposure_read_enabled
-
-        if not options_exposure_read_enabled():
-            raise HTTPException(404, "Options exposure read is off")
+        """G106 OV1 (Nov 16): Options Overview exposure read (permanent since r189, Nov 26 2026; was
+        REALTIME_V2_OPTIONS_EXPOSURE_READ=ON); each Greek still needs `REALTIME_V2_OPTIONS_EXPOSURE_GREEKS` (default
+        gamma,delta)."""
         if repositories.option_flow is None:
             raise HTTPException(503, "Realtime Options Flow repository is unavailable")
         try:

@@ -24,7 +24,6 @@ from realtime.advanced_options_os_participation import (
     OSRefillMode,
     OSSignalView,
     OSZeroDteGateMode,
-    _evaluate_v2,
     contract_expiration,
     contract_participation,
     evaluate_os_participation,
@@ -38,7 +37,8 @@ from realtime.advanced_options_os_participation import (
 
 UTC = timezone.utc
 CUTOFF = datetime(2026, 11, 16, 18, 0, tzinfo=UTC)  # exchange date Nov 16
-POLICY_DEFAULT_SHA256 = "00cd2392eba84adbefb9b1e9ef5a348ba1576c1582d9cef21544e305f1e51d4b"
+# The v2 policy with the gate (permanent ON since r189, was REALTIME_V3_OS_ZERO_DTE_GATE=ON; gate-off hash 00cd2392...).
+POLICY_DEFAULT_SHA256 = "32a148310e109caac74d71163a87b8b58fcdaac36345e8044aae87a01d260b33"
 ZERO = "O:NVDA261116P00170000"  # expires on the cutoff's exchange date
 ZERO_B = "O:NVDA261116P00165000"
 PUT = "O:NVDA261120P00170000"  # DTE 4
@@ -88,39 +88,20 @@ def _evaluate(prints, gate=None, *, refill=OSRefillMode.OFF, packageable=lambda 
 
 # --- switch, policy, expiry ---------------------------------------------------------------------------------------------
 
-def test_switch_values_and_loud_failure():
-    assert os_zero_dte_gate_mode({}) is OSZeroDteGateMode.OFF
-    assert os_zero_dte_gate_mode({OS_ZERO_DTE_GATE_SETTING: " "}) is OSZeroDteGateMode.OFF
-    assert os_zero_dte_gate_mode({OS_ZERO_DTE_GATE_SETTING: " record "}) is OSZeroDteGateMode.RECORD
-    assert os_zero_dte_gate_mode({OS_ZERO_DTE_GATE_SETTING: "On"}) is OSZeroDteGateMode.ON
-    for bad in ("YES", "1", "TRUE", "SHADOW"):
-        with pytest.raises(ValueError, match=OS_ZERO_DTE_GATE_SETTING):
-            os_zero_dte_gate_mode({OS_ZERO_DTE_GATE_SETTING: bad})
-        with pytest.raises(ValueError, match=OS_ZERO_DTE_GATE_SETTING):
-            os_participation_policy_from({OS_ZERO_DTE_GATE_SETTING: bad})
-
-
-def test_only_on_changes_the_v2_policy_hash():
-    assert _policy().policy_sha256 == POLICY_DEFAULT_SHA256
-    assert _policy("OFF").policy_sha256 == POLICY_DEFAULT_SHA256
-    assert _policy("RECORD").policy_sha256 == POLICY_DEFAULT_SHA256
-    on = _policy("ON")
-    assert on.policy_sha256 != POLICY_DEFAULT_SHA256
-    assert on.document["zero_dte_gate"]["sha256"] == OS_ZERO_DTE_GATE_SHA256
-    assert (_policy().zero_dte_gate, _policy("RECORD").zero_dte_gate, on.zero_dte_gate) == ("OFF", "RECORD", "ON")
-
-
-def test_window_service_refuses_to_start_with_an_invalid_value(monkeypatch):
+def test_the_gate_is_permanently_on_whatever_the_old_key_says(monkeypatch):
+    for value in (None, "", "OFF", " record ", "On", "SHADOW"):
+        assert os_zero_dte_gate_mode({} if value is None else {OS_ZERO_DTE_GATE_SETTING: value}) is (
+            OSZeroDteGateMode.ON)
+        policy = _policy(value)
+        assert policy.policy_sha256 == POLICY_DEFAULT_SHA256 and policy.zero_dte_gate == "ON"
+        assert policy.document["zero_dte_gate"]["sha256"] == OS_ZERO_DTE_GATE_SHA256
     from scripts import run_advanced_options_v3_production as cli
 
     def no_database():
         raise AssertionError("PROVIDER_REACHED")
 
     monkeypatch.setattr(cli, "_provider", no_database)
-    monkeypatch.setenv(OS_ZERO_DTE_GATE_SETTING, "MAYBE")
-    with pytest.raises(ValueError, match=OS_ZERO_DTE_GATE_SETTING):
-        cli._docker_service_main(["--docker-service-kind", "WINDOW", "--continuous"])
-    monkeypatch.setenv(OS_ZERO_DTE_GATE_SETTING, "RECORD")
+    monkeypatch.setenv(OS_ZERO_DTE_GATE_SETTING, "MAYBE")  # never stops the window service any more
     os_participation_policy.cache_clear()
     with pytest.raises(AssertionError, match="PROVIDER_REACHED"):
         cli._docker_service_main(["--docker-service-kind", "WINDOW", "--continuous"])
@@ -139,31 +120,9 @@ def test_expiry_from_the_occ_ticker_and_the_exchange_date():
     assert not expires_by_cutoff_date("O:QQQ", CUTOFF)  # an unparsed ticker is kept
 
 
-# --- OFF / RECORD / ON ----------------------------------------------------------------------------------------------------
+# --- the gate (always ON) ----------------------------------------------------------------------------------------------
 
 ZERO_WINS = [_print(ZERO, 5, oi=200, volume=40_000), _print(PUT, 10, oi=200, volume=900)]  # ratios 200 and 4.5
-
-
-def test_off_is_v2_exactly():
-    policy = _policy()
-    participation = contract_participation(ZERO_WINS, CUTOFF)
-    outcome = evaluate_os_participation(_signal(), participation, cutoff=CUTOFF, policy=policy,
-                                        packageable=lambda ticker: True)
-    assert outcome == _evaluate_v2(_signal(), participation, cutoff=CUTOFF, policy=policy,
-                                   packageable=lambda ticker: True)
-    assert outcome.confirmed_contract == ZERO and outcome.zero_dte_gate is None and outcome.refill is None
-
-
-def test_record_keeps_the_outcome_and_names_what_the_gate_would_do():
-    off, record = _evaluate(ZERO_WINS), _evaluate(ZERO_WINS, "RECORD")
-    assert record == off and record.confirmed_contract == ZERO and record.best == off.best
-    gate = record.zero_dte_gate
-    assert gate["mode"] == "RECORD" and gate["applied"] is False and gate["session_date"] == "2026-11-16"
-    assert (gate["dropped"], gate["dropped_contracts"]) == (1, [ZERO])
-    assert (gate["today_contract"], gate["gated_contract"], gate["gated_packageable"]) == (ZERO, PUT, True)
-    assert gate["changed"] is True and gate["removed_confirmation"] is False and gate["gated_candidates"] == 1
-    plain = _evaluate([_print(PUT, 10, oi=200, volume=900)], "RECORD").zero_dte_gate
-    assert plain["dropped"] == 0 and plain["changed"] is False and plain["gated_contract"] == PUT
 
 
 def test_on_judges_the_remaining_candidates():
@@ -186,20 +145,10 @@ def test_on_names_the_gate_when_it_removed_the_confirmation():
     assert _evaluate([], "ON").reasons == ("OSP_NO_WATCHED_PRINT_WITHIN_30_MIN",)
 
 
-def test_on_never_confirms_more_than_off():
-    for prints in (ZERO_WINS, [_print(ZERO, 5, oi=200, volume=40_000)], [_print(PUT, 10, oi=200, volume=900)],
-                   [_print(ZERO_B, 1, oi=150, volume=900), _print(PUT2, 1, oi=150, volume=600)], []):
-        off, on = _evaluate(prints), _evaluate(prints, "ON")
-        assert not (on.confirmed and not off.confirmed)
-        assert on.confirmed_contract is None or not expires_by_cutoff_date(on.confirmed_contract, CUTOFF)
-
-
 def test_on_with_the_refill_never_expresses_a_0dte_contract():
     prints = ZERO_WINS + [_print(PUT2, 8, oi=200, volume=800)]  # ratios 200, 4.5, 4.0
     marked = {ZERO, PUT2}  # the 0DTE contract would be packageable, PUT is not
-    off = _evaluate(prints, refill=OSRefillMode.ON, packageable=lambda ticker: ticker in marked)
-    assert off.confirmed_contract == ZERO and off.refill["expression"]["status"] == "TODAY"
-    on = _evaluate(prints, "ON", refill=OSRefillMode.ON, packageable=lambda ticker: ticker in marked)
+    on = _evaluate(prints, refill=OSRefillMode.ON, packageable=lambda ticker: ticker in marked)
     assert on.refill["evidence_contract"] == PUT and on.refill["expression"]["status"] == "REFILLED"
     assert on.confirmed_contract == PUT2 and on.packageable
     assert all(not expires_by_cutoff_date(row["contract"], CUTOFF) for row in on.refill["expression"]["losers"])
@@ -208,9 +157,8 @@ def test_on_with_the_refill_never_expresses_a_0dte_contract():
 def test_on_with_flow20_confirmation_picks_no_0dte_contract():
     prints = [_print(ZERO, 5, oi=200, volume=40_000, size=300, premium="600000"),
               _print(PUT, 10, oi=200, volume=900, size=20, premium="40000")]
-    off = _evaluate(prints, **{OS_PARTICIPATION_CONFIRMATION_SETTING: "FLOW20"})
-    on = _evaluate(prints, "ON", **{OS_PARTICIPATION_CONFIRMATION_SETTING: "FLOW20"})
-    assert off.confirmed_contract == ZERO and on.confirmed_contract == PUT
+    on = _evaluate(prints, **{OS_PARTICIPATION_CONFIRMATION_SETTING: "FLOW20"})
+    assert on.confirmed_contract == PUT
 
 
 def test_nov19_qqq_shape():
@@ -225,10 +173,9 @@ def test_nov19_qqq_shape():
         return evaluate_os_participation(signal, contract_participation(prints, cutoff), cutoff=cutoff,
                                          policy=_policy(gate), packageable=lambda value: True, refill=OSRefillMode.ON)
 
-    assert run(None).confirmed_contract == ticker and round(run(None).best["ratio"], 1) == 158.7
-    assert run("RECORD").confirmed_contract == ticker and run("RECORD").zero_dte_gate["removed_confirmation"]
-    on = run("ON")
+    on = run(None)
     assert not on.confirmed and on.reasons == (REASON_ZERO_DTE_GATED,) and on.candidates == 1 and not on.packageable
+    assert on.zero_dte_gate["removed_confirmation"] and run("OFF") == on  # the old key changes nothing
 
 
 # --- record lines ------------------------------------------------------------------------------------------------------
@@ -244,14 +191,8 @@ def _documents(gate, outcomes_prints):
     return os_participation_documents(record, {})
 
 
-def test_off_lines_carry_nothing_new():
-    lines, window = _documents(None, [ZERO_WINS])
-    assert "zero_dte_gate" not in lines[0] and "zero_dte_gate" not in window
-    assert lines[0]["policy_sha256"] == POLICY_DEFAULT_SHA256
-
-
-@pytest.mark.parametrize("gate", ("RECORD", "ON"))
-def test_record_and_on_lines(gate):
+@pytest.mark.parametrize("gate", ("ON",))
+def test_on_lines(gate):
     lines, window = _documents(gate, [ZERO_WINS, [_print(ZERO, 5, oi=200, volume=40_000)],
                                       [_print(PUT, 10, oi=200, volume=900)]])
     assert [line["zero_dte_gate"]["dropped"] for line in lines] == [1, 1, 0]

@@ -132,6 +132,7 @@ def test_partition_policy_seed_rows_match_registry():
         _sql("009_realtime_partition_maintenance.sql"),
         _sql("026_advanced_options_flow_evidence.sql"),
         _sql("057_g106_option_rest_breadth.sql"),
+        _sql("058_g106_option_rest_cutoff_quotes.sql"),
     ))
     rows = re.findall(
         r"\('(rt\.[a-z_]+)', '(DAILY|WEEKLY|MONTHLY)', '[a-z_]+', '(?:timestamptz|date)', "

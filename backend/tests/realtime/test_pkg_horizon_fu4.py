@@ -177,7 +177,10 @@ def _o1_lane():
     gate, receipt = _gate_and_receipt()
     _, source = _confirmation_inputs()
     package = _package(_policy().policy_sha256)
-    detected = source.model_copy(update={"open_interest": 1, "day_volume": 1_000_000})
+    # The O1 liquidity floor (prior OI >= 100, day volume >= 500) and the 0DTE gate (DTE >= 1) are permanent since
+    # r189: the detected contract carries enough open interest and expires a week after the cutoff.
+    detected = source.model_copy(update={"open_interest": 1_000, "day_volume": 1_000_000,
+                                         "expiration_date": source.expiration_date + timedelta(days=7)})
     inputs = AdvancedOptionsLaneInputs((AdvancedO1Invocation(source.snapshot_id, detected, package),))
     context = AdvancedOptionsDetectorContext(gate, receipt, DetectorFamily.O1, receipt.cutoff)
     return (lambda: build_advanced_o1_executor(inputs)(context)), package

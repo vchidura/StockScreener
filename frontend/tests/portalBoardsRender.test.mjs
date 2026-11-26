@@ -97,6 +97,15 @@ test('Market Conditions renders a board with no sector ETFs, no breadth and no s
   assert.doesNotMatch(html, /NaN|undefined|Infinity/)
 })
 
+test('Nov 25: a running-close board names the session its daily bars end with; without bar_date the stamp is as before', () => {
+  const before = render(MarketConditions, { 'market-board': board })
+  assert.ok(before.includes(`${board.daily_sessions} stored daily sessions · seasonality`))
+  assert.ok(!before.includes('live price'))
+  const live = render(MarketConditions, { 'market-board': { ...board, bar_date: '2026-11-19' } })
+  assert.ok(live.includes(`${board.daily_sessions} stored daily sessions through Nov 19, plus today&#x27;s live price · seasonality`))
+  assert.equal(live.replace(' through Nov 19, plus today&#x27;s live price', ''), before)
+})
+
 test('Dashboard (new) shows the latest alert runs, movers, setups and option levels', () => {
   const identity = { equity: { cohort_id: 'c', session_date: board.session, status: 'CURRENT', latest_session_date: board.session, release_id: 'r', cutoff: '2026-11-20T20:55:00+00:00' }, options: null, options_reads_enabled: true }
   const html = render(Dashboard, {
@@ -130,5 +139,5 @@ test('Dashboard (new) before the first window: empty runs and unavailable option
     assert.ok(html.includes(text), text)
   }
   assert.doesNotMatch(html, /NaN|undefined|Infinity/)
-  assert.ok(render(Dashboard, { 'market-board': new Error('busy') }).includes('Dashboard unavailable'))
+  assert.ok(render(Dashboard, { 'market-board': new Error('busy') }).includes('Market Board unavailable'))
 })

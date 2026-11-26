@@ -18,8 +18,9 @@ keeps only the newest row per contract and drops the day block's VWAP and update
    - BROAD_JUMP: outside the bound set, change >= 500 contracts or >= $250k estimated premium;
    - UNUSUAL_PARTICIPATION: outside the bound set, open interest >= 500, day volume >= 3 x open interest, traded this
      interval (U-SCAN's day rule plus current activity);
-   - STOCK_SIGNAL: contracts handed in for a live stock signal (none are wired in v1: the signals exist only inside
-     the window computation; the argument is there for the window role);
+   - STOCK_SIGNAL: contracts handed in for a live OS1 / OS2 stock signal. G106 RB9 (Nov 25): the scheduler computes
+     the live signals itself and chooses their expression contracts (`options_signal_route`, switch
+     REALTIME_V3_OPTIONS_SIGNAL_ROUTE); only ON hands them in, OFF and RECORD leave the selection as it was;
    - MONITORED: legs of packages created this session;
    - QUOTE_ONLY_TOP_UP: bound contracts whose trades the stream is not delivering. The slot set cannot say which
      contracts stream trades under the subscription cap (only the gateway knows), so this is inferred: the flow role's
@@ -891,9 +892,13 @@ class BroadScanRecorder:
         selector: str = "V1",
         selector_policy=None,
         selector_baseline=None,
+        signal_route=None,
     ) -> None:
         self.mode = parse_broad_scan_mode(mode)
         self.rest_trades = rest_trades
+        # G106 RB9: the STOCK_SIGNAL route (`options_signal_route.start_signal_route`); None when its switch is OFF,
+        # and then nothing below changes (no read, no line, the selector call as before).
+        self.signal_route = signal_route
         self._emit, self._fault = emit, fault
         # REALTIME_V3_OPTIONS_BROAD_SELECTOR: V1 = `select_candidates` below, exactly as before; V2 =
         # `options_broad_selector.select_candidates_v2` with its policy file and baseline.
@@ -948,16 +953,18 @@ class BroadScanRecorder:
     # -- the window ---------------------------------------------------------------------------------------------------
     def record_window(self, provider, *, session_date: date, equity_cutoff: datetime, window_id: str | None,
                       cohort_id, clock: Callable[[], datetime], rest_context: Mapping[str, object] | None = None,
+                      signal_context: Mapping[str, object] | None = None,
                       ) -> dict[str, object] | None:
         """OFF: None and nothing else. RECORD: store the window's observations, select, log, and hand the candidates
-        to the targeted trade pass when it is on. Never raises."""
+        to the targeted trade pass when it is on. `signal_context`: what the RB9 signal route reads with (given only
+        when that route is on). Never raises."""
         if self.mode is BroadScanMode.OFF:
             return None
         started = time.monotonic()
         try:
             return self._record(provider, session_date=session_date, equity_cutoff=equity_cutoff,
                                 window_id=window_id, cohort_id=cohort_id, clock=clock,
-                                rest_context=rest_context, started=started)
+                                rest_context=rest_context, started=started, signal_context=signal_context)
         except Exception as error:  # noqa: BLE001 - recording never fails the cycle
             detail = f"{type(error).__name__}: {error}"[:300]
             self._safe_emit(BROAD_SCAN_FAILED_EVENT, {
@@ -974,7 +981,8 @@ class BroadScanRecorder:
         finally:
             self._buffer = _WindowBuffer()
 
-    def _record(self, provider, *, session_date, equity_cutoff, window_id, cohort_id, clock, rest_context, started):
+    def _record(self, provider, *, session_date, equity_cutoff, window_id, cohort_id, clock, rest_context, started,
+                signal_context=None):
         from .database_access_v2 import APP_ROLE
 
         if self._available is None:
@@ -1035,10 +1043,20 @@ class BroadScanRecorder:
             quote, stream_times, monitored = read_bound_sets_cursor(unit.cursor, cohort_id=cohort_id,
                                                                     session_date=session_date)
         trade = streamed_contracts(stream_times, self.history.latest)
+        # G106 RB9: the live OS1 / OS2 signals and their expression contracts (never raises). Only ON hands the
+        # contracts to the selector; OFF (no route) and RECORD call it exactly as before.
+        route = None
+        signal_request = {}
+        if self.signal_route is not None:
+            route = self.signal_route.prepare(provider, session_date=session_date, equity_cutoff=equity_cutoff,
+                                              changes=changes, bound_quote=quote, bound_trade=trade,
+                                              context=signal_context)
+            if route.mode.value == "ON":
+                signal_request = {"stock_signal": route.stock_signal}
         if self.selector == "V1":
             selection = select_candidates(
                 changes, session_date=session_date, bound_quote=quote, bound_trade=trade, monitored=monitored,
-                retained=self._retained,
+                retained=self._retained, **signal_request,
             )
         else:
             from .options_broad_selector import select_candidates_v2, trailing_activity
@@ -1058,6 +1076,7 @@ class BroadScanRecorder:
                 retained=self._retained, retention_windows=_RETENTION_WINDOWS,
                 incomplete_underlyings={name for name, item in buffer.captures.items()
                                         if item.get("state") != "COMPLETE"},
+                **signal_request,
             )
             if trail_restored is not None:
                 selection.measurement["trail_restored"] = trail_restored
@@ -1089,6 +1108,10 @@ class BroadScanRecorder:
             "selected_after_caps": selection.measurement["selected_after_caps"]["contracts"],
             "seconds": document["seconds"],
         }
+        if route is not None:
+            result["signal_route"] = self.signal_route.finish(
+                route, selection=selection, window_id=window_id, changes=changes,
+                coverage=getattr(self.rest_trades, "coverage", None))
         if self.rest_trades is not None and rest_context is not None:
             result["rest_trades"] = self.rest_trades.run_window(
                 provider, session_date=session_date, equity_cutoff=equity_cutoff, window_id=window_id,

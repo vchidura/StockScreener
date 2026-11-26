@@ -22,7 +22,7 @@ AFTER_CLOSE = datetime(2026, 11, 12, 21, 5, 30, tzinfo=timezone.utc)  # 16:05 Ne
 NOW = datetime(2026, 11, 12, 21, 30, tzinfo=timezone.utc)
 WEEK = date(2026, 11, 20)  # 8 calendar days: T = 8 / 365 (the capture's whole-day convention)
 SPOT = Decimal("100")
-ON = {exposure.OPTIONS_EXPOSURE_READ_SWITCH: "ON"}
+ON = {}  # the read has no switch (permanent since r189, Nov 26 2026; was REALTIME_V2_OPTIONS_EXPOSURE_READ=ON)
 
 
 def contract(kind, strike, oi, *, expiry=WEEK, iv=0.25, volume=0, spot=SPOT, observed=OBSERVED, provider_iv=None,
@@ -125,8 +125,7 @@ def setup_function(_function):
 
 
 def test_switches_default_off_and_greeks_flag():
-    assert exposure.options_exposure_read_enabled({}) is False
-    assert exposure.options_exposure_read_enabled({exposure.OPTIONS_EXPOSURE_READ_SWITCH: "on"}) is True
+    assert not hasattr(exposure, "options_exposure_read_enabled")
     assert exposure.enabled_greeks({}) == ("gamma", "delta")
     assert exposure.enabled_greeks({exposure.OPTIONS_EXPOSURE_GREEKS_SWITCH: "gamma"}) == ("gamma",)
     # Phase 2 Greeks are not implemented yet: naming them in the flag does not serve them.
@@ -373,14 +372,14 @@ def _app(store):
     )
 
 
-def test_route_is_off_by_default(monkeypatch):
-    monkeypatch.delenv(exposure.OPTIONS_EXPOSURE_READ_SWITCH, raising=False)
+def test_route_serves_with_the_old_switch_set_off(monkeypatch):
+    monkeypatch.setenv("REALTIME_V2_OPTIONS_EXPOSURE_READ", "OFF")
+    monkeypatch.delenv(exposure.OPTIONS_EXPOSURE_GREEKS_SWITCH, raising=False)
     with TestClient(_app(Breadth(ladder()))) as client:
-        assert client.get("/api/options/exposure", params={"underlyer": "SPY"}).status_code == 404
+        assert client.get("/api/options/exposure", params={"underlyer": "SPY"}).status_code == 200
 
 
 def test_route_contract(monkeypatch):
-    monkeypatch.setenv(exposure.OPTIONS_EXPOSURE_READ_SWITCH, "ON")
     monkeypatch.delenv(exposure.OPTIONS_EXPOSURE_GREEKS_SWITCH, raising=False)
     store = Breadth(ladder())
     with TestClient(_app(store)) as client:

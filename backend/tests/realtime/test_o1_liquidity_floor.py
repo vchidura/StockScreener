@@ -1,8 +1,9 @@
-"""G102 R87 / G106 Q2 (Nov 17): the O1 liquidity floor behind REALTIME_V3_O1_LIQUIDITY_FLOOR (OFF / RECORD / ON).
+"""G102 R87 / G106 Q2 (Nov 17): the O1 liquidity floor, permanent since r189 (was REALTIME_V3_O1_LIQUIDITY_FLOOR=ON;
+the key is ignored).
 
 Policy `option_participation_origin_v2_liquidity_floor`: O1's v1 rule (day volume / prior OI >= 3) plus prior OI >= 100
-and day volume >= 500. OFF keeps today's O1 byte for byte; RECORD keeps it and logs what the floor would take out;
-ON applies it in the O1 executor, so the window's grouping and the session alert run on what is left (refill).
+and day volume >= 500, applied in the O1 executor, so the window's grouping and the session alert run on what is left
+(refill). The O1 0DTE gate (also permanent) wraps the v2 finding in the v3 gated finding.
 """
 import json
 from datetime import timedelta
@@ -46,7 +47,6 @@ from realtime.advanced_options_o1_liquidity_floor import (
     O1LiquidityFloorMode,
     o1_liquidity_floor_documents,
     o1_liquidity_floor_entry,
-    o1_liquidity_floor_mode,
     o1_liquidity_floor_policy,
     o1_liquidity_floor_policy_from,
 )
@@ -199,28 +199,25 @@ def test_floor_needs_the_v1_finding_of_the_same_source():
         apply_activity_liquidity_floor(source, floored)
 
 
-# --- switch ----------------------------------------------------------------------------------------------------------
+# --- permanent ---------------------------------------------------------------------------------------------------------
 
-def test_switch_values_and_loud_failure():
-    assert o1_liquidity_floor_mode({}) is O1LiquidityFloorMode.OFF
-    assert o1_liquidity_floor_mode({O1_LIQUIDITY_FLOOR_SETTING: "  "}) is O1LiquidityFloorMode.OFF
-    assert o1_liquidity_floor_mode({O1_LIQUIDITY_FLOOR_SETTING: "off"}) is O1LiquidityFloorMode.OFF
-    assert o1_liquidity_floor_mode({O1_LIQUIDITY_FLOOR_SETTING: "record"}) is O1LiquidityFloorMode.RECORD
-    assert o1_liquidity_floor_mode({O1_LIQUIDITY_FLOOR_SETTING: " On "}) is O1LiquidityFloorMode.ON
-    for bad in ("YES", "1", "RECORDED", "TRUE", "ENABLED"):
-        with pytest.raises(ValueError, match=O1_LIQUIDITY_FLOOR_SETTING):
-            o1_liquidity_floor_mode({O1_LIQUIDITY_FLOOR_SETTING: bad})
+@pytest.mark.parametrize("environ", [{}, {O1_LIQUIDITY_FLOOR_SETTING: "OFF"}, {O1_LIQUIDITY_FLOOR_SETTING: "YES"}])
+def test_the_floor_is_permanent_and_the_old_key_has_no_effect(environ):
+    from realtime.advanced_options_o1_liquidity_floor import o1_liquidity_floor_mode
+
+    assert o1_liquidity_floor_mode(environ) is O1LiquidityFloorMode.ON
 
 
-def test_window_service_start_checks_the_switch():
+def test_window_service_start_checks_the_thresholds_only():
     source = (Path(loader.__file__).parents[1] / "scripts" / "run_advanced_options_v3_production.py").read_text(
         encoding="utf-8")
     start = source.index("kind = AdvancedOptionsProcessKind(")
     block = source[start:source.index("provider = None", start)]
     assert "if kind is AdvancedOptionsProcessKind.WINDOW:" in block
-    for check in ("o1_debit_vertical_mode()", "o1_liquidity_floor_mode()", "o1_liquidity_floor_policy()",
-                  "o1_debit_vertical_policy()"):
+    for check in ("o1_liquidity_floor_policy()", "o1_debit_vertical_policy()"):
         assert check in block
+    for gone in ("o1_debit_vertical_mode()", "o1_liquidity_floor_mode()"):
+        assert gone not in block
 
 
 # --- the O1 executor through the switch ------------------------------------------------------------------------------
@@ -269,67 +266,46 @@ def _by_event(result):
     return {row.event_id: row for row in result.evaluations}
 
 
-def test_off_is_todays_o1_byte_for_byte(monkeypatch, capsys):
-    unset = _run(monkeypatch, None)
-    assert capsys.readouterr().err == ""
-    explicit_off = _run(monkeypatch, "OFF")
-    assert capsys.readouterr().err == ""
-    assert unset == explicit_off
-    rows = _by_event(unset)
-    assert {key: row.selection_status for key, row in rows.items()} == {
-        THIN_EARLY: "SELECTED", THIN_PUT: "SELECTED", LATER: "SELECTED"}
-    for invocation in _invocations(monkeypatch, ROWS).invocations:  # the payload main stores: the v1 finding
-        assert rows[invocation.event_id].payload == adapters._plain(_v1(invocation.source))
-    for row in rows.values():
-        assert row.payload["schema_version"] == "option_participation_finding_v1"
-        assert row.payload["detector_policy_sha256"] == ACTIVITY_POLICY.sha256
-        assert "liquidity_reasons" not in row.payload
+def _floor_window(err):
+    (line,) = [line for line in err.strip().splitlines() if line.startswith("O1_LIQUIDITY_FLOOR_WINDOW ")]
+    return json.loads(line.split(" ", 1)[1])
 
 
-def test_record_changes_nothing_and_logs_what_the_floor_would_take_out(monkeypatch, capsys):
-    off = _run(monkeypatch, None)
-    capsys.readouterr()
-    record = _run(monkeypatch, "RECORD")
-    assert record == off  # same evaluations: status, payload (v1 policy hash), package
-    lines = capsys.readouterr().err.strip().splitlines()
+@pytest.mark.parametrize("old_value", ["OFF", "RECORD", "YES"])
+def test_the_old_key_changes_nothing(monkeypatch, old_value):
+    assert _run(monkeypatch, old_value) == _run(monkeypatch, None)
+
+
+def test_the_floor_logs_what_it_took_out(monkeypatch, capsys):
+    _run(monkeypatch, None)
+    lines = [line for line in capsys.readouterr().err.strip().splitlines() if line.startswith("O1_LIQUIDITY_FLOOR")]
     assert [line.split(" ", 1)[0] for line in lines] == [
         "O1_LIQUIDITY_FLOOR_RECORD", "O1_LIQUIDITY_FLOOR_RECORD", "O1_LIQUIDITY_FLOOR_WINDOW"]
     first, second = (json.loads(line.split(" ", 1)[1]) for line in lines[:2])
     assert (first["event_id"], first["reasons"]) == (str(THIN_EARLY), ["O1LF_DAY_VOLUME_BELOW_POLICY"])
     assert (second["event_id"], second["open_interest"], second["day_volume"]) == (str(THIN_PUT), 27, 109)
     assert second["reasons"] == ["O1LF_OPEN_INTEREST_BELOW_POLICY", "O1LF_DAY_VOLUME_BELOW_POLICY"]
-    assert all(item["without_floor"] == "SELECTED" and item["with_floor"] == "NOT_SELECTED"
-               and item["mode"] == "RECORD" and item["applied"] is False for item in (first, second))
     window = json.loads(lines[2].split(" ", 1)[1])
-    assert window["mode"] == "RECORD" and window["applied"] is False
+    assert window["mode"] == "ON" and window["applied"] is True
     assert window["policy_sha256"] == ACTIVITY_LIQUIDITY_FLOOR_POLICY.sha256
-    assert (window["o1_events"], window["detected"], window["below_floor"], window["below_floor_selected"]) == (3, 3, 2, 2)
-    assert (window["selected_without_floor"], window["selected_with_floor"]) == (3, 1)
-    assert (window["alerts_without_floor"], window["alerts_with_floor"], window["alerts_refilled"]) == (2, 1, 1)
-    assert window["reasons"] == {"O1LF_DAY_VOLUME_BELOW_POLICY": 2, "O1LF_OPEN_INTEREST_BELOW_POLICY": 1}
-    instead = {item["contract"]: item for item in window["instead"]}
-    assert instead[LONG_CALL.contract_ticker]["alert_event_id"] == str(THIN_EARLY)
-    assert instead[LONG_CALL.contract_ticker]["instead_event_id"] == str(LATER)
-    assert instead[LONG_PUT.contract_ticker]["instead_event_id"] is None
+    assert window["below_floor"] == 2
 
 
-def test_on_applies_the_floor_and_carries_the_v2_policy_on_every_o1_evaluation(monkeypatch, capsys):
-    off = _by_event(_run(monkeypatch, None))
-    capsys.readouterr()
-    result = _run(monkeypatch, "ON")
+def test_the_floor_applies_and_its_v2_finding_is_the_base_of_every_o1_evaluation(monkeypatch, capsys):
+    result = _run(monkeypatch, None)
     assert result.state.value == "COMPLETE"
     rows = _by_event(result)
     assert {key: row.selection_status for key, row in rows.items()} == {
         THIN_EARLY: "NOT_SELECTED", THIN_PUT: "NOT_SELECTED", LATER: "SELECTED"}
-    assert rows[THIN_EARLY].package is None and rows[THIN_PUT].package is None
-    assert rows[LATER].package == off[LATER].package
-    for row in rows.values():  # the policy hash changes when (and only when) the floor is active
-        assert row.payload["schema_version"] == "option_participation_finding_v2"
-        assert row.payload["detector_policy_sha256"] == ACTIVITY_LIQUIDITY_FLOOR_POLICY.sha256
-        assert row.payload != off[row.event_id].payload
+    assert rows[THIN_EARLY].package is None and rows[THIN_PUT].package is None and rows[LATER].package is not None
+    for row in rows.values():  # the v2 floor finding, wrapped by the (permanent) 0DTE gate's v3 finding
+        assert row.payload["schema_version"] == "option_participation_finding_v3"
+        base = row.payload["base_finding"]
+        assert base["schema_version"] == "option_participation_finding_v2"
+        assert base["detector_policy_sha256"] == ACTIVITY_LIQUIDITY_FLOOR_POLICY.sha256
     assert rows[THIN_PUT].payload["reasons"] == ["O1LF_OPEN_INTEREST_BELOW_POLICY", "O1LF_DAY_VOLUME_BELOW_POLICY"]
-    assert rows[LATER].payload["liquidity_reasons"] == []
-    window = json.loads(capsys.readouterr().err.strip().splitlines()[-1].split(" ", 1)[1])
+    assert rows[LATER].payload["base_finding"]["liquidity_reasons"] == []
+    window = _floor_window(capsys.readouterr().err)
     assert window["mode"] == "ON" and window["applied"] is True and window["below_floor"] == 2
 
 
@@ -359,14 +335,9 @@ def _session_alerts(result):
 
 
 def test_selection_is_rerun_so_a_later_event_that_clears_the_floor_becomes_the_alert(monkeypatch):
-    off_rows, off_alerts = _session_alerts(_run(monkeypatch, None))
-    on_rows, on_alerts = _session_alerts(_run(monkeypatch, "ON"))
-    # Today: the thin early event is the call's alert (the later one a hit) and the thin put has an alert of its own.
-    assert len(off_rows) == 2 and set(off_alerts) == {LONG_CALL.contract_id, LONG_PUT.contract_id}
-    assert off_alerts[LONG_CALL.contract_id]["event_id"] == str(THIN_EARLY)
-    assert json.loads(off_alerts[LONG_CALL.contract_id]["projection"])["hit_count"] == 2
-    # Floor ON: the put never clears it (OI is the prior session's); the call's alert is the later event, entered at
-    # its own quote.
+    on_rows, on_alerts = _session_alerts(_run(monkeypatch, None))
+    # The put never clears the floor (OI is the prior session's); the call's alert is the later event, entered at its
+    # own quote (without the floor the thin early event was the call's alert and the thin put had one of its own).
     assert len(on_rows) == 1 and set(on_alerts) == {LONG_CALL.contract_id}
     assert on_alerts[LONG_CALL.contract_id]["event_id"] == str(LATER)
     projection = json.loads(on_alerts[LONG_CALL.contract_id]["projection"])
@@ -377,46 +348,33 @@ def test_selection_is_rerun_so_a_later_event_that_clears_the_floor_becomes_the_a
     ("apply_activity_liquidity_floor", ValueError),
     ("o1_liquidity_floor_entry", AttributeError),
 ])
-def test_a_floor_failure_never_fails_the_window(monkeypatch, capsys, target, error):
-    off = _run(monkeypatch, None)
-    capsys.readouterr()
-
+def test_a_floor_failure_never_fails_the_window(monkeypatch, target, error):
     def broken(*args):
         raise error("boom")
 
     monkeypatch.setattr(adapters, target, broken)
-    assert _run(monkeypatch, "RECORD") == off  # RECORD: today's O1
-    window = json.loads(capsys.readouterr().err.strip().splitlines()[-1].split(" ", 1)[1])
-    assert window["floor_failures"] == {f"O1LF_FLOOR_FAILED:{error.__name__}": 3}
-    assert window["below_floor"] == 0
-    on = _run(monkeypatch, "ON")  # ON: fail closed, every event left out, the lane says why
+    on = _run(monkeypatch, None)  # the floor is always ON: fail closed, every event left out, the lane says why
     assert on.state.value == "UNAVAILABLE"
     assert on.reason_codes == (f"O1LF_FLOOR_FAILED:{error.__name__.upper()}",)
 
 
 def test_record_logging_failure_never_fails_the_window(monkeypatch, capsys):
-    off = _run(monkeypatch, None)
+    baseline = _run(monkeypatch, None)
     capsys.readouterr()
 
     def broken(**kwargs):
         raise RuntimeError("record")
 
     monkeypatch.setattr(adapters, "o1_liquidity_floor_documents", broken)
-    assert _run(monkeypatch, "RECORD") == off
-    (line,) = capsys.readouterr().err.strip().splitlines()
+    assert _run(monkeypatch, None) == baseline
+    lines = [line for line in capsys.readouterr().err.strip().splitlines() if line.startswith("O1_LIQUIDITY_FLOOR")]
+    (line,) = lines
     assert line.startswith("O1_LIQUIDITY_FLOOR_WINDOW ") and '"status": "RECORD_FAILED"' in line
-
-
-def test_invalid_switch_fails_the_o1_lane_loudly(monkeypatch):
-    lane = _invocations(monkeypatch, ROWS)
-    monkeypatch.setenv(O1_LIQUIDITY_FLOOR_SETTING, "YES")
-    with pytest.raises(ValueError, match=O1_LIQUIDITY_FLOOR_SETTING):
-        build_advanced_o1_executor(lane)(_context())
 
 
 def test_hold_switch_still_wins_over_the_floor(monkeypatch):
     monkeypatch.setattr(adapters, "O1_PACKAGE_SELECTION_ENABLED", False)
-    rows = _by_event(_run(monkeypatch, "ON"))
+    rows = _by_event(_run(monkeypatch, None))
     assert {key: row.selection_status for key, row in rows.items()} == {
         THIN_EARLY: "NOT_SELECTED", THIN_PUT: "NOT_SELECTED", LATER: "OBSERVATION"}
 
@@ -513,35 +471,27 @@ def test_thresholds_are_read_once_per_process(monkeypatch):
     assert o1_debit_vertical_policy().minimum_leg_open_interest == 10
 
 
-def test_off_ignores_the_thresholds(monkeypatch, capsys):
-    unset = _run(monkeypatch, None)
-    monkeypatch.setenv(O1_LIQUIDITY_FLOOR_MIN_OPEN_INTEREST_SETTING, "1")
-    monkeypatch.setenv(O1_LIQUIDITY_FLOOR_MIN_DAY_VOLUME_SETTING, "1")
-    assert _run(monkeypatch, None) == unset
-    assert _run(monkeypatch, "OFF") == unset
-    assert capsys.readouterr().err == ""
-
-
 def test_on_with_set_thresholds_uses_and_names_them(monkeypatch, capsys):
-    default_on = _by_event(_run(monkeypatch, "ON"))
+    default_on = _by_event(_run(monkeypatch, None))
     capsys.readouterr()
     o1_liquidity_floor_policy.cache_clear()
     monkeypatch.setenv(O1_LIQUIDITY_FLOOR_MIN_OPEN_INTEREST_SETTING, "20")
     monkeypatch.setenv(O1_LIQUIDITY_FLOOR_MIN_DAY_VOLUME_SETTING, "100")
     policy = ActivityLiquidityFloorPolicy(minimum_prior_open_interest=20, minimum_day_volume=100)
-    rows = _by_event(_run(monkeypatch, "ON"))
+    rows = _by_event(_run(monkeypatch, None))
     # OI 27 / volume 109 and OI 150 / volume 450 clear a 20 / 100 floor: every event is selected again.
     assert {key: row.selection_status for key, row in rows.items()} == {
         THIN_EARLY: "SELECTED", THIN_PUT: "SELECTED", LATER: "SELECTED"}
     for key, row in rows.items():
-        assert row.payload["detector_policy_sha256"] == policy.sha256 != FLOOR_POLICY_DEFAULT_SHA256
-        assert (row.payload["floor_minimum_prior_open_interest"], row.payload["floor_minimum_day_volume"]) == (20, 100)
-        assert row.payload["episode_id"] != default_on[key].payload["episode_id"]  # the episode is per policy
-        assert LiquidityFloorActivityFinding.model_validate(row.payload).floor_policy() == policy
-    window = json.loads(capsys.readouterr().err.strip().splitlines()[-1].split(" ", 1)[1])
+        base = row.payload["base_finding"]  # the floor's v2 finding inside the 0DTE gate's v3 finding
+        assert base["detector_policy_sha256"] == policy.sha256 != FLOOR_POLICY_DEFAULT_SHA256
+        assert (base["floor_minimum_prior_open_interest"], base["floor_minimum_day_volume"]) == (20, 100)
+        assert base["episode_id"] != default_on[key].payload["base_finding"]["episode_id"]  # the episode is per policy
+        assert LiquidityFloorActivityFinding.model_validate(base).floor_policy() == policy
+    window = _floor_window(capsys.readouterr().err)
     assert (window["minimum_prior_open_interest"], window["minimum_day_volume"]) == (20, 100)
     assert window["policy_sha256"] == policy.sha256 and window["below_floor"] == 0
-    assert default_on[THIN_PUT].payload["floor_minimum_prior_open_interest"] == 100
+    assert default_on[THIN_PUT].payload["base_finding"]["floor_minimum_prior_open_interest"] == 100
 
 
 def test_v2_finding_names_its_own_policy():
@@ -575,7 +525,7 @@ def test_al2_rule_and_record_line_use_the_set_leg_thresholds(monkeypatch):
         250, 100, AL2_POLICY_FILE_SHA256)
 
 
-@pytest.mark.parametrize("key", (*THRESHOLD_SETTINGS, O1_LIQUIDITY_FLOOR_SETTING, O1_DEBIT_VERTICAL_SETTING))
+@pytest.mark.parametrize("key", THRESHOLD_SETTINGS)
 def test_window_service_refuses_to_start_with_an_invalid_value(monkeypatch, key):
     from scripts import run_advanced_options_v3_production as cli
 

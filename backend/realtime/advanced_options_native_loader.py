@@ -2164,6 +2164,15 @@ def assemble_advanced_options_native_inputs_cursor(
         plan,
         evidence,
     )
+    # --- G106 RB5b BEGIN (Nov 25): REALTIME_V3_O1_O3_ACTIVITY_SHADOW (OFF = returns at once: nothing read, nothing
+    # kept). RECORD: one guarded read of the window's activity rows by RB5's stored selection (savepoint, own timeout;
+    # once per cohort and cutoff), O1 participation and the O3 leg-activity gate (on the O3 producer's inputs of the
+    # cutoff) re-run with them for the window's O1_O3_ACTIVITY_SHADOW_RECORD line. No lane, evidence row or identity
+    # changes; never raises.
+    from .advanced_options_o1_o3_activity_shadow import attach_o1_o3_activity_shadow
+
+    attach_o1_o3_activity_shadow(cursor, plan, o1)
+    # --- G106 RB5b END
     o3_context_reasons = equity_context.get(DetectorFamily.O3, ())
     if o3_context_reasons:
         o3 = AdvancedOptionsLaneInputs(

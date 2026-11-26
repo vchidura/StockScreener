@@ -134,13 +134,9 @@ class F0DTEMode(str, Enum):
 
 
 def f0dte_mode(environ: Mapping[str, str] | None = None) -> F0DTEMode:
-    """`REALTIME_V3_F0DTE`; unset or blank is OFF. Anything but OFF, RECORD or ON raises (never silently OFF)."""
-    raw = (os.environ if environ is None else environ).get(F0DTE_SETTING)
-    value = (raw or "").strip().upper() or F0DTEMode.OFF.value
-    try:
-        return F0DTEMode(value)
-    except ValueError:
-        raise ValueError(f"{F0DTE_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+    """Permanent since r189 (Nov 26 2026): was REALTIME_V3_F0DTE=ON
+    on the Options window, live since Nov 18; the key is ignored."""
+    return F0DTEMode.ON
 
 
 # --- policy -----------------------------------------------------------------------------------------------------------

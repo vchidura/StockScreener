@@ -443,35 +443,33 @@ def _docker_service_main(argv) -> int | None:
     kind = AdvancedOptionsProcessKind(
         args.docker_service_kind or args.docker_health_kind
     )
-    if kind is AdvancedOptionsProcessKind.WINDOW:
-        # G106 AL2: an invalid REALTIME_V3_O1_DEBIT_VERTICAL stops the window service at start (never silently OFF).
-        from realtime.advanced_options_o1_debit_vertical import o1_debit_vertical_mode, o1_debit_vertical_policy
+    if kind in (AdvancedOptionsProcessKind.FLOW, AdvancedOptionsProcessKind.MARKET_STATE):
+        # G102 R103 fast journal read: permanent on these two roles since r189 (was REALTIME_V3_JOURNAL_FAST_READ=ON
+        # on exactly these services, live since Nov 20), set before any journal reader exists in the process.
+        from realtime.journal import use_journal_fast_read
 
-        o1_debit_vertical_mode()
+        use_journal_fast_read()
+    if kind is AdvancedOptionsProcessKind.WINDOW:
+        # G106 AL2: the O1 debit vertical is ON permanently since r189 (was REALTIME_V3_O1_DEBIT_VERTICAL=ON).
+        from realtime.advanced_options_o1_debit_vertical import o1_debit_vertical_policy
+
         # G106 AL2 follow-up (Nov 19): likewise REALTIME_V3_O1DV_MARK_TOLERANCE (OFF / RECORD).
         from realtime.advanced_options_o1dv_mark_tolerance import o1dv_mark_tolerance_mode
 
         o1dv_mark_tolerance_mode()
-        # G102 R87: likewise REALTIME_V3_O1_LIQUIDITY_FLOOR (OFF / RECORD / ON), and (Nov 17) the thresholds of both
-        # liquidity rules from the environment (REALTIME_V3_O1_LIQUIDITY_FLOOR_MIN_*, REALTIME_V3_O1_DEBIT_VERTICAL_LEG_
-        # MIN_*): a value that is not a non-negative integer stops the service here. Read once per process: the
-        # windows of this process use these values.
-        from realtime.advanced_options_o1_liquidity_floor import o1_liquidity_floor_mode, o1_liquidity_floor_policy
+        # G102 R87: the O1 liquidity floor is ON permanently since r189 (was REALTIME_V3_O1_LIQUIDITY_FLOOR=ON); the
+        # thresholds of both liquidity rules from the environment (REALTIME_V3_O1_LIQUIDITY_FLOOR_MIN_*,
+        # REALTIME_V3_O1_DEBIT_VERTICAL_LEG_MIN_*): a value that is not a non-negative integer stops the service here.
+        # Read once per process: the windows of this process use these values.
+        from realtime.advanced_options_o1_liquidity_floor import o1_liquidity_floor_policy
 
-        o1_liquidity_floor_mode()
         o1_liquidity_floor_policy()
         o1_debit_vertical_policy()
-        # G106 AL5: REALTIME_V3_OS_PARTICIPATION (OFF / RECORD / ON) and its record-only alternative thresholds.
-        from realtime.advanced_options_os_participation import (
-            os_participation_mode,
-            os_participation_policy,
-            os_refill_mode,
-        )
+        # G106 AL5: OS participation and the OS refill are ON permanently since r189 (were
+        # REALTIME_V3_OS_PARTICIPATION=ON / REALTIME_V3_OS_REFILL=ON); the participation thresholds are read here.
+        from realtime.advanced_options_os_participation import os_participation_policy
 
-        os_participation_mode()
         os_participation_policy()
-        # G106 review (Nov 19): REALTIME_V3_OS_REFILL (OFF / RECORD / ON), the OS expression refill.
-        os_refill_mode()
         # G106 FU3 (Nov 19): REALTIME_V3_OS_STOCK_ARM (OFF / RECORD), the OS stock-only arm's record.
         from realtime.advanced_options_os_stock_arm import os_stock_arm_mode
 
@@ -492,16 +490,15 @@ def _docker_service_main(argv) -> int | None:
         )
 
         log_os_expression_catalog_setting(os_expression_catalog_mode())
-        # G106 AL6 / AL7: REALTIME_V3_O1_ZERO_DTE and REALTIME_V3_O1_AGGRESSOR_SIDE (OFF / RECORD / ON) and their
-        # thresholds (REALTIME_V3_O1_MIN_DTE, REALTIME_V3_O1_AGGRESSOR_MIN_DOMINANCE_PCT / _MIN_SIDE_PREMIUM).
+        # G106 AL6 / AL7: the O1 zero-DTE gate is ON permanently since r189 (was REALTIME_V3_O1_ZERO_DTE=ON);
+        # REALTIME_V3_O1_AGGRESSOR_SIDE (OFF / RECORD / ON) and the thresholds (REALTIME_V3_O1_MIN_DTE,
+        # REALTIME_V3_O1_AGGRESSOR_MIN_DOMINANCE_PCT / _MIN_SIDE_PREMIUM).
         from realtime.advanced_options_o1_gates import (
             o1_aggressor_side_mode,
             o1_aggressor_side_policy,
             o1_min_dte_policy,
-            o1_zero_dte_mode,
         )
 
-        o1_zero_dte_mode()
         o1_min_dte_policy()
         o1_aggressor_side_mode()
         o1_aggressor_side_policy()
@@ -553,11 +550,10 @@ def _docker_service_main(argv) -> int | None:
         from realtime.advanced_options_pkg_horizon import prepare_pkg_horizon
 
         prepare_pkg_horizon()
-        # --- G106 D5 F0DTE BEGIN: REALTIME_V3_F0DTE (OFF / RECORD / ON) and its integer thresholds
-        # (REALTIME_V3_F0DTE_*): an invalid value stops the window service here (never silently OFF).
-        from realtime.advanced_options_f0dte import f0dte_mode, f0dte_policy
+        # --- G106 D5 F0DTE BEGIN: the F0DTE lane is ON permanently since r189 (was REALTIME_V3_F0DTE=ON); its integer
+        # thresholds (REALTIME_V3_F0DTE_*): an invalid value stops the window service here.
+        from realtime.advanced_options_f0dte import f0dte_policy
 
-        f0dte_mode()
         f0dte_policy()
         # --- G106 D5 F0DTE END
         # --- G106 G-SQUEEZE (Nov 23): REALTIME_V3_GSQUEEZE (OFF / RECORD; ON is refused): an invalid value stops the
@@ -583,16 +579,13 @@ def _docker_service_main(argv) -> int | None:
 
         lane_funnel_mode()
         # --- end G106 FU1
-        # --- Nov 18 night (stream W): REALTIME_V3_WINDOW_INPUT_SNAPSHOT (G102 R93, OFF / ON),
-        # REALTIME_V3_WINDOW_SAFE_STOP (G102 R90, OFF / ON), REALTIME_V3_VTERM (G106 D11, OFF / RECORD),
-        # REALTIME_V3_OS_DEBIT_VERTICAL (G106 D7, OFF / RECORD): an invalid value stops the window service here.
+        # --- Nov 18 night (stream W): REALTIME_V3_VTERM (G106 D11, OFF / RECORD), REALTIME_V3_OS_DEBIT_VERTICAL (G106
+        # D7, OFF / RECORD): an invalid value stops the window service here. The window input snapshot (G102 R93) and
+        # the safe stop (G102 R90) are permanent since r189 (were REALTIME_V3_WINDOW_INPUT_SNAPSHOT /
+        # REALTIME_V3_WINDOW_SAFE_STOP=ON).
         from realtime.advanced_options_os_debit_vertical import os_debit_vertical_mode
-        from realtime.advanced_options_p8_window import window_safe_stop_enabled
         from realtime.advanced_options_vterm import prepare_vterm
-        from realtime.advanced_options_window_snapshot import window_input_snapshot_enabled
 
-        window_input_snapshot_enabled()
-        window_safe_stop_enabled()
         prepare_vterm()
         os_debit_vertical_mode()
         # --- end Nov 18 night
@@ -629,30 +622,35 @@ def _docker_service_main(argv) -> int | None:
         if service_mode:
             log_os_activity_input_setting(os_activity_input)
         # --- end G106 RB5
-        # --- G106 O3 refill (Nov 19): REALTIME_V3_O3_REFILL (OFF / RECORD / ON): an invalid value stops the window
-        # service here (never silently OFF).
-        from realtime.advanced_options_o3_refill import o3_refill_mode
+        # --- G106 RB5b (Nov 25): REALTIME_V3_O1_O3_ACTIVITY_SHADOW (OFF / RECORD; ON is refused: not built): an invalid
+        # value stops the window service here; RECORD logs one O1_O3_ACTIVITY_SHADOW_SETTING line (service mode).
+        from realtime.advanced_options_o1_o3_activity_shadow import (
+            log_o1_o3_activity_shadow_setting,
+            prepare_o1_o3_activity_shadow,
+        )
 
-        o3_refill_mode()
-        # --- end G106 O3 refill
+        o1_o3_activity_shadow = prepare_o1_o3_activity_shadow()
+        if service_mode:
+            log_o1_o3_activity_shadow_setting(o1_o3_activity_shadow)
+        # --- end G106 RB5b
         # --- G106 DQ5 (Nov 21): REALTIME_V3_O3_GEOMETRY (OFF / RECORD): an invalid value stops the window service here
         # (never silently OFF); one O3_GEOMETRY_SETTING line names the mode and policy.
         from realtime.advanced_options_o3_geometry import log_o3_geometry_setting, o3_geometry_mode
 
         log_o3_geometry_setting(o3_geometry_mode())
         # --- end G106 DQ5
-        # --- G102 R102 (Nov 19): REALTIME_V3_CHECKPOINT_AHEAD (OFF / RECORD / ON): an invalid value stops the window
-        # service here (never silently OFF).
-        from realtime.advanced_options_checkpoint_ahead import checkpoint_ahead_mode
+        # --- G106 X5 (Nov 26): REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES (OFF / RECORD; ON is refused: not built). An
+        # invalid value, a broken policy file, RB5 off, or (the service itself, not its health probe) no provider key
+        # stops the window service here; RECORD logs one OPTIONS_REST_CUTOFF_QUOTES_SETTING line (service mode).
+        from realtime.options_rest_cutoff_quotes import (
+            log_rest_cutoff_quotes_setting,
+            prepare_rest_cutoff_quotes,
+        )
 
-        checkpoint_ahead_mode()
-        # --- end G102 R102
-        # --- G102 R110 (Nov 20): REALTIME_V3_EVIDENCE_OBSERVATION_CAP (OFF / ON) and its _COUNT: an invalid value
-        # stops the window service here (never silently OFF).
-        from realtime.advanced_options_p8_window import evidence_observation_cap
-
-        evidence_observation_cap()
-        # --- end G102 R110
+        rest_cutoff_quotes = prepare_rest_cutoff_quotes(require_provider_key=service_mode)
+        if service_mode:
+            log_rest_cutoff_quotes_setting(rest_cutoff_quotes)
+        # --- end G106 X5
         # --- G102 R109 (Nov 21): REALTIME_V3_SLIM_REJECTED_EVIDENCE (OFF / ON): an invalid value stops the window
         # service here (never silently OFF).
         from realtime.advanced_options_slim_evidence import slim_rejected_evidence_enabled
@@ -729,14 +727,12 @@ def _docker_service_main(argv) -> int | None:
                     if active_stop[0] is not None:
                         active_stop[0].set()
 
-                # G102 R90 (Nov 18 night): REALTIME_V3_WINDOW_SAFE_STOP=ON on the window service: the handler only
-                # records the signal and a relay thread sets the events (see relayed_stop_handler); OFF as before.
+                # G102 R90 (Nov 18 night) safe stop, permanent on the window since r189 (was
+                # REALTIME_V3_WINDOW_SAFE_STOP=ON there): the handler only records the signal and a relay thread sets
+                # the events (see relayed_stop_handler). The other roles keep the plain handler.
                 signal_handler = request_stop
                 if kind is AdvancedOptionsProcessKind.WINDOW:
-                    from realtime.advanced_options_p8_window import window_safe_stop_enabled
-
-                    if window_safe_stop_enabled():
-                        signal_handler, _relay = relayed_stop_handler(stop, active_stop)
+                    signal_handler, _relay = relayed_stop_handler(stop, active_stop)
                 signal.signal(signal.SIGINT, signal_handler)
                 signal.signal(signal.SIGTERM, signal_handler)
                 while not stop.is_set():

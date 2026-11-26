@@ -21,13 +21,11 @@ from realtime.advanced_equity_ingress import (
 )
 from realtime.advanced_gateway import GatewayControlError, GatewayOverload
 from realtime.advanced_options_acquisition_runtime import (
-    LOCAL_BACKOFF_SETTING,
     LOCAL_FAILURES,
     MAXIMUM_EFFECTIVE_CONNECTION_ATTEMPTS,
     OPERATOR_EXTRA_CONNECTION_ATTEMPTS,
     build_acquisition_binding,
     effective_connection_attempt_ceiling,
-    local_backoff_enabled,
     local_failure_backoff_seconds,
     local_failure_class,
     run_acquisition,
@@ -70,7 +68,6 @@ def _stop_leftover_publishers():
 @pytest.fixture(autouse=True)
 def _environment(monkeypatch):
     monkeypatch.setenv("REALTIME_V3_OPTIONS_JOURNAL_GUARD", "OFF")
-    monkeypatch.delenv(LOCAL_BACKOFF_SETTING, raising=False)
     monkeypatch.setattr(runtime, "_AcquisitionStatusPublisher", _TrackedPublisher)
     yield
     _stop_leftover_publishers()
@@ -351,44 +348,6 @@ def test_publisher_keeps_the_extension_on_pause_and_on_complete(tmp_path, monkey
 # --------------------------------------------------------------------------------------------------- R100d runtime
 
 
-def test_switch_is_off_by_default_and_refuses_unknown_values():
-    assert local_backoff_enabled({}) is False
-    assert local_backoff_enabled({LOCAL_BACKOFF_SETTING: ""}) is False
-    assert local_backoff_enabled({LOCAL_BACKOFF_SETTING: " off "}) is False
-    assert local_backoff_enabled({LOCAL_BACKOFF_SETTING: "ON"}) is True
-    with pytest.raises(ValueError, match="OFF or ON"):
-        local_backoff_enabled({LOCAL_BACKOFF_SETTING: "RECORD"})
-
-
-def test_process_start_checks_and_announces_the_switch(capsys):
-    from scripts.run_advanced_options_v3_acquisition import announce_local_backoff
-
-    assert announce_local_backoff({}) is False
-    assert announce_local_backoff({LOCAL_BACKOFF_SETTING: " "}) is False
-    assert capsys.readouterr().err == ""  # unset stays silent, as before
-    assert announce_local_backoff({LOCAL_BACKOFF_SETTING: "OFF"}) is False
-    assert announce_local_backoff({LOCAL_BACKOFF_SETTING: "ON"}) is True
-    lines = capsys.readouterr().err.splitlines()
-    assert [json.loads(line.split(" ", 1)[1])["mode"] for line in lines] == ["OFF", "ON"]
-    assert all(line.startswith("ACQUISITION_LOCAL_BACKOFF_SETTING ") for line in lines)
-    assert json.loads(lines[1].split(" ", 1)[1])["backoff_seconds"] == [15.0, 30.0, 60.0, 120.0, 240.0, 300.0]
-    with pytest.raises(ValueError, match="OFF or ON"):
-        announce_local_backoff({LOCAL_BACKOFF_SETTING: "on-ish"})
-
-
-def test_invalid_switch_refuses_before_any_socket(tmp_path, monkeypatch):
-    binding = _binding(12)
-    _install_runtime_fakes(monkeypatch, binding)
-    log = []
-    monkeypatch.setattr(runtime, "AdvancedGateway", _gateway_class(log, _transient))
-    monkeypatch.setenv(LOCAL_BACKOFF_SETTING, "YES")
-
-    with pytest.raises(ValueError, match=LOCAL_BACKOFF_SETTING):
-        _run(binding, tmp_path, _NoWaitEvent(log))
-    assert log == []
-    assert not (tmp_path / "status.json").exists()
-
-
 def test_backoff_doubles_from_15_s_and_stops_at_300_s():
     assert [local_failure_backoff_seconds(k) for k in range(0, 9)] == [
         0.0, 15.0, 30.0, 60.0, 120.0, 240.0, 300.0, 300.0, 300.0,
@@ -426,27 +385,9 @@ def _nov18_restart(binding, tmp_path, monkeypatch, log):
         _run(binding, tmp_path, _NoWaitEvent(log))
 
 
-def test_off_records_nothing_and_restarts_reconnect_at_once(tmp_path, monkeypatch, capsys):
-    binding = _binding(12)
-    _install_runtime_fakes(monkeypatch, binding)
-    log = []
-
-    for _ in range(3):
-        _nov18_restart(binding, tmp_path, monkeypatch, log)
-    stored = _status(tmp_path)
-
-    assert log == [("connect", _attempt_id(binding, number)) for number in (1, 2, 3)]
-    assert stored["connection_attempts"] == 3
-    assert stored["state"] == "FAILED_PERMANENT"
-    assert stored["failure_code"] == "ADVANCED_HANDOFF_MAXIMUM_EVENTS_EXCEEDED"
-    assert LOCAL_FAILURES not in stored
-    assert "ACQUISITION_LOCAL_FAILURE" not in capsys.readouterr().err
-
-
 def test_on_records_local_failures_and_waits_before_each_restart_socket(tmp_path, monkeypatch, capsys):
     binding = _binding(12)
     _install_runtime_fakes(monkeypatch, binding)
-    monkeypatch.setenv(LOCAL_BACKOFF_SETTING, "ON")
     log = []
 
     _nov18_restart(binding, tmp_path, monkeypatch, log)
@@ -492,7 +433,6 @@ def test_on_records_local_failures_and_waits_before_each_restart_socket(tmp_path
 def test_on_with_the_ceiling_spent_does_not_wait(tmp_path, monkeypatch):
     binding = _binding(12)
     _install_runtime_fakes(monkeypatch, binding)
-    monkeypatch.setenv(LOCAL_BACKOFF_SETTING, "ON")
     _seed_status(tmp_path, binding, connection_attempts=12, **{LOCAL_FAILURES: {"count": 4, "total": 4, "pending": True}})
     log = []
 
@@ -504,7 +444,6 @@ def test_on_with_the_ceiling_spent_does_not_wait(tmp_path, monkeypatch):
 def test_a_stop_during_the_backoff_pauses_and_the_next_start_connects_at_once(tmp_path, monkeypatch):
     binding = _binding(12)
     _install_runtime_fakes(monkeypatch, binding)
-    monkeypatch.setenv(LOCAL_BACKOFF_SETTING, "ON")
     _seed_status(
         tmp_path,
         binding,
@@ -532,7 +471,6 @@ def test_a_stop_during_the_backoff_pauses_and_the_next_start_connects_at_once(tm
 def test_a_successful_capture_resets_the_count(tmp_path, monkeypatch):
     binding = _binding(12)
     _install_runtime_fakes(monkeypatch, binding)
-    monkeypatch.setenv(LOCAL_BACKOFF_SETTING, "ON")
     _seed_status(
         tmp_path,
         binding,
@@ -550,21 +488,9 @@ def test_a_successful_capture_resets_the_count(tmp_path, monkeypatch):
     assert stored[LOCAL_FAILURES]["reset_at_utc"] == NOW.isoformat()
 
 
-def test_off_carries_an_existing_record_unchanged(tmp_path, monkeypatch):
-    binding = _binding(12)
-    _install_runtime_fakes(monkeypatch, binding)
-    record = {"count": 5, "total": 5, "pending": True, "last_class": "PUMP:X"}
-    _seed_status(tmp_path, binding, connection_attempts=5, **{LOCAL_FAILURES: record})
-
-    _run_until_stopped(binding, tmp_path)
-
-    assert _status(tmp_path)[LOCAL_FAILURES] == record
-
-
 def test_on_keeps_todays_transport_reconnects(tmp_path, monkeypatch):
     binding = _binding(3)
     _install_runtime_fakes(monkeypatch, binding)
-    monkeypatch.setenv(LOCAL_BACKOFF_SETTING, "ON")
     log = []
 
     _spend_transient(binding, tmp_path, monkeypatch, log)
@@ -577,10 +503,10 @@ def test_on_keeps_todays_transport_reconnects(tmp_path, monkeypatch):
     assert LOCAL_FAILURES not in _status(tmp_path)
 
 
-def test_on_never_reconnects_into_a_dead_pump(tmp_path, monkeypatch):
-    def dead_after_drop(enabled):
+def test_never_reconnects_into_a_dead_pump(tmp_path, monkeypatch):
+    def dead_after_drop():
         log = []
-        root = tmp_path / ("on" if enabled else "off")
+        root = tmp_path / "run"
         root.mkdir()
         pump_holder = []
         base = _dead_pump_class(AdvancedJournalDecodeError("ADVANCED_JOURNAL_PUMP_FAILED"))
@@ -596,10 +522,6 @@ def test_on_never_reconnects_into_a_dead_pump(tmp_path, monkeypatch):
 
         monkeypatch.setattr(runtime, "AdvancedOptionsJournalPump", _Pump)
         monkeypatch.setattr(runtime, "AdvancedGateway", _gateway_class(log, drop_with_dead_pump))
-        if enabled:
-            monkeypatch.setenv(LOCAL_BACKOFF_SETTING, "ON")
-        else:
-            monkeypatch.delenv(LOCAL_BACKOFF_SETTING, raising=False)
         with pytest.raises(AdvancedJournalDecodeError, match="ADVANCED_JOURNAL_PUMP_FAILED"):
             _run(binding, root, _NoWaitEvent(log))
         return _connects(log), _status(root)
@@ -607,10 +529,9 @@ def test_on_never_reconnects_into_a_dead_pump(tmp_path, monkeypatch):
     binding = _binding(4)
     _install_runtime_fakes(monkeypatch, binding)
 
-    off_connects, off_status = dead_after_drop(False)
-    on_connects, on_status = dead_after_drop(True)
+    on_connects, on_status = dead_after_drop()
 
-    assert len(off_connects) == 4 and off_status["connection_attempts"] == 4  # today: every attempt burns
+    # Before R100d every attempt burned into the dead pump (4 of 4 here); now the first pump error ends the run.
     assert on_connects == [_attempt_id(binding, 1)]
     assert on_status["connection_attempts"] == 1
     assert on_status[LOCAL_FAILURES]["last_class"] == "PUMP:ADVANCED_JOURNAL_PUMP_FAILED"
@@ -620,7 +541,6 @@ def test_on_never_reconnects_into_a_dead_pump(tmp_path, monkeypatch):
 def test_on_provider_rejection_is_not_a_local_failure(tmp_path, monkeypatch):
     binding = _binding(12)
     _install_runtime_fakes(monkeypatch, binding)
-    monkeypatch.setenv(LOCAL_BACKOFF_SETTING, "ON")
 
     with pytest.raises(GatewayControlError, match="ADVANCED_AUTH_REJECTED"):
         run_acquisition(
@@ -816,3 +736,16 @@ def test_cli_refuses_a_missing_status_file_or_journal_folder(tmp_path, capsys):
     assert "missing" in _printed(capsys)["reason"]
     assert _cli(path, tmp_path / "no-journals", "--add", "1") == 2
     assert "journal folder" in _printed(capsys)["reason"]
+
+
+def test_the_retired_key_set_off_changes_nothing(tmp_path, monkeypatch, capsys):
+    """r189: the local-failure backoff is permanent (was REALTIME_V3_ACQUISITION_LOCAL_BACKOFF=ON): OFF is ignored, no setting line."""
+    binding = _binding(12)
+    _install_runtime_fakes(monkeypatch, binding)
+    monkeypatch.setenv("REALTIME_V3_ACQUISITION_LOCAL_BACKOFF", "OFF")
+    log = []
+    _nov18_restart(binding, tmp_path, monkeypatch, log)
+    _nov18_restart(binding, tmp_path, monkeypatch, log)
+    assert _status(tmp_path)[LOCAL_FAILURES]["count"] == 2
+    assert log == [("connect", _attempt_id(binding, 1)), ("wait", 15.0), ("connect", _attempt_id(binding, 2))]
+    assert "ACQUISITION_LOCAL_BACKOFF_SETTING" not in capsys.readouterr().err

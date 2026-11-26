@@ -295,14 +295,6 @@ def test_on_keeps_the_one_second_vertical_package(monkeypatch):
     assert current_window(CUTOFF).events[str(EVENT)][15].short is NEAR_CALL
 
 
-def test_vertical_off_evaluates_nothing(monkeypatch):
-    _publish(HEADS, marked=(9003,))
-    monkeypatch.setenv(O1DV_MARK_TOLERANCE_SETTING, "RECORD")
-    monkeypatch.setenv(O1_DEBIT_VERTICAL_SETTING, "OFF")
-    lane, _ = loader._load_o1(_Cursor([_flow_row()]), _plan((9001, 9005)), [])
-    assert lane.invocations[0].debit_vertical is None and not current_window(CUTOFF).events
-
-
 def test_no_published_window_records_nothing_and_never_raises(monkeypatch):
     lane, _ = _load(monkeypatch, "ON", "RECORD", unmarked=(9001, 9005))
     assert lane.invocations[0].debit_vertical.reason == "O1DV_LONG_LEG_UNMARKED" and current_window(CUTOFF) is None

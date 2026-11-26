@@ -175,7 +175,10 @@ test('Alerts route is explicit and legacy research URLs redirect to the screener
   assert.match(app, /path="\/options\/alerts" element=\{<OptionsAlertsPage/)
   assert.match(app, /path="\/options\/\*" element=\{<Navigate to="\/options\/screener" replace/)
   assert.match(navigation, /to: '\/options\/alerts', label: 'Options Alerts'/)
-  assert.doesNotMatch(navigation, /Options Research/)
+  // Nov 26 2026: the retired research pages stay unlinked; the label "Options Research" now names the dealer
+  // exposure page at /options/overview (renamed from Options Overview on the user's request).
+  assert.doesNotMatch(navigation, /to: '\/options\/research/)
+  assert.match(navigation, /to: '\/options\/overview', label: 'Options Research'/)
   assert.match(page, /getOptionDetectorAlerts/)
   assert.match(page, /getOptionDetectorEvaluations/)
   assert.match(page, /previewOptionAlert/)

@@ -298,18 +298,23 @@ def test_breadth_reads_work_with_the_apis_dict_cursor_and_with_tuple_cursors():
     capture = {"underlying": "SPY", "state": "COMPLETE", "observed_at": NOW, "contracts": 1, "reason": None}
 
     class _Cursor:
+        # The breadth row cache (R47, permanent since r189) first reads the rows' identity; then the rows, then the
+        # captures.
         def __init__(self, mapping):
-            self.mapping, self.calls = mapping, 0
+            self.mapping, self.sql = mapping, ""
             self.description = [(name,) for name in stored]
 
-        def execute(self, *_args):
-            self.calls += 1
+        def execute(self, sql, *_args):
+            self.sql = sql
 
         def fetchall(self):
-            row = stored if self.calls == 1 else capture
+            if "count(*) AS row_count" in self.sql:
+                return []
+            row = stored if "SELECT breadth.*" in self.sql else capture
             return [dict(row)] if self.mapping else [tuple(row.values())]
 
     for mapping in (True, False):
+        breadth._BREADTH_ROW_CACHE.clear()
         rows, captures = breadth.load_breadth_screener_rows_cursor(
             _Cursor(mapping), session_date=SESSION, underlyings=("SPY",), available_by=NOW,
         )

@@ -74,11 +74,7 @@ from realtime.advanced_options_vskew import (  # noqa: E402
     vskew_mode,
 )
 from realtime.migrations import validate_target_database_v2  # noqa: E402
-from realtime.option_breadth_daily import (  # noqa: E402
-    ClosedSessionSnapshotter,
-    setting_line as breadth_daily_setting_line,
-    snapshot_mode as breadth_daily_snapshot_mode,
-)
+from realtime.option_breadth_daily import ClosedSessionSnapshotter  # noqa: E402
 from scripts.run_advanced_options_v3_lifecycle import _provider  # noqa: E402
 
 
@@ -109,8 +105,6 @@ def parse_args(argv=None):
     oi_change_mode()
     # G106 D16: an invalid REALTIME_V3_REGIME (only OFF or RECORD) stops the scheduler at start as well.
     regime_mode()
-    # G106 H1: an invalid REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT (only OFF or ON) stops the scheduler at start too.
-    breadth_daily_snapshot_mode()
     # G106 D17 U-SCAN / D12 V-SKEW (W1-D): an invalid REALTIME_V3_OPTIONS_USCAN or REALTIME_V3_OPTIONS_VSKEW (only OFF
     # or RECORD; USCAN=ON is refused) stops the scheduler at start as well.
     uscan_mode()
@@ -145,6 +139,16 @@ def parse_args(argv=None):
 
     broad_scan_mode()
     rest_trades_mode()
+    # G106 RB9 (Nov 25): an invalid REALTIME_V3_OPTIONS_SIGNAL_ROUTE (only OFF, RECORD or ON; RECORD / ON need the broad
+    # scan RECORD / ON) or a signal route policy file that is not the pinned one stops the scheduler here as well.
+    from realtime.options_signal_route import prepare_signal_route
+
+    prepare_signal_route()
+    # Nov 26 2026: REALTIME_V3_OPTIONS_REST_TRADES_FIRST_PAGE_CAP (unset = the policy's 340): an invalid value stops the
+    # scheduler here, not in a window.
+    from realtime.options_rest_trades import first_page_cap as rest_trades_first_page_cap
+
+    rest_trades_first_page_cap()
     # REALTIME_V3_OPTIONS_BROAD_SELECTOR (V1 default / V2): an invalid value, a broken selector policy file or a
     # baseline file that is not the one the policy pins stops the scheduler here, not in a window.
     if broad_scan_mode().value != "OFF":
@@ -152,6 +156,11 @@ def parse_args(argv=None):
 
         prepare_selector()
     rest_trades_request_ceiling()
+    # G106 RB3c (Nov 26): an invalid REALTIME_V3_OPTIONS_REST_CANCEL_NETTING (only OFF, RECORD or ON) stops the
+    # scheduler at start as well.
+    from realtime.options_rest_trades import cancel_netting_mode
+
+    cancel_netting_mode()
     return args
 
 
@@ -203,7 +212,13 @@ def main(argv=None):
     from realtime.options_broad_scan import broad_scan_mode, start_broad_scan
     from realtime.options_rest_trades import rest_trades_mode, start_rest_trades
 
-    broad_scan = start_broad_scan(broad_scan_mode(), rest_trades=start_rest_trades(rest_trades_mode()))
+    # G106 RB9: the STOCK_SIGNAL route, None when REALTIME_V3_OPTIONS_SIGNAL_ROUTE is OFF (no line, and the broad scan
+    # is started exactly as before).
+    from realtime.options_signal_route import signal_route_mode, start_signal_route
+
+    signal_route = start_signal_route(signal_route_mode())
+    broad_scan = start_broad_scan(broad_scan_mode(), rest_trades=start_rest_trades(rest_trades_mode()),
+                                  **({} if signal_route is None else {"signal_route": signal_route}))
     if broad_scan is not None:
         observations["broad_scan"] = broad_scan
     # Nov 23: the breadth scope's request ceiling; one setting line only when the key is set (unset = 12,000, silent).
@@ -227,11 +242,9 @@ def main(argv=None):
     planner = AdvancedEquityLifecyclePlanner()
     # G74: Equity windows whose Options snapshot was stale; never retried in this process (bounded, newest kept).
     skipped = deque(maxlen=256)
-    # G106 H1: after the decision stop, copy the closed session's chain into rt.option_breadth_daily once
-    # (REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT, default OFF: no read, no write).
+    # G106 H1: after the decision stop, copy the closed session's chain into rt.option_breadth_daily once (permanent
+    # since r189; was REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT=ON).
     daily_snapshot = ClosedSessionSnapshotter(provider)
-    if daily_snapshot.enabled:
-        print(breadth_daily_setting_line("ON"), file=sys.stderr, flush=True)
     failures = 0
     try:
         while not stop.is_set():

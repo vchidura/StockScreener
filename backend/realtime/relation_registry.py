@@ -360,6 +360,11 @@ RELATIONS: dict[str, Relation] = {
     "rt.option_rest_trades": _r("options", "HOT_TTL", append=True, partitioned=True, api=True),
     "rt.option_contract_activity": _r("options", "HOT_TTL", append=True, partitioned=True, api=True),
     "rt.option_activity_selections": _r("options", "HOT_TTL", append=True, partitioned=True, api=True),
+    # --- G106 X5 (migration 058_g106_option_rest_cutoff_quotes): the window role's as-of-cutoff REST quotes and the
+    # quote ids each window pinned (14 calendar days in daily session partitions, like 057).
+    "rt.option_rest_cutoff_quotes": _r("options", "HOT_TTL", append=True, partitioned=True, api=True),
+    "rt.option_rest_cutoff_quote_selections": _r("options", "HOT_TTL", append=True, partitioned=True, api=True),
+    # --- end G106 X5
     "rt.option_flow_event_profiles": _r(
         "options", "ARCHIVE_FIRST", append=True, partitioned=True, api=True
     ),
@@ -427,6 +432,10 @@ PARTITION_POLICY_SEEDS = {
     "rt.option_rest_trades": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
     "rt.option_contract_activity": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
     "rt.option_activity_selections": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
+    # --- G106 X5 (migration 058)
+    "rt.option_rest_cutoff_quotes": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
+    "rt.option_rest_cutoff_quote_selections": ("DAILY", "HOT_TTL", "CALENDAR_DAYS", 14),
+    # --- end G106 X5
     "rt.acquisition_facts": ("MONTHLY", "KEPT_3M", "MONTHS", 3),
     "rt.bar_revisions": ("MONTHLY", "HISTORY_PLAN", "MONTHS", 15),
     "rt.equity_evidence": ("MONTHLY", "KEPT_3M", "MONTHS", 3),

@@ -24,21 +24,24 @@ if TYPE_CHECKING:
 JOURNAL_SCHEMA_VERSION = 1
 JOURNAL_CODEC = "sqlite-wal-raw-v1"
 
-# G102 R103: journal read cost on heavy days. OFF (default) = the reads as before. ON = a reader built from now on
-# (a) takes the consumer's read limit into the SQL, so a consumer held at a window barrier no longer reads, converts
-# and drops up to `limit` rows past it on every pass, and (b) converts normalized rows from plain tuples with small
-# caches for repeated values. Same records, same order, same errors either way.
-JOURNAL_FAST_READ_ENV = "REALTIME_V3_JOURNAL_FAST_READ"
-_JOURNAL_FAST_READ_MODES = frozenset({"OFF", "ON"})
+# G102 R103: journal read cost on heavy days. A fast reader (a) takes the consumer's read limit into the SQL, so a
+# consumer held at a window barrier no longer reads, converts and drops up to `limit` rows past it on every pass, and
+# (b) converts normalized rows from plain tuples with small caches for repeated values. Same records, same order, same
+# errors either way. Permanent since r189 (Nov 26 2026) on the two roles that ran it live since Nov 20 (was
+# REALTIME_V3_JOURNAL_FAST_READ=ON on realtime-v3-options-p8-flow and -market-state only): those roles call
+# `use_journal_fast_read()` at process start (scripts/run_advanced_options_v3_production.py); every other process
+# (Equity ingress, bridge, acquisition, window, Options ingress) reads as it always did. No environment switch.
+_PROCESS_FAST_READ = False
 
 
-def journal_fast_read_mode(environ=None) -> str:
-    """OFF or ON from REALTIME_V3_JOURNAL_FAST_READ (unset or blank = OFF); any other value raises."""
-    value = str((os.environ if environ is None else environ).get(JOURNAL_FAST_READ_ENV, "")).strip().upper()
-    value = value or "OFF"
-    if value not in _JOURNAL_FAST_READ_MODES:
-        raise ValueError(f"{JOURNAL_FAST_READ_ENV} must be OFF or ON")
-    return value
+def use_journal_fast_read() -> None:
+    """Readers built from now on in this process read fast (the Options flow and market-state roles only)."""
+    global _PROCESS_FAST_READ
+    _PROCESS_FAST_READ = True
+
+
+def journal_fast_read_in_process() -> bool:
+    return _PROCESS_FAST_READ
 
 
 # G102 R102 (Nov 21): the window barrier `RawJournalReader.offsets_at`. OFF (default, unset, blank) = the reads as
@@ -849,8 +852,8 @@ class RawJournalReader:
         if not self.path.is_file():
             raise FileNotFoundError(self.path)
         self.timeout_seconds = timeout_seconds
-        # G102 R103: None = REALTIME_V3_JOURNAL_FAST_READ, read once here (a switch change needs a recreate anyway).
-        self.fast_read = journal_fast_read_mode() == "ON" if fast_read is None else bool(fast_read)
+        # G102 R103: None = the process's role default (`use_journal_fast_read`), read once here.
+        self.fast_read = _PROCESS_FAST_READ if fast_read is None else bool(fast_read)
         self._fast_cache: dict[str, dict] = {"uuid": {}, "date": {}, "json": {}}
         # G102 R102: None = REALTIME_V3_JOURNAL_BARRIER_SNAPSHOT, read once here (an invalid value raises here).
         self.barrier_snapshot = (

@@ -431,7 +431,7 @@ def build_market_board(summary, daily, monthly, unavailable=None):
         ticker: seasonality(points, session, _number(rows[ticker].get("close")))
         for ticker, points in monthly.items() if ticker in rows and points
     }
-    return {
+    board = {
         "contract": CONTRACT,
         "status": publication["status"],
         "stale": publication["status"] != "READY",
@@ -467,6 +467,11 @@ def build_market_board(summary, daily, monthly, unavailable=None):
         "unclassified": sorted(ticker for ticker, row in rows.items() if _kind(ticker, row.get("sector")) == "ETF"),
         "provider_fetch_performed": False,
     }
+    if publication.get("bar_date"):
+        # Nov 25: running-close rows - `as_of` is the live price's time; the daily bars (open / high / low / volume,
+        # relative volume) end with this completed session.
+        board["bar_date"] = publication["bar_date"]
+    return board
 
 
 class MarketBoardReader:

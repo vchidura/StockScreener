@@ -12,19 +12,26 @@ This lane records, per live OS signal, the same debit vertical at several expiri
 sessions can score which horizon the signal actually suits.
 
 Per OS signal (OS1 / OS2 lanes; setup-invalid signals skipped):
-- expiries: NEAR (the first listed expiry with DTE >= 1), W1 / W2 / W3 (the listed expiries nearest 7 / 14 / 21 calendar
-  days), MATCHED (below); one entry per distinct expiry, every tag it carries;
-- MATCHED horizon: the "one-sigma time" of the target distance, (|target - spot| / spot / daily sigma)^2 trading days,
-  daily sigma = the reference ATM IV / sqrt(252). The reference is the expiry nearest 14 DTE, else the nearest one with
-  DTE >= 7. The result is clamped to 1-25 trading days, turned into calendar days x 7 / 5, and matched to the first listed
-  expiry with DTE >= max(7, 1.5 x those days) (time value left at the horizon), else the farthest read;
+- expiries: NEAR (the first listed expiry with DTE >= 1), W1 / W2 / W3 (of the listed expiries within 3 calendar days of
+  7 / 14 / 21 DTE, the one with the most day volume summed over the captured rows, open interest breaking ties: a
+  liquidity proxy, recorded with its coverage), MATCHED (below); one entry per distinct expiry, every tag it carries;
+- MATCHED (a scenario assumption, not a forecast): the "one-sigma time" of the target distance, (|target - spot| / spot
+  / daily sigma)^2 exchange sessions, daily sigma = the reference ATM IV / sqrt(252) (reference: the expiry nearest 14
+  DTE, else nearest with DTE >= 7), clamped to 1-25; the first listed expiry with at least max(5, 1.5 x those) exchange
+  sessions left. None such in the read (to 45 DTE): status INSUFFICIENT_EXPIRY_COVERAGE and no MATCHED expression;
 - legs: long = the contract of the trade side nearest |delta| 0.50 (band 0.35-0.65); short = the strike nearest the
   signal's target, further out of the money than the long; both with a fresh two-sided quote at the cutoff (chain
   capture observed by the cutoff, quote <= `max_quote_age_s`); width 0.5-15 % of spot;
-- entry: conservative (long ask - short bid) and mid; R/R at expiry on the conservative debit;
-- scenarios: P/L per spread in dollars (conservative entry, four fees, exit at Black-Scholes value on each leg's IV minus
-  / plus half its spread) at TARGET / FLAT / STOP, at 1 day and at the matched horizon (capped at the expiry), each also
-  with both legs' IV +2 and -2 vol points; the horizon R/R = P/L at TARGET / -P/L at STOP.
+- entry: conservative (long ask - short bid) and mid; R/R at expiry on the conservative debit; each leg's spread; the
+  quote size is not in the chain capture (usable_size None, size_basis says so); a stable `expression_id`;
+- checkpoints S1 / S5 / H: 1, 5 and the matched number of exchange sessions after the entry session (XNYS calendar),
+  at the same elapsed time into the session, never past its close (early closes), then never past the expiry close
+  (`clipped_to_expiry`); requested and effective times are kept; one with the effective time of an earlier one is
+  `duplicate_of` it and is not an independent outcome;
+- scenarios (indicative: Black-Scholes, rate 0, dividend 0, each leg's IV, sticky strike; not fills, not
+  probabilities): P/L per spread in dollars (conservative entry, four fees, exit at model value minus / plus half each
+  leg's spread) at TARGET / FLAT / STOP at each checkpoint, also with both legs' IV +2 and -2 vol points; the horizon
+  R/R = P/L at TARGET / -P/L at STOP at H.
 Rows: the DQ2 window read of `rt.option_breadth_current` (DTE 0-45, strikes +-15 % of spot), shared with
 `REALTIME_V3_OS_EXPRESSION_CATALOG` / `REALTIME_V3_OS_CHAIN_VERTICAL`: with either one on (both are RECORD live) this lane
 reads nothing more; alone it makes that one bounded read (savepoint, 2 s statement timeout, never raises).
@@ -57,7 +64,7 @@ OS_HORIZON_EXPRESSION_SETTING = "REALTIME_V3_OS_HORIZON_EXPRESSION"
 OS_HORIZON_EXPRESSION_SETTING_EVENT = "OS_HORIZON_EXPRESSION_SETTING"
 OS_HORIZON_EXPRESSION_RECORD_EVENT = "OS_HORIZON_EXPRESSION_RECORD"
 OS_HORIZON_EXPRESSION_RECORD_FAILED_EVENT = "OS_HORIZON_EXPRESSION_RECORD_FAILED"
-VERSION = "os-horizon-expression-record-v1"
+VERSION = "os-horizon-expression-record-v2"
 LINE_BYTE_LIMIT = 15_000
 # New signals listed per lane and window (the rest counted, `truncated`, and recorded at a later window). A window has
 # 10-20 live OS signals; after the first windows of a session only the new ones (a few) are listed.
@@ -99,10 +106,13 @@ class HorizonExpressionPolicy:
     min_width_fraction: float = 0.005
     max_width_fraction: float = 0.15
     week_targets_dte: tuple = (7, 14, 21)
+    week_window_days: int = 3
+    checkpoint_sessions: tuple = (("S1", 1), ("S5", 5))
     reference_iv_dte: int = 14
-    minimum_matched_dte: int = 7
+    minimum_reference_dte: int = 7
+    minimum_matched_sessions: int = 5
     matched_buffer: float = 1.5
-    horizon_trading_days: tuple = (1, 25)
+    horizon_trading_sessions: tuple = (1, 25)
     iv_shift: float = 0.02
     fee_per_contract: float = 0.65
     multiplier: int = 100
@@ -112,15 +122,90 @@ class HorizonExpressionPolicy:
 
 POLICY_REASONS = {
     "expiries": "NEAR = today's near-DTE expression; W1-W3 = the 1-3 week band the Nov 25 study favoured; MATCHED = the "
-                "expiry the signal's own target distance suggests",
-    "matched": "one-sigma time: the trading days over which one daily sigma (ATM IV / sqrt 252) compounds to the target "
-               "distance; x1.5 calendar buffer so the long keeps time value at the horizon",
+                "expiry the signal's own target distance suggests, when one has enough sessions",
+    "week_expiry": "W1-W3: of the listed expiries within 3 calendar days of 7 / 14 / 21 DTE, the one with the most day "
+                   "volume summed over the captured rows (open interest breaks ties, then the nearest, then the earlier). "
+                   "A liquidity proxy from the chain capture, not a measured fill quality",
+    "matched": "a scenario assumption, not a forecast: the trading sessions over which one daily sigma (ATM IV / sqrt "
+               "252) compounds to the target distance (1-25), and the first expiry with at least max(5, 1.5 x those) "
+               "exchange sessions left; none such in the read = INSUFFICIENT_EXPIRY_COVERAGE (no MATCHED expression)",
+    "checkpoints": "S1 / S5 / H = 1, 5 and the matched number of exchange sessions after the entry session (XNYS "
+                   "calendar: weekends and holidays skipped), at the same elapsed time into that session, never past its "
+                   "close (early closes included), then never past the expiry close (clipped_to_expiry); a checkpoint "
+                   "whose effective time equals an earlier one is marked duplicate_of and is not an independent outcome",
     "long_abs_delta": "an at-the-money long (the study's ATM long), 0.35-0.65",
     "short": "the strike nearest the signal's target: the vertical pays its maximum where the signal says the move ends",
     "width": "0.5 % of spot (the O1 vertical's floor) to 15 % (OS targets were 2-14 % away on Nov 25)",
-    "scenarios": "P/L per spread, conservative entry, exit at model value minus half each leg's spread, 4 x $0.65 fees; "
-                 "IV +-2 vol points on both legs (sticky strike)",
+    "scenarios": "indicative P/L per spread: conservative entry (long ask - short bid), four x $0.65 fees, exit at "
+                 "Black-Scholes value (rate 0, dividend 0, each leg's IV, sticky strike) minus / plus half the leg's "
+                 "spread, at each checkpoint; IV +-2 vol points on both legs. Not fills, not probabilities",
+    "spread_of_mid": "(long ask - bid + short ask - bid) / package mid: the round-trip quote cost as a share of the "
+                     "package mid (a friction measure, not a return)",
 }
+
+_VALUATION = "INDICATIVE_BLACK_SCHOLES_R0_Q0"
+_SIZE_BASIS = "UNAVAILABLE: the chain capture carries no quote sizes"
+_OI_BASIS = "provider open interest as captured (the provider's last published value, normally the prior close)"
+
+
+@lru_cache(maxsize=1)
+def _calendar():
+    from options.calendar import OptionExchangeCalendar
+
+    return OptionExchangeCalendar("XNYS")
+
+
+def _session_of(cutoff: datetime) -> date:
+    from .advanced_options_os_expression_catalog import exchange_date
+
+    return exchange_date(cutoff)
+
+
+def sessions_to_expiry(session: date, expiration: date) -> int:
+    """Exchange sessions after `session` up to and including the expiry's last trading session."""
+    calendar = _calendar()
+    last = calendar.expiration_cutoff(expiration).date()  # the expiry's last session (its close is on that UTC date)
+    if last <= session:
+        return 0
+    return calendar.sessions_between(session, last)
+
+
+def session_checkpoint(cutoff: datetime, sessions_ahead: int) -> tuple[date, datetime]:
+    """(session, requested time): the `sessions_ahead`-th exchange session after the cutoff's, at the same elapsed time
+    into the session as the cutoff, never past that session's close (early closes included)."""
+    calendar = _calendar()
+    session = _session_of(cutoff)
+    try:
+        offset = cutoff - calendar.session_open(session)
+    except Exception:  # noqa: BLE001 - a cutoff outside a session: start of the next one
+        offset = timedelta(0)
+        session = calendar.session_on_or_after(session)
+    target = session
+    for _ in range(int(sessions_ahead)):
+        target = calendar.next_session_date(target)
+    requested = min(calendar.session_open(target) + max(offset, timedelta(0)), calendar.session_close(target))
+    return target, requested
+
+
+def checkpoints(cutoff: datetime, expiration: date, *, horizon_sessions: int | None,
+                policy_value: "HorizonExpressionPolicy") -> dict[str, dict]:
+    """S1 / S5 / H for one expression (pure but for the calendar): requested and effective times, the session, whether
+    the expiry close clipped it, and which earlier checkpoint it duplicates (the same effective time)."""
+    from .advanced_options_spread_legs import expiry_close
+
+    close = expiry_close(expiration)
+    out: dict[str, dict] = {}
+    seen: dict[datetime, str] = {}
+    plan = list(policy_value.checkpoint_sessions) + [("H", int(horizon_sessions or 1))]
+    for label, ahead in plan:
+        session, requested = session_checkpoint(cutoff, ahead)
+        effective = min(requested, close)
+        out[label] = {"sessions": int(ahead), "session": session.isoformat(),
+                      "requested": requested.isoformat(timespec="minutes"),
+                      "effective": effective.isoformat(timespec="minutes"),
+                      "clipped_to_expiry": effective < requested, "duplicate_of": seen.get(effective)}
+        seen.setdefault(effective, label)
+    return out
 
 
 @lru_cache(maxsize=1)
@@ -184,17 +269,43 @@ def _usable(row, *, cutoff: datetime, policy_value: HorizonExpressionPolicy) -> 
             and row.iv is not None and row.iv > 0)
 
 
+def expiry_liquidity(rows: Sequence[object]) -> dict[date, dict]:
+    """Per expiry of the captured rows: rows, summed day volume and open interest, observed range (pure)."""
+    out: dict[date, dict] = {}
+    for row in rows:
+        item = out.setdefault(row.expiration, {"rows": 0, "day_volume": 0, "open_interest": 0, "first": None,
+                                               "last": None})
+        item["rows"] += 1
+        item["day_volume"] += int(row.day_volume or 0)
+        item["open_interest"] += int(row.open_interest or 0)
+        if row.observed_at is not None:
+            item["first"] = row.observed_at if item["first"] is None else min(item["first"], row.observed_at)
+            item["last"] = row.observed_at if item["last"] is None else max(item["last"], row.observed_at)
+    return out
+
+
 def horizon_expiries(expiries: Sequence[date], *, session: date, matched: date | None,
-                     policy_value: HorizonExpressionPolicy) -> dict[date, list[str]]:
-    """{expiry: tags} for NEAR, W1-W3 and MATCHED (pure). `expiries`: the listed expiries read for the signal."""
+                     policy_value: HorizonExpressionPolicy,
+                     liquidity: Mapping[date, Mapping[str, int]] | None = None) -> dict[date, list[str]]:
+    """{expiry: tags} for NEAR, W1-W3 and MATCHED (pure). `expiries`: the listed expiries read for the signal;
+    `liquidity`: per expiry the captured rows' summed `day_volume` and `open_interest` (W1-W3: most day volume within
+    `week_window_days` of the target DTE, open interest breaks ties, then the nearest, then the earlier)."""
     listed = sorted({value for value in expiries if (value - session).days >= 1})
     tags: dict[date, list[str]] = {}
     if not listed:
         return tags
+    known = liquidity or {}
     tags.setdefault(listed[0], []).append("NEAR")
     for index, target in enumerate(policy_value.week_targets_dte, start=1):
-        nearest = min(listed, key=lambda value: (abs((value - session).days - target), value))
-        tags.setdefault(nearest, []).append(f"W{index}")
+        near = [value for value in listed if abs((value - session).days - target) <= policy_value.week_window_days]
+        chosen = (
+            max(near, key=lambda value: (int((known.get(value) or {}).get("day_volume", 0)),
+                                         int((known.get(value) or {}).get("open_interest", 0)),
+                                         -abs((value - session).days - target), -value.toordinal()))
+            if near
+            else min(listed, key=lambda value: (abs((value - session).days - target), value))
+        )
+        tags.setdefault(chosen, []).append(f"W{index}")
     if matched is not None and matched in listed:
         tags.setdefault(matched, []).append("MATCHED")
     return dict(sorted(tags.items()))
@@ -209,29 +320,39 @@ def _atm_iv(rows: Sequence[object], expiry: date, *, spot: float) -> float | Non
 
 def matched_horizon(rows: Sequence[object], *, session: date, spot: float, target: float,
                     policy_value: HorizonExpressionPolicy) -> dict:
-    """The MATCHED horizon (pure): reference IV, daily sigma, one-sigma time, calendar days and the expiry."""
+    """The MATCHED horizon (pure but for the calendar): reference IV, daily sigma, the one-sigma time in exchange
+    sessions (a scenario assumption), the sessions the expiry must cover, and the expiry; `status`
+    INSUFFICIENT_EXPIRY_COVERAGE (expiry None) when no listed expiry in the read covers them."""
     listed = sorted({row.expiration for row in rows if (row.expiration - session).days >= 1})
     result = {"distance_pct": round(abs(target - spot) / spot * 100.0, 3), "reference_expiry": None, "iv_ref": None,
-              "trading_days": None, "calendar_days": None, "expiry": None}
+              "trading_sessions": None, "required_sessions": None, "expiry": None, "status": None,
+              "basis": "SCENARIO_ASSUMPTION_NOT_FORECAST"}
     if not listed:
-        result["reason"] = "NO_LISTED_EXPIRY"
+        result.update(status="NO_LISTED_EXPIRY", reason="NO_LISTED_EXPIRY")
         return result
-    week_or_more = [value for value in listed if (value - session).days >= policy_value.minimum_matched_dte]
+    week_or_more = [value for value in listed if (value - session).days >= policy_value.minimum_reference_dte]
     reference = min(week_or_more or listed,
                     key=lambda value: (abs((value - session).days - policy_value.reference_iv_dte), value))
     iv = _atm_iv(rows, reference, spot=spot)
     result["reference_expiry"] = reference.isoformat()
     if iv is None:
-        result["reason"] = "REFERENCE_IV_UNAVAILABLE"
+        result.update(status="REFERENCE_IV_UNAVAILABLE", reason="REFERENCE_IV_UNAVAILABLE")
         return result
     sigma = iv / math.sqrt(252.0)
-    low, high = policy_value.horizon_trading_days
+    low, high = policy_value.horizon_trading_sessions
     trading = max(low, min(high, round((abs(target - spot) / spot / sigma) ** 2))) if sigma > 0 else high
-    calendar = math.ceil(trading * 7 / 5)
-    floor = max(policy_value.minimum_matched_dte, math.ceil(policy_value.matched_buffer * calendar))
-    expiry = next((value for value in listed if (value - session).days >= floor), listed[-1])
-    result.update(iv_ref=round(iv, 4), daily_sigma_pct=round(sigma * 100.0, 3), trading_days=int(trading),
-                  calendar_days=int(calendar), expiry=expiry.isoformat())
+    required = max(policy_value.minimum_matched_sessions, math.ceil(policy_value.matched_buffer * trading))
+    covered = [(value, sessions_to_expiry(session, value)) for value in listed]
+    expiry = next((value for value, sessions in covered if sessions >= required), None)
+    farthest, farthest_sessions = covered[-1]
+    result.update(iv_ref=round(iv, 4), daily_sigma_pct=round(sigma * 100.0, 3), trading_sessions=int(trading),
+                  required_sessions=int(required), farthest_expiry=farthest.isoformat(),
+                  farthest_sessions=int(farthest_sessions))
+    if expiry is None:
+        result.update(status="INSUFFICIENT_EXPIRY_COVERAGE", reason="INSUFFICIENT_EXPIRY_COVERAGE")
+    else:
+        result.update(status="MATCHED", expiry=expiry.isoformat(),
+                      expiry_sessions=int(dict(covered)[expiry]))
     return result
 
 
@@ -271,12 +392,16 @@ def _pl(long, short, *, call: bool, level: float, at: datetime, conservative: fl
     return round((exit_value - conservative) * policy_value.multiplier - fees, 1)
 
 
-def expiry_entry(long, short, *, tags: Sequence[str], call: bool, spot: float, target: float, stop: float,
-                 cutoff: datetime, horizon_days: int | None, policy_value: HorizonExpressionPolicy) -> dict | str:
-    """One expiry's vertical: entry, R/R and the scenario grid (pure)."""
-    from .advanced_options_os_expression_catalog import exchange_date
-    from .advanced_options_spread_legs import expiry_close
+def expression_id(session: date, signal_key: Sequence, expiry: date, long_ticker: str, short_ticker: str) -> str:
+    """Stable across restarts and windows: the session, the signal's levels and the exact legs."""
+    return canonical_sha256({"session": session.isoformat(), "signal": list(signal_key), "expiry": expiry.isoformat(),
+                             "legs": [long_ticker, short_ticker]})[:24]
 
+
+def expiry_entry(long, short, *, tags: Sequence[str], call: bool, spot: float, target: float, stop: float,
+                 cutoff: datetime, horizon_sessions: int | None, policy_value: HorizonExpressionPolicy,
+                 coverage: Mapping[str, object] | None = None, signal_key: Sequence | None = None) -> dict | str:
+    """One expiry's vertical: entry, R/R, the checkpoints and the scenario grid (pure but for the calendar)."""
     conservative = long.ask - short.bid
     mid = (long.bid + long.ask) / 2.0 - (short.bid + short.ask) / 2.0
     width = abs(short.strike - long.strike)
@@ -284,48 +409,61 @@ def expiry_entry(long, short, *, tags: Sequence[str], call: bool, spot: float, t
         return "OSHE_NON_POSITIVE_DEBIT"
     if conservative >= width:
         return "OSHE_DEBIT_NOT_BELOW_WIDTH"
-    close = expiry_close(long.expiration)
-    one_day = min(cutoff + timedelta(days=1), close)
-    horizon = min(cutoff + timedelta(days=horizon_days or 1), close)
+    session = _session_of(cutoff)
+    points = checkpoints(cutoff, long.expiration, horizon_sessions=horizon_sessions, policy_value=policy_value)
     grid: dict[str, dict[str, list[float]]] = {}
     for label, shift in (("base", 0.0), ("iv+2", policy_value.iv_shift), ("iv-2", -policy_value.iv_shift)):
-        grid[label] = {name: [_pl(long, short, call=call, level=level, at=at, conservative=conservative,
-                                  iv_shift=shift, policy_value=policy_value) for level in (target, spot, stop)]
-                       for name, at in (("1D", one_day), ("H", horizon))}
+        grid[label] = {
+            name: [_pl(long, short, call=call, level=level, at=datetime.fromisoformat(point["effective"]),
+                       conservative=conservative, iv_shift=shift, policy_value=policy_value)
+                   for level in (target, spot, stop)]
+            for name, point in points.items()}
     target_h, _flat_h, stop_h = grid["base"]["H"]
+    long_spread, short_spread = long.ask - long.bid, short.ask - short.bid
     return {
-        "tags": list(tags), "expiry": long.expiration.isoformat(), "dte": (long.expiration - exchange_date(cutoff)).days,
+        "expression_id": expression_id(session, signal_key or (), long.expiration, long.contract_ticker,
+                                       short.contract_ticker),
+        "tags": list(tags), "expiry": long.expiration.isoformat(), "dte": (long.expiration - session).days,
+        "sessions_to_expiry": sessions_to_expiry(session, long.expiration),
         "long": long.contract_ticker, "short": short.contract_ticker, "long_strike": long.strike,
         "short_strike": short.strike, "long_delta": round(float(long.delta), 3),
         "iv": [round(float(long.iv), 4), round(float(short.iv), 4)],
         "debit": round(conservative, 4), "mid": round(mid, 4), "width": round(width, 4),
         "rr_expiry": round((width - conservative) / conservative, 3),
         "rr_horizon": None if stop_h >= 0 else round(target_h / -stop_h, 3),
-        "spread_of_mid": round(((long.ask - long.bid) + (short.ask - short.bid)) / mid, 4),
-        "horizon_at": horizon.isoformat(timespec="minutes"),
+        "leg_spreads": [round(long_spread, 4), round(short_spread, 4)],
+        "spread_of_mid": round((long_spread + short_spread) / mid, 4),
+        "leg_quote_at": [None if long.quote_at is None else long.quote_at.isoformat(timespec="seconds"),
+                         None if short.quote_at is None else short.quote_at.isoformat(timespec="seconds")],
+        "usable_size": None, "size_basis": _SIZE_BASIS, "oi_basis": _OI_BASIS,
+        "coverage": dict(coverage or {}), "valuation": _VALUATION,
+        "checkpoints": points,
         "pl": grid["base"], "pl_iv_up": grid["iv+2"], "pl_iv_down": grid["iv-2"],
     }
 
 
 def evaluate_signal(signal, *, rows: Sequence[object], spot: float, cutoff: datetime,
                     policy_value: HorizonExpressionPolicy | None = None) -> dict:
-    """One OS signal's verticals by horizon (pure). `rows`: every chain row read for the signal's (name, type)."""
-    from .advanced_options_os_expression_catalog import exchange_date
-
+    """One OS signal's verticals by horizon (pure but for the calendar). `rows`: every chain row read for the signal's
+    (name, type)."""
     policy_value = policy_value or HorizonExpressionPolicy()
     direction = int(signal.direction)
     call = direction == 1
     target, stop = float(signal.target), float(signal.stop)
-    session = exchange_date(cutoff)
-    entry: dict[str, object] = {"signal_id": str(signal.signal_id), "underlyer": str(signal.underlyer).upper(),
-                                "direction": direction, "spot": round(spot, 4), "target": target, "stop": stop}
+    session = _session_of(cutoff)
+    name = str(signal.underlyer).upper()
+    key = [name, direction, round(target, 4), round(float(stop), 4)]
+    entry: dict[str, object] = {"signal_id": str(signal.signal_id), "underlyer": name, "signal_key": key,
+                                "session": session.isoformat(), "direction": direction, "spot": round(spot, 4),
+                                "target": target, "stop": stop}
     fresh = list(_fresh(rows, cutoff=cutoff).values())
     side = [row for row in fresh if row.call_put == ("C" if call else "P")]
     matched = matched_horizon(side, session=session, spot=spot, target=target, policy_value=policy_value)
     entry["matched"] = matched
     matched_expiry = None if not matched.get("expiry") else date.fromisoformat(matched["expiry"])
+    liquidity = expiry_liquidity(side)
     expiries = horizon_expiries([row.expiration for row in side], session=session, matched=matched_expiry,
-                                policy_value=policy_value)
+                                policy_value=policy_value, liquidity=liquidity)
     if not expiries:
         entry["reason"] = "OSHE_NO_LISTED_EXPIRY"
         return entry
@@ -336,8 +474,15 @@ def evaluate_signal(signal, *, rows: Sequence[object], spot: float, cutoff: date
         if isinstance(legs, str):
             rejected["/".join(tags)] = legs
             continue
+        item = liquidity.get(expiry) or {}
+        coverage = {"rows": item.get("rows", 0), "day_volume": item.get("day_volume", 0),
+                    "open_interest": item.get("open_interest", 0),
+                    "first_observed": None if item.get("first") is None else item["first"].isoformat(timespec="seconds"),
+                    "last_observed": None if item.get("last") is None else item["last"].isoformat(timespec="seconds"),
+                    "selection_basis": "DAY_VOLUME_THEN_OI" if any(tag.startswith("W") for tag in tags) else None}
         priced = expiry_entry(*legs, tags=tags, call=call, spot=spot, target=target, stop=stop, cutoff=cutoff,
-                              horizon_days=matched.get("calendar_days"), policy_value=policy_value)
+                              horizon_sessions=matched.get("trading_sessions"), policy_value=policy_value,
+                              coverage=coverage, signal_key=key)
         if isinstance(priced, str):
             rejected["/".join(tags)] = priced
             continue

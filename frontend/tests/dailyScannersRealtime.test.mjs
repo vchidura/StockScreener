@@ -72,6 +72,26 @@ function compiler(source, filename, overrides = {}) {
   return module.exports
 }
 
+test('the rail opens on Market Board with no section heading and ends Options with Options Research', () => {
+  // Nov 25 (user): "Dashboard" renamed Market Board, the "Console" heading dropped; "Options Overview" renamed Options
+  // Research and moved last under Options (its address stays /options/overview).
+  const layout = compiler(read('../src/layout/navigation.ts'), path.join(root, 'layout', 'navigation.ts'), {
+    '../auth/accountState': { ACCOUNT_UNAVAILABLE_REASON: 'Unavailable' },
+  })
+  assert.equal(layout.NAV_GROUPS[0].label, '')
+  assert.equal(layout.NAV_GROUPS[0].collapsible, false)
+  assert.deepEqual(layout.NAV_GROUPS[0].items.map(item => [item.to, item.label]), [['/', 'Market Board']])
+  assert.deepEqual(layout.breadcrumbFor('/'), ['Market Board'])
+  const options = layout.NAV_GROUPS.find(group => group.id === 'options')
+  assert.deepEqual(options.items.map(item => [item.to, item.label]), [
+    ['/options/activity', 'Option Activity'], ['/options/flow', 'Options Flow'], ['/options/screener', 'Options Screener'],
+    ['/options/alerts', 'Options Alerts'], ['/options/overview', 'Options Research'],
+  ])
+  assert.deepEqual(layout.breadcrumbFor('/options/overview'), ['Options', 'Options Research'])
+  assert.deepEqual(layout.breadcrumbFor('/options/alerts'), ['Options', 'Options Alerts'])
+  assert.deepEqual(layout.breadcrumbFor('/market-conditions'), ['Market', 'Market Conditions'])
+})
+
 test('Strategy Overview is discoverable and shares exact pins with strategies and research, not the ticker workspace', () => {
   globalThis.__dailyEnvironment = { VITE_REALTIME_ONLY: 'true', VITE_REALTIME_COHORT_ID: 'exact-cohort' }
   const navigation = compiler(read('../src/pages/publicationNavigation.ts'), path.join(root, 'pages', 'publicationNavigation.ts'))

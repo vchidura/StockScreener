@@ -57,10 +57,9 @@ from realtime.preflight import DetectorFamily
 import rv_a_parity_scenarios as scenarios
 from rv_a_parity_scenarios import CUTOFF, FLOOR, LADDER, SCENARIOS, put, signal
 
-# HEAD (38c890f) output of rv_a_parity_scenarios (RV-A keys stripped): computed on the unmodified tree, Nov 19.
-HEAD_PARITY_SHA256 = "c1409f4f8183e3367120f225b6cef526033157869bd2feeee584b806628ab01f"
 # Existing policy hashes (unchanged by RV-A) and RV-A's own.
-OS_V2_POLICY_SHA256 = "00cd2392eba84adbefb9b1e9ef5a348ba1576c1582d9cef21544e305f1e51d4b"
+# With the OS zero-DTE gate, permanent ON since r189 (the gate-off hash was 00cd2392...).
+OS_V2_POLICY_SHA256 = "32a148310e109caac74d71163a87b8b58fcdaac36345e8044aae87a01d260b33"
 FLOW20_SHA256 = "db25ec3e43fd6062170d9b2ace9c0701aeb6e3e71462bfaf4073af70261858d0"
 AGGRESSOR_V1_SHA256 = "df625f648b7ec9d4761cf834d160a9a4367ddc6aeaca21f1074dd0459d866fbb"
 AGGRESSOR_V2_SHA256 = "a1867d1061111e0ed2e93031b72d37c346d12291f3aa53fd9083e0963587dc39"
@@ -114,27 +113,17 @@ BEARISH = Flow20Tally(Decimal(20000), Decimal(400000), Decimal(600000), 12)
 
 # --- switch, hashes ------------------------------------------------------------------------------------------------------
 
-def test_refill_switch_values_and_loud_failure():
-    assert os_refill_mode({}) is OSRefillMode.OFF
-    assert os_refill_mode({OS_REFILL_SETTING: "  "}) is OSRefillMode.OFF
-    assert os_refill_mode({OS_REFILL_SETTING: " record "}) is OSRefillMode.RECORD
-    assert os_refill_mode({OS_REFILL_SETTING: "On"}) is OSRefillMode.ON
-    for bad in ("YES", "1", "RECORDED", "SHADOW", "TRUE"):
-        with pytest.raises(ValueError, match=OS_REFILL_SETTING):
-            os_refill_mode({OS_REFILL_SETTING: bad})
-
-
-def test_window_service_refuses_to_start_with_an_invalid_refill_value(monkeypatch):
+def test_the_refill_is_permanently_on_whatever_the_old_key_says(monkeypatch):
+    # Permanent since r189 (was REALTIME_V3_OS_REFILL=ON on the window): the key is ignored and never raises.
+    for value in (None, "  ", "OFF", " record ", "On", "SHADOW"):
+        assert os_refill_mode({} if value is None else {OS_REFILL_SETTING: value}) is OSRefillMode.ON
     from scripts import run_advanced_options_v3_production as cli
 
     def no_database():
         raise AssertionError("PROVIDER_REACHED")
 
     monkeypatch.setattr(cli, "_provider", no_database)
-    monkeypatch.setenv(OS_REFILL_SETTING, "MAYBE")
-    with pytest.raises(ValueError, match=OS_REFILL_SETTING):
-        cli._docker_service_main(["--docker-service-kind", "WINDOW", "--continuous"])
-    monkeypatch.setenv(OS_REFILL_SETTING, "RECORD")
+    monkeypatch.setenv(OS_REFILL_SETTING, "MAYBE")  # never stops the window service any more
     with pytest.raises(AssertionError, match="PROVIDER_REACHED"):
         cli._docker_service_main(["--docker-service-kind", "WINDOW", "--continuous"])
 
@@ -150,22 +139,6 @@ def test_existing_hashes_unchanged_and_rv_a_hashes_pinned():
 
 
 # --- OFF parity -----------------------------------------------------------------------------------------------------------
-
-def test_off_is_head_byte_for_byte():
-    """The fixed scenarios (every OS case x flow x RATIO/FLOW20, plus the AL7 documents) give HEAD's output once the
-    record-only keys RV-A adds are stripped; the packageable calls (in order) are part of it."""
-    os_out, o1_out = scenarios.os_outputs(), scenarios.o1_outputs()
-    assert scenarios.digest(scenarios.strip_new(os_out, o1_out)) == HEAD_PARITY_SHA256
-    explicit = scenarios.os_outputs(refill=OSRefillMode.OFF)
-    assert scenarios.canonical(explicit) == scenarios.canonical(os_out)
-    for key, value in os_out.items():
-        if key.endswith(":lines"):
-            assert all("refill" not in line for line in value)
-        elif key.endswith(":window"):
-            assert "refill" not in value
-        else:
-            assert len(value["calls"]) <= 2  # today's checks only: the confirmed and the alternative contract
-
 
 def test_record_keeps_todays_outcome_for_every_scenario():
     off = scenarios.os_outputs()
@@ -313,29 +286,10 @@ def _applier(monkeypatch):
     return apply, sig, lanes, strong, usable
 
 
-def test_loader_record_keeps_lanes_and_identities_and_records_the_refill(monkeypatch):
-    apply, _sig, lanes, strong, usable = _applier(monkeypatch)
-    (os1_off, id_off), _ = apply(OSParticipationMode.RECORD)
-    (os1, identity), (os2, _) = apply(OSParticipationMode.RECORD, "RECORD")
-    assert os1 == lanes[DetectorFamily.OS1][0] == os1_off and identity == id_off == ("os1-identity",)
-    assert os1.record.refill_mode is OSRefillMode.RECORD and os2.record.refill_mode is OSRefillMode.RECORD
-    assert os1_off.record.refill_mode is OSRefillMode.OFF and os1_off.record.outcomes[0].refill is None
-    (outcome,) = os1.record.outcomes
-    assert (outcome.confirmed_contract, outcome.packageable) == (strong, False)  # today's outcome
-    assert (outcome.refill["expression"]["contract"], outcome.refill["expression"]["rank"]) == (usable, 2)
-    assert os1_off.record.outcomes[0].confirmed_contract == strong
-    with pytest.raises(ValueError, match=OS_REFILL_SETTING):
-        apply(OSParticipationMode.RECORD, "SOMETIMES")
-
-
 def test_loader_on_packages_the_expression_and_names_the_refill_in_the_identity(monkeypatch):
     apply, sig, _lanes, strong, usable = _applier(monkeypatch)
-    (os1_today, id_today), _ = apply(OSParticipationMode.ON)
-    (today,) = os1_today.invocations
-    assert today.outcome.confirmed_contract == strong and today.package is None  # today: confirmed, no package
-    (os1_rec, id_rec), _ = apply(OSParticipationMode.ON, "RECORD")
-    assert id_rec == id_today and os1_rec.invocations == os1_today.invocations
-    (os1, identity), _ = apply(OSParticipationMode.ON, "ON")
+    (os1, identity), _ = apply(OSParticipationMode.ON)  # the refill is permanent since r189: no key needed
+    assert apply(OSParticipationMode.ON, "OFF")[0] == (os1, identity)  # the old key changes nothing
     (v2,) = os1.invocations
     assert isinstance(v2, AdvancedOSParticipationInvocation)
     assert v2.event_id == os_participation_event_id("OS1", str(sig.signal_id), usable)
@@ -345,8 +299,6 @@ def test_loader_on_packages_the_expression_and_names_the_refill_in_the_identity(
     assert evaluation.selection_status == "SELECTED"
     assert evaluation.payload["decision"]["contract"] == usable
     assert evaluation.payload["decision"]["refill"]["expression"]["rank"] == 2
-    plain = adapters._os_participation_evaluation(DetectorFamily.OS1, today, CUTOFF)
-    assert "refill" not in plain.payload["decision"]
 
 
 # --- flow20 strict --------------------------------------------------------------------------------------------------------
@@ -458,10 +410,11 @@ def test_coverage_through_the_loader_and_executor_record_changes_nothing(monkeyp
     assert record == off
     lines = _all_lines(capsys)
     events = [json.loads(doc) for event, doc in lines if event == "O1_AGGRESSOR_RECORD"]
-    assert len(events) == 5 and all(e["coverage"]["recent"] is not None for e in events)
+    # 3 of the 5 fixture events: since r189 the O1 liquidity floor and 0DTE gate (permanent ON) take the other two.
+    assert len(events) == 3 and all(e["coverage"]["recent"] is not None for e in events)
     late = next(e for e in events if e["event_id"] == str(CALL_LATE))
     assert (late["aggressor_class"], late["coverage"]["coverage_verdict"]) == ("BOUGHT", "BOUGHT")
     assert late["coverage"]["recent"]["coverage_verdict"] == "BOUGHT"
     window = json.loads(next(doc for event, doc in lines if event == "O1_AGGRESSOR_WINDOW"))
     assert window["coverage"]["policy_sha256"] == O1_AGGRESSOR_COVERAGE_POLICY_SHA256
-    assert sum(window["coverage"]["by_verdict"].values()) == window["detected"] == 5
+    assert sum(window["coverage"]["by_verdict"].values()) == window["detected"] == 3

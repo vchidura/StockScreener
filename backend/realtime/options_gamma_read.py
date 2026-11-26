@@ -6,27 +6,20 @@ Nov 12): `build_gamma_profile` (per-strike gamma notional, flip spot, regime at 
 `detect_oi_wall_clusters`. Open interest is the provider's prior-settlement figure; IV is ours (`local_iv`), else the
 provider's. Which side of open interest dealers hold is not observable: the dealer convention is a stated hypothesis
 (DEALER_LONG_CALLS_SHORT_PUTS) and only the sign of net gamma depends on it; walls and OI concentration do not.
-Research observation only; behind `REALTIME_V2_OPTIONS_GAMMA_READ` on the API (off by default: the route answers 404)."""
+Research observation only; served by the API. Permanent since r189 (Nov 26 2026); was REALTIME_V2_OPTIONS_GAMMA_READ=ON."""
 from __future__ import annotations
 
-import os
 import threading
 from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Mapping
 
-OPTIONS_GAMMA_READ_SWITCH = "REALTIME_V2_OPTIONS_GAMMA_READ"
 GAMMA_READ_CONTRACT = "options-gamma-read-v1"
 _CACHE_SIZE = 32
 _CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 _YEAR_SECONDS = 365.25 * 86400
-
-
-def options_gamma_read_enabled(environment=None) -> bool:
-    value = (os.environ if environment is None else environment).get(OPTIONS_GAMMA_READ_SWITCH, "OFF")
-    return str(value).strip().upper() == "ON"
 
 
 def _num(value) -> str:

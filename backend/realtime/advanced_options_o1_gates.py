@@ -178,8 +178,9 @@ def _mode(environ: Mapping[str, str] | None, key: str) -> O1GateMode:
 
 
 def o1_zero_dte_mode(environ: Mapping[str, str] | None = None) -> O1GateMode:
-    """`REALTIME_V3_O1_ZERO_DTE`; unset or blank is OFF. Anything but OFF, RECORD or ON raises (never silently OFF)."""
-    return _mode(environ, O1_ZERO_DTE_SETTING)
+    """Permanent since r189 (Nov 26 2026): was REALTIME_V3_O1_ZERO_DTE=ON
+    on the Options window, live since Nov 17; the key is ignored."""
+    return O1GateMode.ON
 
 
 def o1_aggressor_side_mode(environ: Mapping[str, str] | None = None) -> O1GateMode:

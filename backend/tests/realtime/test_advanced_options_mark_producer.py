@@ -252,8 +252,10 @@ def test_mark_producer_retries_serialization_rollback(monkeypatch):
     )
     monkeypatch.setattr(producer, "_assemble", lambda _unit: preflight)
 
+    # The window input snapshot is permanent since r189: the failed read-only snapshot is retried once (one wait),
+    # then the snapshot read and the short write each open their own transaction.
     assert producer.produce() == ()
-    assert provider.attempts == 2
+    assert provider.attempts == 3
     assert waits == [0.01]
 
 

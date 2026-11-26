@@ -572,13 +572,13 @@ export default function OptionsOverviewPage() {
 
   usePublishPageContext({
     eyebrow: 'Dealer positioning · research observation',
-    title: 'Options Overview',
+    title: 'Options Research',
     detail: 'Gamma and delta exposure by strike and expiry from the stored option chain, under a stated dealer convention.',
     session: '5m',
   })
 
   const controls = (
-    <section className="ov-command" aria-label="Options Overview controls">
+    <section className="ov-command" aria-label="Options Research controls">
       <label className="ov-control ov-control--select"><span>Underlying</span>
         <select value={underlyer} onChange={event => setParam('underlyer', event.target.value)}>
           {(underlyers.includes(underlyer) ? underlyers : [underlyer, ...underlyers]).map(name => <option key={name} value={name}>{name}</option>)}
@@ -597,7 +597,7 @@ export default function OptionsOverviewPage() {
   )
 
   if (exposure.isLoading) return <div className="options-flow-page">{controls}<div className="flow-state"><Database size={20} /><div><strong>Loading exposure</strong><span>Reading the latest stored chain capture for {underlyer}.</span></div></div></div>
-  if (exposure.isError && !data) return <div className="options-flow-page">{controls}<div className="flow-state flow-state--warning"><AlertTriangle size={20} /><div><strong>Options Overview unavailable</strong><span>{readError(exposure.error)}</span></div></div></div>
+  if (exposure.isError && !data) return <div className="options-flow-page">{controls}<div className="flow-state flow-state--warning"><AlertTriangle size={20} /><div><strong>Options Research unavailable</strong><span>{readError(exposure.error)}</span></div></div></div>
   if (!data) return null
   if (!data.available) {
     const text = unavailableText(data.reason, data.underlyer, data.scope, closeLabel)

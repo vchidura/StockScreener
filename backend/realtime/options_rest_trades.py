@@ -54,6 +54,29 @@ Activity (`rt.option_contract_activity`, one row per batch and candidate)
 - A batch's aggregates use only executions first seen at or before that batch, so a batch can be rebuilt exactly. A
   late arrival shows up in the next batch's row (a later revision); the earlier row is not changed.
 
+Cancellations (G106 RB3c, `REALTIME_V3_OPTIONS_REST_CANCEL_NETTING`)
+- A cancel (treatment CANCELED: 201 Canceled, 203 Last and Canceled, ... per the pinned semantics) is an execution of
+  its own and was never aggregated, but the print it cancels was. Netting reverses each cancel against the latest
+  earlier eligible INCLUDED execution of the same contract, exchange, price and size that no earlier cancel took (one
+  to one, cancels in (SIP timestamp, sequence number) order). The reversed print leaves the windows, the provisional
+  tail and the newest-trade time, which is then the newest SURVIVING eligible print.
+- The provider sends no reference to the execution a cancel cancels: matching by those fields is a heuristic, never a
+  claimed identity. Every cancel in the batch's window or tail is reported as MATCHED (one candidate), AMBIGUOUS (more
+  than one unmatched earlier candidate: the latest is reversed), DUPLICATE (no unmatched candidate left, an earlier
+  cancel took one), UNMATCHED (no earlier candidate known) or UNUSABLE (conflicting bodies or a correction code): counts
+  and a capped example list on the `OPTIONS_REST_TRADES_RECORD` line (`cancel_netting`).
+- Knowledge boundary: only executions first seen at or before the batch take part, the cancel and its original alike.
+  The original is searched in the whole session (it may come from an earlier batch or lie before the window). A cancel
+  first seen in a later batch corrects that later batch's rows (a later revision); a stored row is never changed, so a
+  window that pinned an earlier batch reads, and replays, exactly what it read. Rebuilding a batch from its sequence
+  gives the same values. No schema change: everything is computed from the stored executions.
+| OFF (default, unset, blank) | today's aggregation byte for byte: no extra query, no new field anywhere |
+| RECORD | the matching runs and is reported on the line and in the batch detail; the activity rows are unchanged |
+| ON | the matched originals are removed from the rows, which carry feature revision `contract-activity-v3` and, per
+       contract with a cancel in scope, `detail.cancel_netting`. A failed matching query (rolled back to a savepoint)
+       leaves that batch's rows un-netted with revision `contract-activity-v2` and the reason on the line |
+Anything else stops the scheduler at start.
+
 Restart: the session's batch sequence, every contract's covered interval, settled time and rejected intervals are
 read back from the committed activity rows, so a restarted scheduler continues with incremental fetches.
 
@@ -67,8 +90,9 @@ Readers never choose batches by time alone: the window role stores the batch ids
            for a decision. The line carries shadow gate counts (what the participation and activity gates of O1, OS
            and O3 would see on these rows); they are estimates for the RECORD review, not lane results |
 ON runs the same pass; the value says a window-role lane reads the activity rows for decisions
-(`REALTIME_V3_OS_ACTIVITY_INPUT`). `REALTIME_V3_OPTIONS_REST_TRADES_SESSION_REQUEST_CEILING` (default 30,000; 1,000-40,000) bounds the
-session's requests. The pass never fails the window or the cycle; it ends within `pass_seconds` of its start
+(`REALTIME_V3_OS_ACTIVITY_INPUT`). `REALTIME_V3_OPTIONS_REST_TRADES_SESSION_REQUEST_CEILING` (default 100,000; 1,000-500,000;
+was 30,000 / 40,000 before Nov 26 2026, when the user confirmed the data package sets no API request limit) bounds the
+session's requests. What bounds a pass is time and `max_first_page_requests`, not this ceiling. The pass never fails the window or the cycle; it ends within `pass_seconds` of its start
 (fetching stops at `fetch_seconds`, the closing transaction's statement timeout is what is left).
 """
 from __future__ import annotations
@@ -80,11 +104,11 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
-from typing import Callable, Collection, Mapping, Sequence
+from typing import Callable, Collection, Iterable, Mapping, Sequence
 from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
 
@@ -107,9 +131,9 @@ REST_TRADES_SETTING_EVENT = "OPTIONS_REST_TRADES_SETTING"
 REST_TRADES_RECORD_EVENT = "OPTIONS_REST_TRADES_RECORD"
 REST_TRADES_FAILED_EVENT = "OPTIONS_REST_TRADES_RECORD_FAILED"
 SESSION_REQUEST_CEILING_ENV = "REALTIME_V3_OPTIONS_REST_TRADES_SESSION_REQUEST_CEILING"
-SESSION_REQUEST_CEILING = 30_000
+SESSION_REQUEST_CEILING = 100_000  # Nov 26 2026: was 30,000 (Nov 25 used 25,934); no provider limit behind it
 MINIMUM_SESSION_REQUEST_CEILING = 1_000
-MAXIMUM_SESSION_REQUEST_CEILING = 40_000
+MAXIMUM_SESSION_REQUEST_CEILING = 500_000  # was 40,000
 VERSION = "options-rest-trades-record-v2"
 FEATURE_REVISION = "contract-activity-v2"
 BASE_URL = "https://api.massive.com"
@@ -187,6 +211,36 @@ _SHADOW = POLICY["shadow"]
 _SETTLE = timedelta(seconds=int(POLICY["settle_seconds"]))
 _OVERLAP = timedelta(seconds=int(POLICY["overlap_seconds"]))
 
+# G106 RB3c: its own policy and hash, so OFF leaves POLICY, POLICY_SHA256 and every request hash exactly as before.
+CANCEL_NETTING_SETTING = "REALTIME_V3_OPTIONS_REST_CANCEL_NETTING"
+CANCEL_NETTING_VERSION = "rest-cancel-netting-v1"
+FEATURE_REVISION_NETTED = "contract-activity-v3"
+CANCEL_EXAMPLES = 10
+MATCHED, AMBIGUOUS, DUPLICATE, UNMATCHED, UNUSABLE = "MATCHED", "AMBIGUOUS", "DUPLICATE", "UNMATCHED", "UNUSABLE"
+CANCEL_OUTCOMES = (MATCHED, AMBIGUOUS, DUPLICATE, UNMATCHED, UNUSABLE)
+ROLE_CANCEL, ROLE_ORIGINAL, ROLE_UNUSABLE = "CANCEL", "ORIGINAL", "CANCEL_UNUSABLE"
+CANCEL_NETTING_POLICY: dict[str, object] = {
+    "version": CANCEL_NETTING_VERSION,
+    "feature_revision": FEATURE_REVISION_NETTED,
+    "cancel": "an identity with one body, correction 0 and treatment CANCELED (pinned condition semantics)",
+    "candidate": "an eligible execution (one body, correction 0, treatment INCLUDED) of the same contract, exchange, "
+                 "price and size, earlier in (sip timestamp, sequence number) order",
+    "match": "cancels in (sip timestamp, sequence number) order; each takes the latest candidate not yet taken",
+    "identity": "heuristic: the provider sends no reference to the canceled execution",
+    "outcomes": {
+        MATCHED: "one candidate: reversed",
+        AMBIGUOUS: "more than one candidate: the latest is reversed, the cancel is reported",
+        DUPLICATE: "no candidate left, an earlier cancel took one: nothing reversed",
+        UNMATCHED: "no candidate known by the batch: nothing reversed",
+        UNUSABLE: "the cancel's identity has conflicting bodies or a correction code: nothing reversed",
+    },
+    "knowledge": "only executions first seen at or before the batch (first_batch_sequence); a later-known cancel "
+                 "corrects a later batch's rows, a stored row is never changed",
+    "scope": "cancels in the batch's 30-minute window or provisional tail; candidates searched in the whole session",
+    "effect": "a reversed original leaves the windows, the provisional tail and the newest-trade time",
+}
+CANCEL_NETTING_POLICY_SHA256 = canonical_sha256(CANCEL_NETTING_POLICY)
+
 
 # ---- the switches -----------------------------------------------------------------------------------------------------
 
@@ -221,6 +275,30 @@ def rest_trades_mode(environ: Mapping[str, str] | None = None) -> RestTradesMode
     return mode
 
 
+class CancelNettingMode(str, Enum):
+    OFF = "OFF"
+    RECORD = "RECORD"
+    ON = "ON"
+
+
+def parse_cancel_netting_mode(raw: object) -> CancelNettingMode:
+    if isinstance(raw, CancelNettingMode):
+        return raw
+    if raw is not None and not isinstance(raw, str):
+        raise ValueError(f"{CANCEL_NETTING_SETTING} must be OFF, RECORD or ON, not {raw!r}")
+    value = (raw or "").strip().upper() or CancelNettingMode.OFF.value
+    try:
+        return CancelNettingMode(value)
+    except ValueError:
+        raise ValueError(f"{CANCEL_NETTING_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+
+
+def cancel_netting_mode(environ: Mapping[str, str] | None = None) -> CancelNettingMode:
+    """`REALTIME_V3_OPTIONS_REST_CANCEL_NETTING`; unset or blank is OFF, anything but OFF, RECORD or ON raises (the
+    scheduler validates it at start). It has no effect while the REST trade pass is OFF."""
+    return parse_cancel_netting_mode((os.environ if environ is None else environ).get(CANCEL_NETTING_SETTING))
+
+
 def session_request_ceiling(environ: Mapping[str, str] | None = None) -> int:
     raw = (os.environ if environ is None else environ).get(SESSION_REQUEST_CEILING_ENV)
     text = str(raw or "").strip()
@@ -234,6 +312,41 @@ def session_request_ceiling(environ: Mapping[str, str] | None = None) -> int:
             f"[{MINIMUM_SESSION_REQUEST_CEILING}, {MAXIMUM_SESSION_REQUEST_CEILING}], not {raw!r}"
         )
     return int(text)
+
+
+# Nov 26 2026 (user: raise the per-window cap once it is shown to fit the window timing): the pass's first-page cap
+# as a scheduler setting. Unset / blank = the policy's own numbers (340 first pages of 400 per window): the policy, its
+# sha256 and every line byte for byte as before. A whole number N in [MINIMUM, MAXIMUM] = N first pages and N + the
+# policy's following-page reserve (60) per window; the effective policy and its sha256 then appear on every line and in
+# every request identity. Anything else stops the scheduler at start. The pass's time limits (`fetch_seconds`,
+# `pass_seconds`) are NOT changed: a pass that cannot reach N first pages in time carries the rest forward, as today.
+FIRST_PAGE_CAP_ENV = "REALTIME_V3_OPTIONS_REST_TRADES_FIRST_PAGE_CAP"
+MINIMUM_FIRST_PAGE_CAP = 50
+MAXIMUM_FIRST_PAGE_CAP = 2_000
+
+
+def first_page_cap(environ: Mapping[str, str] | None = None) -> int | None:
+    """The `REALTIME_V3_OPTIONS_REST_TRADES_FIRST_PAGE_CAP` override, or None (the policy's own cap)."""
+    raw = (os.environ if environ is None else environ).get(FIRST_PAGE_CAP_ENV)
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if not (text.isascii() and text.isdigit()) or not (MINIMUM_FIRST_PAGE_CAP <= int(text) <= MAXIMUM_FIRST_PAGE_CAP):
+        raise ValueError(
+            f"{FIRST_PAGE_CAP_ENV} must be a whole number of requests in "
+            f"[{MINIMUM_FIRST_PAGE_CAP}, {MAXIMUM_FIRST_PAGE_CAP}], not {raw!r}"
+        )
+    return int(text)
+
+
+def pass_policy(environ: Mapping[str, str] | None = None) -> tuple[Mapping[str, object], str]:
+    """(the pass's effective policy, its sha256): the pinned POLICY unless the first-page cap is overridden."""
+    cap = first_page_cap(environ)
+    if cap is None:
+        return POLICY, POLICY_SHA256
+    reserve = int(POLICY["max_requests_per_window"]) - int(POLICY["max_first_page_requests"])
+    effective = {**POLICY, "max_first_page_requests": cap, "max_requests_per_window": cap + reserve}
+    return effective, canonical_sha256(effective)
 
 
 def rest_trades_budget(*, session_date: date, authorization_reference: str, authorized_until: datetime,
@@ -767,6 +880,58 @@ AGGREGATE_FIELDS = tuple(
     name for seconds in _WINDOWS for name in (f"volume_{seconds}", f"trades_{seconds}", f"premium_{seconds}")
 ) + ("latest_ns", "tail_volume", "tail_trades", "tail_premium", "tail_latest_ns", "conflicts", "corrections",
      "not_included")
+
+# G106 RB3c. The same aggregation with the reversed originals (%(r_*)s, one entry per identity) no longer eligible:
+# they leave every window, the tail and both newest-trade times. Used only when netting is ON and reversed something;
+# otherwise AGGREGATE_SQL runs unchanged.
+_ELIGIBLE = "), marked AS (SELECT *,(bodies=1 AND regular AND included) AS eligible,"
+_ELIGIBLE_NETTED = (
+    "), netted AS (SELECT * FROM unnest(%(r_tickers)s::text[],%(r_sips)s::bigint[],%(r_sequences)s::bigint[],"
+    "%(r_exchanges)s::integer[]) AS item(contract_ticker,sip_timestamp_ns,sequence_number,exchange)"
+    "), marked AS (SELECT identity.*,(bodies=1 AND regular AND included AND NOT EXISTS (SELECT 1 FROM netted "
+    "WHERE netted.contract_ticker=identity.contract_ticker AND netted.sip_timestamp_ns=identity.sip_timestamp_ns "
+    "AND netted.sequence_number=identity.sequence_number AND netted.exchange=identity.exchange)) AS eligible,"
+)
+if AGGREGATE_SQL.count(_ELIGIBLE) != 1:  # pragma: no cover - a guard against an edit of AGGREGATE_SQL
+    raise RuntimeError("AGGREGATE_SQL changed: the netted aggregation must be derived again")
+AGGREGATE_NETTED_SQL = AGGREGATE_SQL.replace(_ELIGIBLE, _ELIGIBLE_NETTED)
+# The (contract, exchange, price, size) groups with a cancel in the batch's window or tail, known by the batch. Cheap:
+# the same index range the aggregation reads; most batches find none and stop here.
+CANCEL_SCOPE_SQL = (
+    "SELECT DISTINCT contract_ticker,exchange,price,size FROM rt.option_rest_trades "
+    "WHERE session_date=%(session)s AND contract_ticker=ANY(%(tickers)s) AND first_batch_sequence<=%(sequence)s "
+    "AND sip_timestamp_ns>=%(from_ns)s AND sip_timestamp_ns<%(to_ns)s AND treatment='CANCELED' "
+    "ORDER BY contract_ticker,exchange,price,size"
+)
+# Every cancel and every eligible execution of those groups in the whole session (before the batch's fetch end), known
+# by the batch, for the contracts that have a cancel only. An identity is grouped over all its bodies (a body that
+# differs in price or size still makes it a conflict); a cancel whose identity is not usable comes back as such.
+NETTING_SQL = (
+    "WITH scoped AS (SELECT * FROM unnest(%(g_tickers)s::text[],%(g_exchanges)s::integer[],%(g_prices)s::numeric[],"
+    "%(g_sizes)s::integer[]) AS item(contract_ticker,exchange,price,size)"
+    "), keyed AS (SELECT DISTINCT trade.contract_ticker,trade.sip_timestamp_ns,trade.sequence_number,trade.exchange "
+    "FROM rt.option_rest_trades AS trade JOIN scoped ON scoped.contract_ticker=trade.contract_ticker "
+    "AND scoped.exchange=trade.exchange AND scoped.price=trade.price AND scoped.size=trade.size "
+    "WHERE trade.session_date=%(session)s AND trade.contract_ticker=ANY(%(cancel_tickers)s) "
+    "AND trade.first_batch_sequence<=%(sequence)s AND trade.sip_timestamp_ns<%(to_ns)s"
+    "), identity AS (SELECT trade.contract_ticker,trade.sip_timestamp_ns,trade.sequence_number,trade.exchange,"
+    "count(*) AS bodies,bool_and(trade.correction=0) AS regular,bool_and(trade.treatment='INCLUDED') AS included,"
+    "bool_and(trade.treatment='CANCELED') AS canceled,bool_or(trade.treatment='CANCELED') AS any_canceled,"
+    "max(trade.price) AS price,max(trade.size) AS size,min(trade.first_batch_sequence) AS first_batch_sequence "
+    "FROM rt.option_rest_trades AS trade JOIN keyed ON keyed.contract_ticker=trade.contract_ticker "
+    "AND keyed.sip_timestamp_ns=trade.sip_timestamp_ns AND keyed.sequence_number=trade.sequence_number "
+    "AND keyed.exchange=trade.exchange "
+    "WHERE trade.session_date=%(session)s AND trade.contract_ticker=ANY(%(cancel_tickers)s) "
+    "AND trade.first_batch_sequence<=%(sequence)s "
+    "GROUP BY trade.contract_ticker,trade.sip_timestamp_ns,trade.sequence_number,trade.exchange"
+    ") SELECT contract_ticker,sip_timestamp_ns,sequence_number,exchange,price,size,first_batch_sequence,"
+    "CASE WHEN bodies=1 AND regular AND canceled THEN 'CANCEL' WHEN bodies=1 AND regular AND included THEN 'ORIGINAL' "
+    "ELSE 'CANCEL_UNUSABLE' END AS role FROM identity "
+    "WHERE (bodies=1 AND regular AND (included OR canceled)) OR any_canceled "
+    "ORDER BY contract_ticker,exchange,price,size,sip_timestamp_ns,sequence_number"
+)
+NETTING_FIELDS = ("contract_ticker", "sip_timestamp_ns", "sequence_number", "exchange", "price", "size",
+                  "first_batch_sequence", "role")
 ACTIVITY_COLUMNS = (
     "batch_id", "contract_ticker", "session_date", "batch_sequence", "underlying", "contract_type",
     "expiration_date", "strike_price", "sources", "capabilities", "coverage_state", "covered_from", "covered_to",
@@ -809,9 +974,12 @@ def insert_trades_cursor(cursor, trades: Sequence[RestTrade], *, session_date: d
 
 
 def aggregate_cursor(cursor, *, session_date: date, tickers: Sequence[str], batch_sequence: int,
-                     fetch_to: datetime, window_end: datetime | None = None) -> dict[str, dict]:
+                     fetch_to: datetime, window_end: datetime | None = None,
+                     reversed_identities: Collection[tuple[str, int, int, int]] = ()) -> dict[str, dict]:
     """Per contract the all-trade aggregates of the executions first seen at or before `batch_sequence`: the windows
-    end at `window_end` (default `fetch_to`), the executions from there to `fetch_to` are the provisional tail."""
+    end at `window_end` (default `fetch_to`), the executions from there to `fetch_to` are the provisional tail.
+    `reversed_identities` (RB3c ON): (contract, sip ns, sequence, exchange) of canceled originals, not aggregated.
+    Without any, the statement and its parameters are exactly today's."""
     if not tickers:
         return {}
     to_ns = _ns(fetch_to)
@@ -819,12 +987,223 @@ def aggregate_cursor(cursor, *, session_date: date, tickers: Sequence[str], batc
     parameters = {"session": session_date, "tickers": list(tickers), "sequence": batch_sequence,
                   "from_ns": end_ns - max(_WINDOWS) * 1_000_000_000, "to_ns": to_ns, "end_ns": end_ns,
                   **{f"w{seconds}": end_ns - seconds * 1_000_000_000 for seconds in _WINDOWS}}
-    cursor.execute(AGGREGATE_SQL, parameters)
+    if reversed_identities:
+        ordered = sorted(set(reversed_identities))
+        parameters.update(r_tickers=[item[0] for item in ordered], r_sips=[int(item[1]) for item in ordered],
+                          r_sequences=[int(item[2]) for item in ordered],
+                          r_exchanges=[int(item[3]) for item in ordered])
+        cursor.execute(AGGREGATE_NETTED_SQL, parameters)
+    else:
+        cursor.execute(AGGREGATE_SQL, parameters)
     found = {}
     for row in cursor.fetchall():
         values = dict(row) if isinstance(row, Mapping) else dict(zip(("contract_ticker",) + AGGREGATE_FIELDS, row))
         found[str(values["contract_ticker"])] = values
     return found
+
+
+# ---- cancellations (RB3c) ---------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True, slots=True)
+class NettingTrade:
+    """One identity of a netting group: a CANCEL, an eligible ORIGINAL candidate, or a CANCEL_UNUSABLE."""
+    contract_ticker: str
+    sip_timestamp_ns: int
+    sequence_number: int
+    exchange: int
+    price: Decimal
+    size: int
+    first_batch_sequence: int
+    role: str
+
+    @property
+    def identity(self) -> tuple[str, int, int, int]:
+        return (self.contract_ticker, self.sip_timestamp_ns, self.sequence_number, self.exchange)
+
+    @property
+    def order(self) -> tuple[int, int]:
+        return (self.sip_timestamp_ns, self.sequence_number)
+
+    @property
+    def group(self) -> tuple[str, int, Decimal, int]:
+        return (self.contract_ticker, self.exchange, self.price, self.size)
+
+
+@dataclass(frozen=True, slots=True)
+class CancelMatch:
+    cancel: NettingTrade
+    outcome: str
+    original: NettingTrade | None = None
+    candidates: int = 0       # unmatched earlier candidates when the cancel was matched
+
+
+def match_cancels(trades: Iterable[NettingTrade]) -> tuple[CancelMatch, ...]:
+    """Every cancel's outcome. Per (contract, exchange, price, size) the identities are walked in (sip timestamp,
+    sequence number) order: an ORIGINAL becomes a candidate; a CANCEL takes the latest candidate no earlier cancel took
+    (MATCHED with one candidate, AMBIGUOUS with more), else it is DUPLICATE (an earlier cancel took one) or UNMATCHED.
+    The result depends only on the set given, never on its order."""
+    groups: dict[tuple, list[NettingTrade]] = {}
+    matches: list[CancelMatch] = []
+    for trade in trades:
+        if trade.role == ROLE_UNUSABLE:
+            matches.append(CancelMatch(trade, UNUSABLE))
+        elif trade.role in (ROLE_CANCEL, ROLE_ORIGINAL):
+            groups.setdefault(trade.group, []).append(trade)
+        else:
+            raise ValueError(f"unknown netting role {trade.role!r}")
+    for key in sorted(groups):
+        candidates: list[NettingTrade] = []
+        taken = 0
+        for trade in sorted(groups[key], key=lambda item: item.order):
+            if trade.role == ROLE_ORIGINAL:
+                candidates.append(trade)
+            elif candidates:
+                count = len(candidates)
+                matches.append(CancelMatch(trade, MATCHED if count == 1 else AMBIGUOUS, candidates.pop(), count))
+                taken += 1
+            else:
+                matches.append(CancelMatch(trade, DUPLICATE if taken else UNMATCHED))
+    return tuple(sorted(matches, key=lambda match: (match.cancel.order, match.cancel.contract_ticker,
+                                                    match.cancel.exchange)))
+
+
+def _example(match: CancelMatch, *, from_ns: int, end_ns: int) -> dict:
+    cancel, original = match.cancel, match.original
+    example = {
+        "contract": cancel.contract_ticker, "outcome": match.outcome, "exchange": cancel.exchange,
+        "price": format(cancel.price.normalize(), "f"), "size": cancel.size,
+        "cancel_at": _moment(cancel.sip_timestamp_ns).isoformat(), "cancel_sequence": cancel.sequence_number,
+        "cancel_batch": cancel.first_batch_sequence, "candidates": match.candidates,
+    }
+    if original is not None:
+        example.update(
+            original_at=_moment(original.sip_timestamp_ns).isoformat(), original_sequence=original.sequence_number,
+            original_batch=original.first_batch_sequence,
+            original_place=("BEFORE_WINDOW" if original.sip_timestamp_ns < from_ns
+                            else "WINDOW" if original.sip_timestamp_ns < end_ns else "TAIL"))
+    return example
+
+
+@dataclass(frozen=True, slots=True)
+class CancelNetting:
+    """One batch's cancel matching. `matches` covers every cancel of the scoped groups in the session; what the batch
+    reports and reverses is the part in its range [from_ns, to_ns) (window from_ns..end_ns, tail end_ns..to_ns)."""
+    batch_sequence: int
+    from_ns: int
+    end_ns: int
+    to_ns: int
+    matches: tuple[CancelMatch, ...] = ()
+    status: str = "OK"
+    error: str | None = None
+    ms: float = 0.0
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "OK"
+
+    def in_scope(self) -> list[CancelMatch]:
+        return [match for match in self.matches if self.from_ns <= match.cancel.sip_timestamp_ns < self.to_ns]
+
+    def reversed_identities(self) -> tuple[tuple[str, int, int, int], ...]:
+        """The matched originals inside the batch's range: the executions the aggregation must leave out."""
+        return tuple(sorted({match.original.identity for match in self.matches if match.original is not None
+                             and self.from_ns <= match.original.sip_timestamp_ns < self.to_ns}))
+
+    def _counts(self, matches: Sequence[CancelMatch]) -> dict:
+        counts: dict[str, object] = {"cancels": len(matches)}
+        counts.update({outcome.lower(): 0 for outcome in CANCEL_OUTCOMES})
+        reversed_count = outside = volume = tail_volume = 0
+        premium = Decimal(0)
+        for match in matches:
+            counts[match.outcome.lower()] += 1
+            original = match.original
+            if original is None:
+                continue
+            if original.sip_timestamp_ns < self.from_ns:
+                outside += 1
+            elif original.sip_timestamp_ns < self.end_ns:
+                reversed_count += 1
+                volume += original.size
+                premium += original.price * original.size * _MULTIPLIER
+            else:
+                reversed_count += 1
+                tail_volume += original.size
+        counts.update(reversed=reversed_count, reversed_volume=volume,
+                      reversed_premium=format(premium.normalize(), "f"), reversed_tail_volume=tail_volume,
+                      outside_window=outside)
+        return counts
+
+    def by_contract(self) -> dict[str, dict]:
+        """Per contract with a cancel in range: what its row's netting did (ON rows carry it)."""
+        grouped: dict[str, list[CancelMatch]] = {}
+        for match in self.in_scope():
+            grouped.setdefault(match.cancel.contract_ticker, []).append(match)
+        return {ticker: self._counts(matches) for ticker, matches in sorted(grouped.items())}
+
+    def summary(self, mode: CancelNettingMode, *, applied: bool) -> dict:
+        """The batch detail's and the line's `cancel_netting`."""
+        scope = self.in_scope()
+        priority = {AMBIGUOUS: 0, DUPLICATE: 1, UNMATCHED: 2, UNUSABLE: 3, MATCHED: 4}
+        listed = sorted(scope, key=lambda match: (priority[match.outcome], match.cancel.order,
+                                                  match.cancel.contract_ticker, match.cancel.exchange))
+        return {
+            "mode": mode.value, "version": CANCEL_NETTING_VERSION, "policy_sha256": CANCEL_NETTING_POLICY_SHA256,
+            "applied": applied, "status": self.status, "error": self.error, "ms": self.ms,
+            **self._counts(scope),
+            "first_seen": sum(1 for match in scope if match.cancel.first_batch_sequence == self.batch_sequence),
+            "contracts": len({match.cancel.contract_ticker for match in scope}),
+            "examples": [_example(match, from_ns=self.from_ns, end_ns=self.end_ns)
+                         for match in listed[:CANCEL_EXAMPLES]],
+        }
+
+
+def _fields(row, names: Sequence[str]) -> tuple:
+    return tuple(row[name] for name in names) if isinstance(row, Mapping) else tuple(row)
+
+
+def net_cancels_cursor(cursor, *, session_date: date, tickers: Sequence[str], batch_sequence: int,
+                       fetch_to: datetime, window_end: datetime | None = None) -> CancelNetting:
+    """The batch's cancel matching from the stored executions it knows (first seen at or before `batch_sequence`), in a
+    savepoint. Never raises: a failure is rolled back to the savepoint and returned as status FAILED:<type>."""
+    started = time.perf_counter()
+    to_ns = _ns(fetch_to)
+    end_ns = to_ns if window_end is None else _ns(window_end)
+    netting = CancelNetting(batch_sequence, end_ns - max(_WINDOWS) * 1_000_000_000, end_ns, to_ns)
+    if not tickers:
+        return netting
+    try:
+        cursor.execute("SAVEPOINT rest_cancel_netting")
+    except Exception as error:  # noqa: BLE001 - netting never fails the pass
+        return replace(netting, status=f"FAILED:{type(error).__name__}", error=str(error).splitlines()[0][:160]
+                       if str(error) else None)
+    try:
+        base = {"session": session_date, "sequence": batch_sequence, "to_ns": to_ns}
+        cursor.execute(CANCEL_SCOPE_SQL, {**base, "tickers": list(tickers), "from_ns": netting.from_ns})
+        groups = [_fields(row, ("contract_ticker", "exchange", "price", "size")) for row in cursor.fetchall()]
+        rows = []
+        if groups:
+            cursor.execute(NETTING_SQL, {
+                **base, "cancel_tickers": sorted({str(group[0]) for group in groups}),
+                "g_tickers": [str(group[0]) for group in groups], "g_exchanges": [int(group[1]) for group in groups],
+                "g_prices": [Decimal(str(group[2])) for group in groups],
+                "g_sizes": [int(group[3]) for group in groups],
+            })
+            for row in cursor.fetchall():
+                ticker, sip, sequence, exchange, price, size, first_batch, role = _fields(row, NETTING_FIELDS)
+                rows.append(NettingTrade(str(ticker), int(sip), int(sequence), int(exchange), Decimal(str(price)),
+                                         int(size), int(first_batch), str(role)))
+        matches = match_cancels(rows)
+        cursor.execute("RELEASE SAVEPOINT rest_cancel_netting")
+    except Exception as error:  # noqa: BLE001 - netting never fails the pass
+        try:
+            cursor.execute("ROLLBACK TO SAVEPOINT rest_cancel_netting")
+            cursor.execute("RELEASE SAVEPOINT rest_cancel_netting")
+        except Exception:  # noqa: BLE001
+            pass
+        return replace(netting, status=f"FAILED:{type(error).__name__}",
+                       error=str(error).splitlines()[0][:160] if str(error) else None,
+                       ms=round((time.perf_counter() - started) * 1000, 1))
+    return replace(netting, matches=matches, ms=round((time.perf_counter() - started) * 1000, 1))
 
 
 def window_unknown_reason(coverage: Coverage | None, coverage_state: str, *, start: datetime, end: datetime
@@ -846,9 +1225,11 @@ def window_unknown_reason(coverage: Coverage | None, coverage_state: str, *, sta
 
 def activity_row(candidate: Candidate, *, batch_id: UUID, batch_sequence: int, session_date: date,
                  fetch_to: datetime, coverage_state: str, coverage: Coverage | None, aggregate: Mapping | None,
-                 result: TaskResult | None, window_end: datetime | None = None) -> dict:
+                 result: TaskResult | None, window_end: datetime | None = None,
+                 feature_revision: str = FEATURE_REVISION, cancel_netting: Mapping | None = None) -> dict:
     """One candidate's activity row. A window ends at `window_end` (the settled boundary; default `fetch_to` minus the
-    settle time) and is reported only when `window_unknown_reason` is None."""
+    settle time) and is reported only when `window_unknown_reason` is None. RB3c ON: `feature_revision` is
+    FEATURE_REVISION_NETTED and `cancel_netting` (only for a contract with a cancel in range) joins the detail."""
     observation, change = candidate.observation, candidate.change
     end = fetch_to - _SETTLE if window_end is None else window_end
     row: dict[str, object] = {
@@ -893,7 +1274,7 @@ def activity_row(candidate: Candidate, *, batch_id: UUID, batch_sequence: int, s
                 "latest_trade_at": _moment(int(aggregate["tail_latest_ns"])).isoformat(),
                 "from": end.isoformat(), "to": fetch_to.isoformat()}
     row["detail"] = {
-        "feature_revision": FEATURE_REVISION, "dte": candidate.dte, "dte_group": candidate.group,
+        "feature_revision": feature_revision, "dte": candidate.dte, "dte_group": candidate.group,
         "rank": candidate.rank, "suitable": candidate.suitable, "unsuitable_reason": candidate.unsuitable_reason,
         "retained_windows_left": candidate.retained_windows_left,
         "selector": getattr(candidate, "selector", None),
@@ -912,7 +1293,43 @@ def activity_row(candidate: Candidate, *, batch_id: UUID, batch_sequence: int, s
         "quote_age_seconds": quote_age, "open_interest_source": "CHAIN_SNAPSHOT",
         "day_volume_source": "CHAIN_SNAPSHOT", "side": "UNCLASSIFIED", "multiplier": _MULTIPLIER,
     }
+    if cancel_netting is not None:
+        row["detail"]["cancel_netting"] = dict(cancel_netting)
     return row
+
+
+def activity_rows_cursor(cursor, candidates: Sequence[Candidate], *, batch_id: UUID, batch_sequence: int,
+                         session_date: date, fetch_to: datetime, window_end: datetime, states: Mapping[str, str],
+                         coverage: Mapping[str, Coverage], results: Mapping[str, TaskResult],
+                         cancel_netting: CancelNettingMode | str = CancelNettingMode.OFF,
+                         ) -> tuple[list[dict], dict | None, str]:
+    """The batch's activity rows (one per candidate), the RB3c `cancel_netting` summary (None when OFF) and the
+    feature revision the rows carry. OFF runs exactly today's aggregation; RECORD adds the matching and reports it,
+    rows unchanged; ON leaves the matched originals out (a failed matching leaves the rows un-netted, revision v2)."""
+    mode = parse_cancel_netting_mode(cancel_netting)
+    tickers = [candidate.contract_ticker for candidate in candidates]
+    netting, revision, reversed_identities, per_contract = None, FEATURE_REVISION, (), {}
+    if mode is not CancelNettingMode.OFF:
+        netting = net_cancels_cursor(cursor, session_date=session_date, tickers=tickers,
+                                     batch_sequence=batch_sequence, fetch_to=fetch_to, window_end=window_end)
+        if mode is CancelNettingMode.ON and netting.ok:
+            revision = FEATURE_REVISION_NETTED
+            reversed_identities, per_contract = netting.reversed_identities(), netting.by_contract()
+    aggregates = aggregate_cursor(cursor, session_date=session_date, tickers=tickers, batch_sequence=batch_sequence,
+                                  fetch_to=fetch_to, window_end=window_end, reversed_identities=reversed_identities)
+    rows = [
+        activity_row(
+            candidate, batch_id=batch_id, batch_sequence=batch_sequence, session_date=session_date,
+            fetch_to=fetch_to, window_end=window_end,
+            coverage_state=states.get(candidate.contract_ticker, COVERAGE_FAILED),
+            coverage=coverage.get(candidate.contract_ticker), aggregate=aggregates.get(candidate.contract_ticker),
+            result=results.get(candidate.contract_ticker), feature_revision=revision,
+            cancel_netting=per_contract.get(candidate.contract_ticker),
+        )
+        for candidate in candidates
+    ]
+    summary = None if netting is None else netting.summary(mode, applied=revision == FEATURE_REVISION_NETTED)
+    return rows, summary, revision
 
 
 def insert_activity_cursor(cursor, rows: Sequence[Mapping]) -> None:
@@ -1092,10 +1509,16 @@ class RestTradesRecorder:
         emit: Callable[[str, Mapping[str, object]], None] = _print_line,
         fault: Callable[..., object] = emit_fault,
         classify: Callable[[tuple[int, ...]], str] | None = None,
+        cancel_netting: CancelNettingMode | str | None = None,
     ) -> None:
         self.mode = parse_rest_trades_mode(mode)
+        # G106 RB3c: None reads REALTIME_V3_OPTIONS_REST_CANCEL_NETTING (validated at scheduler start).
+        self.cancel_netting = (cancel_netting_mode() if cancel_netting is None
+                               else parse_cancel_netting_mode(cancel_netting))
         self._emit, self._fault = emit, fault
         self._classify = classify
+        # Nov 26 2026: the effective pass policy, fixed for the process (the first-page cap setting is read once).
+        self._policy, self._policy_sha256 = pass_policy()
         self._session: date | None = None
         self._sequence: int | None = None
         self.coverage: dict[str, Coverage] = {}
@@ -1109,11 +1532,17 @@ class RestTradesRecorder:
             ceiling = session_request_ceiling()
         except ValueError:
             ceiling = None
-        self._safe_emit(REST_TRADES_SETTING_EVENT, {
+        document = {
             "mode": self.mode.value, "setting": REST_TRADES_SETTING, "version": VERSION, "applied": False,
-            "policy": POLICY, "policy_sha256": POLICY_SHA256, "session_request_ceiling": ceiling,
+            "policy": self._policy, "policy_sha256": self._policy_sha256, "session_request_ceiling": ceiling,
             "account_request_ceiling": MASSIVE_ADVANCED_ACCOUNT_REQUEST_CEILING,
-        })
+        }
+        if self.cancel_netting is not CancelNettingMode.OFF:
+            document["cancel_netting"] = {
+                "mode": self.cancel_netting.value, "setting": CANCEL_NETTING_SETTING,
+                "version": CANCEL_NETTING_VERSION, "policy": CANCEL_NETTING_POLICY,
+                "policy_sha256": CANCEL_NETTING_POLICY_SHA256}
+        self._safe_emit(REST_TRADES_SETTING_EVENT, document)
 
     def run_window(self, provider, *, session_date: date, equity_cutoff: datetime, window_id: str | None,
                    candidates: Sequence[Candidate], clock: Callable[[], datetime], api_key: str, transport_factory,
@@ -1184,10 +1613,10 @@ class RestTradesRecorder:
             return {"status": "AFTER_ACQUISITION_STOP", "mode": self.mode.value}
         fetch_to = begun.replace(microsecond=0)
         window_end = fetch_to - _SETTLE
-        request_cap = int(POLICY["max_requests_per_window"])
+        request_cap = int(self._policy["max_requests_per_window"])
         carried_in = len(self.carried)
         tasks, skipped = plan_fetch(candidates, self.coverage, fetch_to=fetch_to,
-                                    request_cap=int(POLICY["max_first_page_requests"]), carried=self.carried)
+                                    request_cap=int(self._policy["max_first_page_requests"]), carried=self.carried)
         budget = rest_trades_budget(session_date=session_date, authorization_reference=authorization_reference,
                                     authorized_until=authorized_until)
         batch_id, sequence = uuid4(), self._sequence + 1
@@ -1212,7 +1641,7 @@ class RestTradesRecorder:
                         request_id=uuid4(), account_alias=budget.account_alias,
                         lane=ProviderRequestLane.OPTIONS_ALIGNMENT, endpoint_class=ENDPOINT_CLASS,
                         request_sha256=canonical_sha256({
-                            "policy": POLICY_SHA256, "batch": str(batch_id), "contract": task.contract_ticker,
+                            "policy": self._policy_sha256, "batch": str(batch_id), "contract": task.contract_ticker,
                             "from": task.fetch_from.isoformat(), "to": task.fetch_to.isoformat(),
                             "page": request.page, "attempt": request.attempt, "url": request.url,
                         }),
@@ -1356,19 +1785,11 @@ class RestTradesRecorder:
         with provider.transaction(APP_ROLE) as unit:
             cursor = unit.cursor
             cursor.execute(f"SET LOCAL statement_timeout = '{min(closing_seconds, 30)}s'")
-            aggregates = aggregate_cursor(cursor, session_date=session_date, tickers=tickers,
-                                          batch_sequence=sequence, fetch_to=fetch_to, window_end=window_end)
-            rows = [
-                activity_row(
-                    candidate, batch_id=batch_id, batch_sequence=sequence, session_date=session_date,
-                    fetch_to=fetch_to, window_end=window_end,
-                    coverage_state=states.get(candidate.contract_ticker, COVERAGE_FAILED),
-                    coverage=coverage_after.get(candidate.contract_ticker) or self.coverage.get(candidate.contract_ticker),
-                    aggregate=aggregates.get(candidate.contract_ticker),
-                    result=results.get(candidate.contract_ticker),
-                )
-                for candidate in candidates
-            ]
+            # The coverage after this pass, else the one before it (a Coverage is never falsy).
+            rows, netting, revision = activity_rows_cursor(
+                cursor, candidates, batch_id=batch_id, batch_sequence=sequence, session_date=session_date,
+                fetch_to=fetch_to, window_end=window_end, states=states,
+                coverage={**self.coverage, **coverage_after}, results=results, cancel_netting=self.cancel_netting)
             shadow = lane_shadow(rows, fetch_to=fetch_to)
             windows_unknown: dict[str, int] = {}
             for row in rows:
@@ -1401,6 +1822,8 @@ class RestTradesRecorder:
                 },
                 "fetch_seconds": fetch_seconds,
             }
+            if netting is not None:  # RB3c RECORD / ON only: OFF adds nothing
+                detail["cancel_netting"] = netting
             # Stamped last: as close to the commit as the pass can read its own clock. Readers do not rely on it
             # (they store the batch ids they selected).
             committed_at = clock()
@@ -1410,8 +1833,8 @@ class RestTradesRecorder:
                 "state": "PARTIAL" if incomplete else "COMMITTED", "started_at": begun, "fetch_to": fetch_to,
                 "complete_through": window_end, "committed_at": max(committed_at, begun),
                 "candidates": len(candidates), "requests": outcome.requests, "trades_received": store["received"],
-                "trades_new": store["new"], "late_arrivals": store["late"], "policy_sha256": POLICY_SHA256,
-                "feature_revision": FEATURE_REVISION, "detail": detail,
+                "trades_new": store["new"], "late_arrivals": store["late"], "policy_sha256": self._policy_sha256,
+                "feature_revision": revision, "detail": detail,
             })
             insert_activity_cursor(cursor, rows)
         self._sequence = sequence
@@ -1420,7 +1843,7 @@ class RestTradesRecorder:
         seconds = round(time.monotonic() - started, 3)
         document = {
             "mode": self.mode.value, "session": str(session_date), "equity_cutoff": equity_cutoff.isoformat(),
-            "window_id": window_id, "version": VERSION, "policy_sha256": POLICY_SHA256, "applied": False,
+            "window_id": window_id, "version": VERSION, "policy_sha256": self._policy_sha256, "applied": False,
             "batch_id": str(batch_id), "batch_sequence": sequence, "state": "PARTIAL" if incomplete else "COMMITTED",
             "fetch_to": fetch_to.isoformat(), "window_end": window_end.isoformat(), "candidates": len(candidates),
             "requests": outcome.requests, "trades_received": store["received"], "trades_new": store["new"],
@@ -1452,6 +1875,10 @@ def start_rest_trades(mode: RestTradesMode | str | None = None, **kwargs) -> Res
 
 
 __all__ = [
+    "AGGREGATE_NETTED_SQL", "CANCEL_NETTING_POLICY", "CANCEL_NETTING_POLICY_SHA256", "CANCEL_NETTING_SETTING",
+    "CANCEL_SCOPE_SQL", "CancelMatch", "CancelNetting", "CancelNettingMode", "FEATURE_REVISION_NETTED", "NETTING_SQL",
+    "NettingTrade", "activity_rows_cursor", "cancel_netting_mode", "match_cancels", "net_cancels_cursor",
+    "parse_cancel_netting_mode",
     "ActivityView", "Coverage", "FEATURE_REVISION", "FetchTask", "POLICY", "POLICY_SHA256",
     "REST_TRADES_RECORD_EVENT", "REST_TRADES_SETTING", "RestTrade", "RestTradesMode", "RestTradesRecorder",
     "TaskResult", "activity_row", "coverage_from_row", "fetch_tasks", "lane_shadow",

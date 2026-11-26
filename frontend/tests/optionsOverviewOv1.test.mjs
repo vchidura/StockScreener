@@ -94,7 +94,9 @@ test('empty and partial states say what to do instead', () => {
 
 test('route, menu and reader: /options/overview under Options, realtime Options cohort params, its own read', () => {
   assert.equal(app.match(/path="\/options\/overview" element=\{<OptionsOverviewPage \/>\}/g)?.length, 2)
-  assert.match(navigation, /\{ to: '\/options\/overview', label: 'Options Overview', icon: LayoutGrid \}/)
+  // Nov 25 (user): the menu entry is "Options Research", last under Options; the address stays /options/overview.
+  assert.match(navigation, /\{ to: '\/options\/alerts', label: 'Options Alerts', icon: Bell \},\s*\n\s*\/\/[^\n]*\n\s*\{ to: '\/options\/overview', label: 'Options Research', icon: LayoutGrid \},\s*\n\s*\]/)
+  assert.doesNotMatch(navigation, /Options Overview/)
   const reader = api.slice(api.indexOf('export const getOptionExposure'), api.indexOf('export const getOptionCandidates'))
   assert.match(reader, /requireRealtimeOptionsReads\(\)/)
   assert.match(reader, /api\.get<OptionExposureRead>\('\/options\/exposure', \{ params: optionParams\(/)

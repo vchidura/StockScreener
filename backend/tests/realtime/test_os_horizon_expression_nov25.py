@@ -79,7 +79,7 @@ def test_on_and_junk_are_refused_loudly(raw):
 
 def test_policy_is_versioned_and_hashed():
     document, sha = he.policy()
-    assert document["version"] == "os-horizon-expression-record-v1" and len(sha) == 64
+    assert document["version"] == "os-horizon-expression-record-v2" and len(sha) == 64
     assert document["applied"] is False and document["execution_permission"] is False
 
 
@@ -93,21 +93,77 @@ def test_horizon_expiries_tag_near_weeks_and_matched():
                     date(2026, 12, 18): ["W3"]}
 
 
-def test_matched_horizon_is_the_one_sigma_time_of_the_target_distance():
+def test_week_expiries_take_the_most_traded_listing_within_three_days_then_open_interest():
+    fridays = (date(2026, 12, 4), date(2026, 12, 11), date(2026, 12, 18))
+    wednesdays = (date(2026, 12, 2), date(2026, 12, 9), date(2026, 12, 16))
+    listed = (date(2026, 11, 27), *fridays, *wednesdays)
+    policy = he.HorizonExpressionPolicy()
+    # Day volume decides even where the Wednesday listing holds more open interest.
+    liquidity = {**{value: {"day_volume": 90_000, "open_interest": 1_000} for value in fridays},
+                 **{value: {"day_volume": 4_000, "open_interest": 500_000} for value in wednesdays}}
+    tags = he.horizon_expiries(listed, session=SESSION, matched=None, policy_value=policy, liquidity=liquidity)
+    assert {tag: expiry for expiry, values in tags.items() for tag in values if tag.startswith("W")} == {
+        "W1": date(2026, 12, 4), "W2": date(2026, 12, 11), "W3": date(2026, 12, 18)}
+    # Equal day volume: open interest breaks the tie.
+    tied = {**{value: {"day_volume": 10, "open_interest": 1_000} for value in fridays},
+            **{value: {"day_volume": 10, "open_interest": 9_000} for value in wednesdays}}
+    by_oi = he.horizon_expiries(listed, session=SESSION, matched=None, policy_value=policy, liquidity=tied)
+    assert {tag: expiry for expiry, values in by_oi.items() for tag in values if tag.startswith("W")} == {
+        "W1": date(2026, 12, 2), "W2": date(2026, 12, 9), "W3": date(2026, 12, 16)}
+    nearest = he.horizon_expiries(listed, session=SESSION, matched=None, policy_value=policy)
+    assert {tag: expiry for expiry, values in nearest.items() for tag in values if tag.startswith("W")} == {
+        "W1": date(2026, 12, 2), "W2": date(2026, 12, 9), "W3": date(2026, 12, 16)}  # nothing known: the nearest
+
+
+def test_matched_horizon_counts_exchange_sessions_and_rejects_a_short_buffer():
     puts = [row for row in chain() if row.call_put == "P"]
-    matched = he.matched_horizon(puts, session=SESSION, spot=SPOT, target=TARGET,
-                                 policy_value=he.HorizonExpressionPolicy())
-    # 3.0 % away, daily sigma 20 % / sqrt(252) = 1.26 %: (3.0 / 1.26)^2 = 5.7 -> 6 trading days, 9 calendar days,
-    # first expiry >= max(7, 1.5 x 9 = 14) DTE: Dec 11 (16 DTE).
+    policy = he.HorizonExpressionPolicy()
+    matched = he.matched_horizon(puts, session=SESSION, spot=SPOT, target=TARGET, policy_value=policy)
+    # 3.0 % away, daily sigma 20 % / sqrt(252) = 1.26 %: (3.0 / 1.26)^2 = 5.7 -> 6 sessions; the expiry must cover
+    # max(5, 1.5 x 6 = 9) sessions after Nov 25 (Thanksgiving skipped): Dec 11 has 11, Dec 4 only 6.
     assert matched["distance_pct"] == pytest.approx(3.002, abs=0.01)
     assert matched["reference_expiry"] == "2026-12-11" and matched["iv_ref"] == IV
-    assert (matched["trading_days"], matched["calendar_days"], matched["expiry"]) == (6, 9, "2026-12-11")
-    far = he.matched_horizon(puts, session=SESSION, spot=SPOT, target=SPOT * 0.82,
-                             policy_value=he.HorizonExpressionPolicy())
-    assert far["trading_days"] == 25 and far["expiry"] == "2027-01-08"  # clamped; the farthest read
-    near = he.matched_horizon(puts, session=SESSION, spot=SPOT, target=SPOT * 0.997,
-                              policy_value=he.HorizonExpressionPolicy())
-    assert near["trading_days"] == 1 and near["expiry"] == "2026-12-02"  # never under 7 DTE
+    assert (matched["status"], matched["trading_sessions"], matched["required_sessions"], matched["expiry"]) == (
+        "MATCHED", 6, 9, "2026-12-11")
+    assert matched["expiry_sessions"] == 11 and matched["basis"] == "SCENARIO_ASSUMPTION_NOT_FORECAST"
+    # Insufficient buffer: 25 sessions need 38; the farthest read (Jan 8) has fewer -> rejected, never "matched".
+    far = he.matched_horizon(puts, session=SESSION, spot=SPOT, target=SPOT * 0.82, policy_value=policy)
+    assert far["status"] == "INSUFFICIENT_EXPIRY_COVERAGE" and far["expiry"] is None
+    assert (far["trading_sessions"], far["required_sessions"], far["farthest_expiry"]) == (25, 38, "2027-01-08")
+    assert far["farthest_sessions"] < 38
+    near = he.matched_horizon(puts, session=SESSION, spot=SPOT, target=SPOT * 0.997, policy_value=policy)
+    assert (near["trading_sessions"], near["required_sessions"], near["expiry"]) == (1, 5, "2026-12-04")
+
+
+def test_an_insufficient_buffer_builds_no_matched_expression():
+    entry = he.evaluate_signal(signal(target=SPOT * 0.86, stop=718.79), rows=chain(), spot=SPOT, cutoff=CUTOFF)
+    assert entry["matched"]["status"] == "INSUFFICIENT_EXPIRY_COVERAGE"
+    assert not any("MATCHED" in item["tags"] for item in entry.get("expressions") or ())
+
+
+def test_checkpoints_follow_the_exchange_calendar():
+    policy = he.HorizonExpressionPolicy()
+    far_expiry = date(2026, 12, 18)
+    # Holiday: an entry on Wed Nov 25 never checks Thu Nov 26 (Thanksgiving); S1 is Fri Nov 27 at the same elapsed time.
+    points = he.checkpoints(CUTOFF, far_expiry, horizon_sessions=6, policy_value=policy)
+    assert points["S1"]["session"] == "2026-11-27" and points["S1"]["effective"] == "2026-11-27T17:00+00:00"
+    assert not any(point["session"] == "2026-11-26" for point in points.values())
+    assert points["S5"]["session"] == "2026-12-03" and points["H"]["session"] == "2026-12-04"
+    assert not any(point["clipped_to_expiry"] or point["duplicate_of"] for point in points.values())
+    # Early close: an entry at 20:30 UTC asks for 20:30 on Nov 27, which closes at 18:00 UTC (13:00 New York).
+    late = he.checkpoints(datetime(2026, 11, 25, 20, 30, tzinfo=UTC), far_expiry, horizon_sessions=1, policy_value=policy)
+    assert late["S1"]["requested"] == "2026-11-27T18:00+00:00" == late["S1"]["effective"]
+    assert late["H"]["duplicate_of"] == "S1"  # one session: the same checkpoint, not a second outcome
+    # Weekend: Friday Nov 20 -> Monday Nov 23.
+    friday = he.checkpoints(datetime(2026, 11, 20, 15, 0, tzinfo=UTC), far_expiry, horizon_sessions=2,
+                            policy_value=policy)
+    assert friday["S1"]["effective"] == "2026-11-23T15:00+00:00"
+    # Expiry clip: Nov 27 expiry closes 18:00 UTC; S5 and H clip there, H is a duplicate of S5.
+    near = he.checkpoints(CUTOFF, date(2026, 11, 27), horizon_sessions=6, policy_value=policy)
+    assert near["S1"]["clipped_to_expiry"] is False
+    assert near["S5"]["clipped_to_expiry"] and near["S5"]["effective"] == "2026-11-27T18:00+00:00"
+    assert near["S5"]["requested"] == "2026-12-03T17:00+00:00"
+    assert near["H"]["duplicate_of"] == "S5"
 
 
 def test_a_bearish_signal_gets_put_verticals_at_every_horizon():
@@ -121,13 +177,19 @@ def test_a_bearish_signal_gets_put_verticals_at_every_horizon():
         assert 0 < item["debit"] < item["width"] and item["mid"] < item["debit"]
         assert item["rr_expiry"] == pytest.approx((item["width"] - item["debit"]) / item["debit"], abs=1e-3)
         for grid in ("pl", "pl_iv_up", "pl_iv_down"):
-            assert set(item[grid]) == {"1D", "H"} and all(len(values) == 3 for values in item[grid].values())
+            assert set(item[grid]) == {"S1", "S5", "H"} and all(len(values) == 3 for values in item[grid].values())
+        assert item["spread_of_mid"] == pytest.approx(sum(item["leg_spreads"]) / item["mid"], abs=1e-3)
+        assert item["usable_size"] is None and "no quote sizes" in item["size_basis"]
+        assert item["coverage"]["rows"] > 0 and item["coverage"]["day_volume"] > 0 and item["oi_basis"]
+        assert item["valuation"] == "INDICATIVE_BLACK_SCHOLES_R0_Q0" and len(item["expression_id"]) == 24
     near, matched, far = expressions[("NEAR",)], expressions[("W2", "MATCHED")], expressions[("W3",)]
-    # The study's shape: the near expiry pays most at the target in a day and bleeds most when flat.
-    assert near["pl"]["1D"][0] > matched["pl"]["1D"][0] > far["pl"]["1D"][0]
+    # The study's shape: the near expiry pays most at the target after one session and bleeds most when flat.
+    assert near["pl"]["S1"][0] > matched["pl"]["S1"][0] > far["pl"]["S1"][0]
     assert near["pl"]["H"][1] < matched["pl"]["H"][1]
-    assert near["horizon_at"] <= "2026-11-27T21:00"  # capped at the near expiry's close (early close 18:00 UTC)
-    assert matched["horizon_at"].startswith("2026-12-04")  # cutoff + 9 calendar days
+    assert far["pl"]["S5"][1] > near["pl"]["S5"][1]  # five sessions flat: the near expiry has bled out
+    assert near["checkpoints"]["H"]["duplicate_of"] == "S5" and near["checkpoints"]["S5"]["clipped_to_expiry"]
+    assert matched["checkpoints"]["H"]["effective"] == "2026-12-04T17:00+00:00"  # 6 sessions (Nov 26 skipped)
+    assert entry["signal_key"] == ["SPY", -1, TARGET, STOP] and entry["session"] == "2026-11-25"
 
 
 def test_bullish_signal_gets_call_verticals():
@@ -236,16 +298,21 @@ def test_record_reads_once_per_window_changes_no_lane_and_logs_one_bounded_line(
     assert cursor.reads == 1
     assert {name: (lane.invocations, lane.blocked_reason_codes) for name, lane in lanes.items()} == before
     lines = []
-    assert he.record_os_horizon_expressions(cutoff=CUTOFF, window_id="w-1",
-                                            emit=lambda e, d: lines.append((e, d))) == {"built": 2, "parts": 1}
-    ((event, document),) = lines
-    assert event == he.OS_HORIZON_EXPRESSION_RECORD_EVENT and document["applied"] is False
-    assert (document["part"], document["parts"]) == (1, 1)
+    summary = he.record_os_horizon_expressions(cutoff=CUTOFF, window_id="w-1",
+                                               emit=lambda e, d: lines.append((e, d)))
+    assert summary["built"] == 2 and summary["parts"] == len(lines) >= 1  # v2 entries are richer: maybe 2 parts
+    for index, (event, document) in enumerate(lines, start=1):
+        assert event == he.OS_HORIZON_EXPRESSION_RECORD_EVENT and (document["part"], document["parts"]) == (
+            index, len(lines))
+        assert len(f"{event} {json.dumps(document, sort_keys=True, default=str)}".encode()) <= he.LINE_BYTE_LIMIT
+    document = lines[0][1]
+    assert document["applied"] is False
     os2 = document["lanes"]["OS2"]
     assert (os2["new"], os2["duplicates"], os2["repeats"]) == (1, 1, 0)  # s-2b: same name, side, target, stop
-    assert "signals" not in os2 and [entry["lane"] for entry in document["signals"]] == ["OS1", "OS2"]
-    assert all(len(entry["expressions"]) == 4 for entry in document["signals"])
-    assert len(json.dumps(document, sort_keys=True, default=str)) < he.LINE_BYTE_LIMIT
+    assert "signals" not in os2
+    signals = [entry for _event, part in lines for entry in part["signals"]]
+    assert [entry["lane"] for entry in signals] == ["OS1", "OS2"]
+    assert all(len(entry["expressions"]) == 4 for entry in signals)
     assert he._MEMO["key"] is None
 
 
@@ -376,34 +443,108 @@ def _recorded_line(monkeypatch):
     return lines
 
 
-def test_scorer_reads_the_line_and_prices_each_checkpoint(monkeypatch):
+def _scorer():
     from scripts import score_os_horizon_expressions as scorer
 
+    return scorer
+
+
+def _quote(at, *, bid, ask, quote_age=timedelta(minutes=3), observed_age=timedelta(minutes=1), price=680.0):
+    return {"observed_at": (at - observed_age).isoformat(), "quote_at": (at - quote_age).isoformat(),
+            "bid": bid, "ask": ask, "underlying_price": price}
+
+
+def _fresh_quotes(contract, start, at):
+    assert start == SESSION
+    put = contract[-9] == "P"
+    strike = int(contract[-8:]) / 1000
+    intrinsic = max(strike - 680.0, 0.0) if put else 0.0  # the stock at 680 (near the target)
+    return _quote(at, bid=intrinsic + 0.5, ask=intrinsic + 0.7)
+
+
+def test_scorer_prices_each_checkpoint_once_from_fresh_two_sided_quotes(monkeypatch):
+    scorer = _scorer()
     lines = _recorded_line(monkeypatch) + ["noise", "OS_HORIZON_EXPRESSION_RECORD {broken"]
     rows = scorer.expressions(scorer.parse_records(lines))
     assert len(rows) == 4 and {tuple(row["tags"]) for row in rows} == {("NEAR",), ("W1",), ("W2", "MATCHED"), ("W3",)}
+    now = CUTOFF + timedelta(days=3)  # Nov 28: S1 (Nov 27) is past; S5 / H pending except where the expiry clipped
+    scored = {tuple(row["tags"]): row for row in scorer.score(rows, _fresh_quotes, now=now)}
+    near = scored[("NEAR",)]
+    assert near["basis"] == "QUOTE_BASED_ESTIMATE_NOT_FILLS"
+    assert near["S1"]["status"] == "PRICED" and near["S1"]["at"].startswith("2026-11-27T17:00")
+    assert near["S1"]["nearest_scenario"] == "TARGET"
+    # exit long bid - short ask = (20.5) - (0.7) = 19.8 per share, minus the recorded debit, x100, minus 4 x $0.65
+    assert near["S1"]["conservative"] == pytest.approx((19.8 - near["debit"]) * 100 - 2.6, abs=0.1)
+    assert near["S1"]["quote_age_s"] == [180.0, 180.0] and near["S1"]["leg_skew_s"] == 0.0
+    assert near["S5"]["status"] == "PRICED" and near["S5"]["clipped_to_expiry"] is True
+    assert "H" not in near  # H is a duplicate of S5 (both clipped to the expiry close): not a second outcome
+    assert scored[("W2", "MATCHED")]["S5"]["status"] == "PENDING"
+    summary = scorer.summary(scorer.score(rows, _fresh_quotes, now=now))
+    assert summary["tag"]["NEAR"]["S1"]["priced"] == 1 and summary["tag"]["NEAR"]["S1"]["unpriced"] == 0
+    assert {"conservative_win_rate", "mid_win_rate"} <= set(summary["tag"]["NEAR"]["S1"])
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("stale", "QUOTE_STALE:LONG"), ("one_sided", "NOT_TWO_SIDED:SHORT"), ("asynchronous", "LEG_SKEW"),
+    ("missing", "LEG_MISSING:SHORT"), ("after", "QUOTE_AFTER_CHECKPOINT:LONG"), ("no_quote_time", "QUOTE_TIME_MISSING:LONG")])
+def test_bad_exit_quotes_stay_unpriced_and_out_of_the_priced_denominators(monkeypatch, case, reason):
+    scorer = _scorer()
+    rows = scorer.expressions(scorer.parse_records(_recorded_line(monkeypatch)))
+    near_row = next(row for row in rows if row["tags"] == ["NEAR"])
 
     def quote_for(contract, start, at):
-        assert start == SESSION
-        if contract.startswith("O:SPY261218"):
-            return None  # W3 unpriced
-        put = contract[-9] == "P"
-        strike = int(contract[-8:]) / 1000
-        intrinsic = max(strike - 680.0, 0.0) if put else 0.0  # the stock at 680 (near the target)
-        return {"observed_at": (at - timedelta(minutes=3)).isoformat(), "bid": intrinsic + 0.5,
-                "ask": intrinsic + 0.7, "underlying_price": 680.0}
+        quote = _fresh_quotes(contract, start, at)
+        is_long = contract == near_row["long"]
+        if case == "stale":  # the review's case: observations a day old, quote_at older still
+            return {**quote, "observed_at": (at - timedelta(minutes=1440)).isoformat(),
+                    "quote_at": (at - timedelta(minutes=1500)).isoformat()}
+        if case == "one_sided" and not is_long:
+            return {**quote, "bid": 0.0}
+        if case == "asynchronous":  # each fresh enough alone, 8 minutes apart
+            return {**quote, "quote_at": (at - timedelta(minutes=1 if is_long else 9)).isoformat()}
+        if case == "missing" and not is_long:
+            return None
+        if case == "after" and is_long:
+            return {**quote, "quote_at": (at + timedelta(seconds=30)).isoformat()}
+        if case == "no_quote_time" and is_long:
+            return {**quote, "quote_at": None}
+        return quote
 
-    now = CUTOFF + timedelta(days=3)
-    scored = {tuple(row["tags"]): row for row in scorer.score(rows, quote_for, now=now)}
-    near = scored[("NEAR",)]
-    assert near["1D"]["status"] == "PRICED" and near["1D"]["nearest_scenario"] == "TARGET"
-    # exit long bid - short ask = (20.5) - (0.7) = 19.8 per share, minus the recorded debit, x100, minus 4 x $0.65
-    assert near["1D"]["conservative"] == pytest.approx((19.8 - near["debit"]) * 100 - 2.6, abs=0.1)
-    assert near["1D"]["quote_age_min"] == [3.0, 3.0]
-    assert scored[("W2", "MATCHED")]["H"]["status"] == "PENDING"  # its horizon is Dec 4 17:00, after `now`
-    assert near["H"]["status"] == "PRICED" and near["H"]["at"].startswith("2026-11-27T17:59")  # the expiry close
-    assert scored[("W3",)]["1D"]["status"] == "UNPRICED"
-    later = {tuple(row["tags"]): row for row in scorer.score(rows, quote_for, now=CUTOFF + timedelta(hours=2))}
-    assert later[("NEAR",)]["1D"]["status"] == "PENDING"
-    summary = scorer.summary(scorer.score(rows, quote_for, now=now))
-    assert summary["tag"]["NEAR"]["1D"]["n"] == 1 and "W3" not in summary["tag"]
+    scored = scorer.score([near_row], quote_for, now=CUTOFF + timedelta(days=3))
+    check = scored[0]["S1"]
+    assert check["status"] == "UNPRICED" and reason in check["reasons"]
+    assert "conservative" not in check and "mid" not in check
+    summary = scorer.summary(scored)["tag"]["NEAR"]["S1"]
+    assert summary["priced"] == 0 and summary["unpriced"] == 1 and reason in summary["unpriced_reasons"]
+    assert "conservative_win_rate" not in summary  # no priced outcome: no rate, never 0 of 0 counted as a loss
+
+
+def test_a_restart_records_again_and_the_scorer_counts_each_expression_once(monkeypatch):
+    scorer = _scorer()
+    monkeypatch.setenv(he.OS_HORIZON_EXPRESSION_SETTING, "RECORD")
+    lanes = {"OS2": _lane(_invocation(signal()))}
+    lines = []
+
+    def emit(event, document):
+        lines.append(f"{event} {json.dumps(document, default=str)}")
+
+    he.attach_os_horizon_expressions(CatalogCursor(chain()), _plan(), lanes)
+    he.record_os_horizon_expressions(cutoff=CUTOFF, emit=emit)
+    he._SESSION.update(session=None, recorded=set())  # the window service restarts: the session memo is gone
+    later = CUTOFF + timedelta(minutes=5)
+    he.attach_os_horizon_expressions(CatalogCursor(chain(observed=later - timedelta(seconds=60))), _plan(cutoff=later),
+                                     lanes)
+    he.record_os_horizon_expressions(cutoff=later, emit=emit)
+    documents = scorer.parse_records(lines)
+    ids = [{item["expression_id"] for entry in doc["signals"] for item in entry["expressions"]} for doc in documents]
+    assert len(documents) == 2 and ids[0] and ids[0] == ids[1]  # recorded twice, same identities
+    rows = scorer.expressions(documents)
+    assert len(rows) == len(ids[0]) and {row["cutoff"] for row in rows} == {CUTOFF.isoformat()}  # the first entry
+
+
+def test_a_v1_record_without_session_checkpoints_is_not_scored():
+    scorer = _scorer()
+    row = {"cutoff": CUTOFF.isoformat(), "tags": ["NEAR"], "long": "O:X", "short": "O:Y", "debit": 1.0, "mid": 0.9,
+           "spot": SPOT, "target": TARGET, "stop": STOP, "horizon_at": "2026-11-26T17:00+00:00"}
+    (result,) = scorer.score([row], lambda *_: None, now=CUTOFF + timedelta(days=9))
+    assert result["status"] == "NOT_SCORABLE_V1_RECORD" and not any(key in result for key in ("S1", "S5", "H"))

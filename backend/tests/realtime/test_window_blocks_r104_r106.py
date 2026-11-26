@@ -46,7 +46,6 @@ from realtime.advanced_options_one_name_block import (
     record_one_name_block,
 )
 from realtime.advanced_options_checkpoint_ahead import (
-    CHECKPOINT_AHEAD_SETTING,
     CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW,
 )
 from realtime.advanced_options_rolling_producer import (
@@ -72,6 +71,7 @@ from test_advanced_options_window_tolerance import (  # noqa: F401 - five_contra
     five_contract_marks,
 )
 
+CHECKPOINT_AHEAD_SETTING = "REALTIME_V3_CHECKPOINT_AHEAD"  # ignored since r189 (permanent ON)
 LIMIT = OPTION_CONTRACTS_EXCLUDED_ABOVE_LIMIT
 INCOMPLETE = "CANONICAL_CURRENT_HEADS_INCOMPLETE"
 OTHER_SESSION = "CANONICAL_CURRENT_HEAD_OTHER_SESSION"

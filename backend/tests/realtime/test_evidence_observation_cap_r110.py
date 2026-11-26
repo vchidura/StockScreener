@@ -1,9 +1,10 @@
-"""G102 R110 (Nov 20): REALTIME_V3_EVIDENCE_OBSERVATION_CAP on the Options window.
+"""G102 R110 (Nov 20): the evidence observation cap on the Options window, permanent since r189 (was
+REALTIME_V3_EVIDENCE_OBSERVATION_CAP=ON with the default count; the keys are ignored).
 
 Since R35 an evaluation's evidence carries every stored flow print of its own event's contract that the window read.
 Busy contracts gain prints all session, so the stored evidence per evaluation grew 9.7 KB -> 36 KB on Nov 20 at a flat
-O1 count and the window's evidence build + write grew with it. OFF (unset, the default) leaves every evidence as in
-r151. ON keeps the newest N prints (default 50) plus the own event's and the package event's print, in r151's order.
+O1 count and the window's evidence build + write grew with it. The window keeps the newest 50 prints plus the own
+event's and the package event's print, in r151's order.
 """
 from dataclasses import replace
 from datetime import timedelta
@@ -23,40 +24,16 @@ SETTING = "REALTIME_V3_EVIDENCE_OBSERVATION_CAP"
 COUNT = "REALTIME_V3_EVIDENCE_OBSERVATION_CAP_COUNT"
 
 
-# --- the switch ----------------------------------------------------------------------------------------------------
+# --- permanent: the old keys have no effect -------------------------------------------------------------------------
 
-@pytest.mark.parametrize("environ, expected", [
-    ({}, None),
-    ({SETTING: ""}, None),
-    ({SETTING: " off "}, None),
-    ({SETTING: "OFF", COUNT: "20"}, None),
-    ({SETTING: "ON"}, 50),
-    ({SETTING: "on", COUNT: " 20 "}, 20),
-    ({SETTING: "ON", COUNT: ""}, 50),
-])
-def test_the_switch_reads_off_by_default_and_on_with_a_count(environ, expected):
-    assert window.evidence_observation_cap(environ) == expected
-
-
-@pytest.mark.parametrize("environ", [
-    {SETTING: "RECORD"},
-    {SETTING: "1"},
-    {SETTING: "ON", COUNT: "0"},
-    {SETTING: "ON", COUNT: "-5"},
-    {SETTING: "ON", COUNT: "5.5"},
-    {SETTING: "OFF", COUNT: "many"},
-])
-def test_an_invalid_value_raises(environ):
-    with pytest.raises(ValueError, match="REALTIME_V3_EVIDENCE_OBSERVATION_CAP"):
-        window.evidence_observation_cap(environ)
-
-
-def test_the_window_service_checks_the_switch_at_start():
+def test_the_cap_is_fifty_and_no_switch_is_left():
     import pathlib
 
+    assert window.EVIDENCE_OBSERVATION_CAP_DEFAULT_COUNT == 50
+    assert not hasattr(window, "evidence_observation_cap")
     source = pathlib.Path(window.__file__).parents[1].joinpath(
         "scripts", "run_advanced_options_v3_production.py").read_text(encoding="utf-8")
-    assert "evidence_observation_cap()" in source
+    assert "evidence_observation_cap" not in source
 
 
 # --- the cap itself ------------------------------------------------------------------------------------------------
@@ -99,23 +76,26 @@ def _observation(name, event_id):
         "OBSERVATION", fixtures.NOW, "f" * 64, {"native": "O1"}, None)
 
 
-def _build(monkeypatch, environ, rows, *evaluations):
+def _build(monkeypatch, environ, rows, *evaluations, cap=None):
+    """`environ`: the old keys (ignored since r189). `cap`: a test-only override of the fixed cap (None = 50)."""
     for name in (SETTING, COUNT):
         monkeypatch.delenv(name, raising=False)
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setattr(window, "EVIDENCE_OBSERVATION_CAP_DEFAULT_COUNT", 50 if cap is None else cap)
     build, _flow = os_fixtures._builder(monkeypatch, observations=rows)
     return {row.evaluation_id: row for row in build(os_fixtures._cycle(*evaluations)).evidences}
 
 
-def test_off_carries_every_print_of_the_contract_as_r151(monkeypatch):
+@pytest.mark.parametrize("environ", [{}, {SETTING: "OFF", COUNT: "5"}, {SETTING: "junk", COUNT: "many"}])
+def test_the_old_keys_change_nothing(monkeypatch, environ):
     _reference, _rolling, _event, flow, _cluster = fixtures._inputs()
     rows = _session_rows(flow)
     newest = _observation("newest", rows[-1].event_id)
-    unset = _build(monkeypatch, {}, rows, newest)[newest.evaluation_id]
-    off = _build(monkeypatch, {SETTING: "OFF", COUNT: "5"}, rows, newest)[newest.evaluation_id]
-    assert unset.flow_observations == rows and len(rows) == 121
-    assert off.evidence_sha256 == unset.evidence_sha256 and off.evidence_id == unset.evidence_id
+    built = _build(monkeypatch, environ, rows, newest)[newest.evaluation_id]
+    reference = _build(monkeypatch, {SETTING: "ON"}, rows, newest)[newest.evaluation_id]
+    assert built.flow_observations == rows[-50:] and len(rows) == 121
+    assert built.evidence_sha256 == reference.evidence_sha256 and built.evidence_id == reference.evidence_id
 
 
 def test_on_keeps_the_newest_prints_and_the_own_event(monkeypatch):
@@ -123,12 +103,13 @@ def test_on_keeps_the_newest_prints_and_the_own_event(monkeypatch):
     rows = _session_rows(flow)
     newest = _observation("newest", rows[-1].event_id)
     oldest = _observation("oldest", rows[0].event_id)
-    built = _build(monkeypatch, {SETTING: "ON"}, rows, newest, oldest)
+    built = _build(monkeypatch, {}, rows, newest, oldest)
     assert built[newest.evaluation_id].flow_observations == rows[-50:]
     assert built[oldest.evaluation_id].flow_observations == (rows[0], *rows[-50:])
-    counted = _build(monkeypatch, {SETTING: "ON", COUNT: "10"}, rows, newest)[newest.evaluation_id]
+    counted = _build(monkeypatch, {}, rows, newest, cap=10)[newest.evaluation_id]
     assert counted.flow_observations == rows[-10:]
-    unset = _build(monkeypatch, {}, rows, newest)[newest.evaluation_id]
+    unset = _build(monkeypatch, {}, rows, newest, cap=10**9)[newest.evaluation_id]  # uncapped: every print, as r151
+    assert unset.flow_observations == rows
     on = built[newest.evaluation_id]
     assert on.evidence_sha256 != unset.evidence_sha256
     for name in ("selection_status", "package", "package_mark", "threshold_evidence", "degraded_reason_codes",
@@ -144,8 +125,8 @@ def test_on_keeps_an_old_package_event_and_the_package(monkeypatch):
     selected = AdvancedOptionsDetectorEvaluation(
         uuid5(NAMESPACE_URL, "r110-evaluation:selected"), fixtures.DATASET, rows[-1].event_id, DetectorFamily.O1,
         "SPY", "SELECTED", fixtures.NOW, "f" * 64, {"native": "O1"}, package)
-    on = _build(monkeypatch, {SETTING: "ON"}, rows, selected)[selected.evaluation_id]
-    unset = _build(monkeypatch, {}, rows, selected)[selected.evaluation_id]
+    on = _build(monkeypatch, {}, rows, selected)[selected.evaluation_id]
+    unset = _build(monkeypatch, {}, rows, selected, cap=10**9)[selected.evaluation_id]  # uncapped, as r151
     assert on.flow_observations == (rows[0], *rows[-50:])
     assert unset.flow_observations == rows
     assert on.package == unset.package == package and on.selection_status == unset.selection_status == "SELECTED"

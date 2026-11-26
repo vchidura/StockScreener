@@ -442,6 +442,15 @@ def assemble_o3_inputs(
     considered: Counter[str] = Counter()
     confirmed: Counter[str] = Counter()
     spots_only = {key: value[0] for key, value in spot_by_underlying.items()}
+    # --- G106 RB5b BEGIN (Nov 25): REALTIME_V3_O1_O3_ACTIVITY_SHADOW (OFF = returns at once). RECORD keeps this
+    # cutoff's watched contracts, leg quotes, spots and policy in memory for the shadow's O3 leg-activity gate,
+    # evaluated in the native input assembly once the window's activity selection is stored. Nothing here changes;
+    # never raises.
+    from .advanced_options_o1_o3_activity_shadow import note_o3_activity_shadow_inputs
+
+    note_o3_activity_shadow_inputs(cohort_id=cohort_id, cutoff=cutoff, session_date=session_date, contracts=contracts,
+                                   quotes=quotes, spots=spots_only, policy=policy)
+    # --- G106 RB5b END
     candidates = []
 
     def oversample(underlying):

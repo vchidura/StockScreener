@@ -36,9 +36,9 @@ def setup_function(_function):
     gamma._CACHE.clear()
 
 
-def test_switch_is_off_by_default():
-    assert gamma.options_gamma_read_enabled({}) is False
-    assert gamma.options_gamma_read_enabled({gamma.OPTIONS_GAMMA_READ_SWITCH: "on"}) is True
+def test_the_read_has_no_switch():
+    # Permanent since r189 (Nov 26 2026); was REALTIME_V2_OPTIONS_GAMMA_READ=ON.
+    assert not hasattr(gamma, "options_gamma_read_enabled") and not hasattr(gamma, "OPTIONS_GAMMA_READ_SWITCH")
 
 
 def test_profile_walls_and_zero_dte_from_a_chain():
@@ -80,3 +80,26 @@ def test_rows_left_from_earlier_captures_are_not_used():
     result = gamma.gamma_from_breadth_cursor(_cursor(stale + rows), underlyer="IWM", available_by=NOW)
     assert result["spot"] == "100" and result["observed_at"] == OBSERVED.isoformat()
     assert all(wall["center_strike"] != "60" for wall in result["oi_walls"])
+
+
+def test_route_serves_with_the_old_switch_set_off(monkeypatch):
+    # Permanent since r189 (Nov 26 2026): the route no longer answers 404 when REALTIME_V2_OPTIONS_GAMMA_READ is OFF.
+    from fastapi.testclient import TestClient
+
+    from realtime.portal_api import RealtimePortalRepositories, create_realtime_portal_app
+
+    class _Flow:
+        def __init__(self):
+            self.calls = []
+
+        def gamma(self, **arguments):
+            self.calls.append(arguments)
+            return {"contract": "options-gamma-read-v1", "available": False}
+
+    monkeypatch.setenv("REALTIME_V2_OPTIONS_GAMMA_READ", "OFF")
+    flow = _Flow()
+    app = create_realtime_portal_app(RealtimePortalRepositories(None, None, None, option_flow=flow), clock=lambda: NOW)
+    with TestClient(app) as client:
+        response = client.get("/api/options/gamma", params={"underlyer": "SPY"})
+    assert response.status_code == 200 and response.json()["contract"] == "options-gamma-read-v1"
+    assert flow.calls and flow.calls[0]["underlyer"] == "SPY"

@@ -18,9 +18,15 @@ test('both modes serve the Dashboard at the root, with one menu entry and the pr
   assert.equal(app.match(/path="\/dashboard-next" element=\{<Navigate to="\/" replace \/>\}/g)?.length, 2)
   assert.doesNotMatch(app, /pages\/Dashboard'/)
   const navigation = read('../src/layout/navigation.ts')
-  assert.equal(navigation.match(/label: 'Dashboard/g)?.length, 1)
-  assert.match(navigation, /to: '\/', label: 'Dashboard', icon: LayoutDashboard, end: true/)
-  assert.match(read('../src/layout/AppShell.tsx'), /NAV_GROUPS\.map/)
+  // Nov 25 (user): the landing entry is named Market Board, at the top of the rail with no "Console" heading.
+  assert.equal(navigation.match(/label: 'Market Board'/g)?.length, 1)
+  assert.match(navigation, /to: '\/', label: 'Market Board', icon: LayoutDashboard, end: true/)
+  assert.doesNotMatch(navigation, /label: '(Dashboard|Console)'/)
+  const shell = read('../src/layout/AppShell.tsx')
+  assert.match(shell, /NAV_GROUPS\.map/)
+  assert.match(shell, /\{group\.label && <span className="tm-rail__group-label">\{group\.label\}<\/span>\}/)
+  assert.match(dashboard, /title: 'Market Board',/)
+  assert.doesNotMatch(dashboard, /Console|Dashboard unavailable|Loading the dashboard/)
   for (const section of ['Stock alerts · latest run', 'Option alerts · latest run', 'Movers', 'Setups at an edge', 'Options positioning']) {
     assert.ok(dashboard.includes(section), section)
   }

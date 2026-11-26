@@ -5,7 +5,7 @@ the window's watched contracts and the cutoff's quotes it builds the credit vert
 activity leg, applies O3's per-leg floors, bounds the count per underlying, and names the legs whose marks O3 needs.
 It is pure (no database, no clock) and not wired into the window yet; steps 3-5 (stock trend decision, structural
 invalidation, persistence of the two-leg package and the CONFIRMED `ADVANCED_OPTIONS_O3_INPUT` event) come next, all
-behind `REALTIME_V3_O3_INPUTS` on the Options window (off by default: O3 stays BLOCKED as today).
+on the Options window: permanent since r189 (Nov 26 2026; was REALTIME_V3_O3_INPUTS=ON, live since Nov 16).
 
 Rules mirror what O3 itself checks (`options/credit_detection.py`, policy `o3_options_first_credit_v2`) and how the
 C6 allocation reserves SPREAD_RANGE_LOCATOR pair groups (`advanced_options_activity_momentum_c6.pair_groups`): two
@@ -16,7 +16,6 @@ watched cannot be marked and is never built.
 """
 from __future__ import annotations
 
-import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -25,13 +24,13 @@ from typing import Iterable, Mapping, Sequence
 
 from .contracts import canonical_sha256
 
-O3_INPUTS_SWITCH = "REALTIME_V3_O3_INPUTS"
 O3_INPUTS_CONTRACT = "advanced-options-o3-inputs-v1"
 
 
 def o3_inputs_enabled() -> bool:
-    """`ON` turns the producer on in the Options window; anything else (the default) keeps O3 as today."""
-    return os.environ.get(O3_INPUTS_SWITCH, "OFF").strip().upper() == "ON"
+    """Always True: the producer runs in the Options window, permanent since r189 (was REALTIME_V3_O3_INPUTS=ON; the
+    key is ignored)."""
+    return True
 
 
 @dataclass(frozen=True, slots=True)

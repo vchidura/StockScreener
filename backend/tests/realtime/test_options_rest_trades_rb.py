@@ -49,15 +49,15 @@ def test_the_pass_is_off_by_default_and_record_needs_the_broad_scan():
 
 
 def test_the_session_request_ceiling_and_the_budget_scope():
-    assert rest.session_request_ceiling({}) == 30_000
+    assert rest.session_request_ceiling({}) == 100_000  # Nov 26: was 30,000
     assert rest.session_request_ceiling({rest.SESSION_REQUEST_CEILING_ENV: "20000"}) == 20_000
-    for raw in ("999", "40001", "1e4", "-5"):
+    for raw in ("999", "500001", "1e4", "-5"):
         with pytest.raises(ValueError):
             rest.session_request_ceiling({rest.SESSION_REQUEST_CEILING_ENV: raw})
     scope = rest.rest_trades_budget(session_date=SESSION, authorization_reference="AUTH",
                                     authorized_until=NOW + timedelta(hours=2), environ={})
-    assert scope.authorization_reference == "AUTH:REST_TRADES" and scope.request_ceiling == 30_000
-    assert scope.account_request_ceiling == 64_000                  # charged to the shared account ceiling
+    assert scope.authorization_reference == "AUTH:REST_TRADES" and scope.request_ceiling == 100_000
+    assert scope.account_request_ceiling == 1_000_000                 # charged to the shared account ceiling
 
 
 # ---- pages ------------------------------------------------------------------------------------------------------------

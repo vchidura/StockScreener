@@ -143,7 +143,6 @@ from .materialization import MaterializerShardMap, initial_materializer_state
 from .options_late_start import (
     consumer_start_from_first_frame_mode,
     options_first_frame_start,
-    options_late_start_enabled,
     options_late_start_point,
 )
 from .journal import PersistentRawJournalReader, RawJournalReader
@@ -1868,9 +1867,10 @@ def _run_market_state(
                 ),
             )
         )
-    # R67: with REALTIME_V3_OPTIONS_LATE_START=ON, shards and the router that have no checkpoint start at the journal
-    # point two minutes before now instead of offset 0 (see realtime/options_late_start.py).
-    late_start = v3_loop and options_late_start_enabled(environment)
+    # R67: shards and the router that have no checkpoint start at the journal point two minutes before now instead of
+    # offset 0 (see realtime/options_late_start.py). Permanent since r189 (was REALTIME_V3_OPTIONS_LATE_START=ON on
+    # market-state, live since Nov 13).
+    late_start = v3_loop
     # G102 R67 follow-up: with REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME=ON and a journal younger than five minutes
     # they start at offset 0 (the stream's first frame) instead: no late point, so no window is skipped. OFF reads
     # nothing.
@@ -3340,16 +3340,11 @@ def _run_window(
             load_v3_pending_window_bindings,
             run_v3_serial_window,
         )
-        from .advanced_options_p8_window import (
-            AdvancedOptionsWindowStopRequested,
-            window_safe_stop_enabled,
-        )
+        from .advanced_options_p8_window import AdvancedOptionsWindowStopRequested
 
-        # G102 R90 (Nov 18 night): REALTIME_V3_WINDOW_SAFE_STOP=ON lets an attempt that has not claimed its
-        # window end at the next pre-stage checkpoint once a stop is requested; OFF (default) passes nothing.
-        stop_before_claim = window_safe_stop_enabled(
-            environment if isinstance(environment, dict) else None
-        )
+        # G102 R90 (Nov 18 night): an attempt that has not claimed its window ends at the next pre-stage checkpoint
+        # once a stop is requested. Permanent since r189 (was REALTIME_V3_WINDOW_SAFE_STOP=ON on the window).
+        stop_before_claim = True
         # Only a stop requested before the session's end (a restart, a deploy) counts: at the session's end (the
         # service loop stops the role at the bundle's stop_utc) the role finishes its pass as before.
         session_end = None

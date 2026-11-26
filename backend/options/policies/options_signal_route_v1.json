@@ -1,0 +1,47 @@
+{
+  "version": "options-signal-route-v1",
+  "description": "G106 RB9, Nov 25 2026: which chain contracts a live OS1 / OS2 stock signal asks the targeted REST trade pass to fetch (source STOCK_SIGNAL). From docs/g106/G106_FILTER_PROPOSAL_20261125.md (section 2, signal-driven routes; section 4, the OS1 / OS2 row). Every number is a research seed, not a calibrated trading threshold. A request is a reason to fetch trades, never evidence for an alert: the lanes keep their own gates.",
+  "applied": false,
+  "detectors": ["OS1", "OS2"],
+  "side": {"bullish": "call", "bearish": "put"},
+  "group": "one expression per underlyer and side: every live signal of that name and direction shares its contracts",
+  "dte": {
+    "basis": "XNYS_SESSIONS",
+    "basis_rule": "exchange sessions after the session date up to and including the expiry (options.calendar.OptionExchangeCalendar.sessions_between); the expiry day itself is 0. Nov 25 2026 -> Nov 27 2026 is 1 (Thanksgiving). The calendar-day DTE is recorded beside it.",
+    "minimum": 1,
+    "maximum": 45,
+    "preferred": [7, 21],
+    "keep_nearest_expiry": true
+  },
+  "delta": {
+    "source": "the provider delta on the chain observation (RB1); a contract without one is skipped with DELTA_MISSING, never estimated",
+    "abs_minimum": 0.30,
+    "abs_maximum": 0.65,
+    "target_abs": 0.50
+  },
+  "quote": {
+    "source": "the current chain capture's bid / ask (age recorded, not filtered)",
+    "bid_above": 0,
+    "ask_above_bid": true,
+    "max_spread_fraction_of_mid": 0.15
+  },
+  "rank": {
+    "expiries": ["the nearest eligible expiry (kept even outside the preferred band)", "preferred-band expiries, nearest first", "the other eligible expiries, nearest first"],
+    "strikes": ["abs(abs delta - target_abs) ascending", "spread fraction of mid ascending", "contract ticker ascending"]
+  },
+  "selection": {
+    "strikes_per_expiry": 2,
+    "expiries_per_signal": 3,
+    "per_signal_cap": 6,
+    "per_window_cap": 24,
+    "window_order": "expressions with a signal found as of this cutoff first, then the newest signal, then underlyer and side; slots taken round-robin across expressions",
+    "per_window_cap_reason": "the trade pass's first-page cap (340 of 400 requests per window) bound in every Nov 25 window; a requested contract takes a slot in it ahead of quote-only top-ups and discoveries. 24 is 7 % of it; the 40 upper bound would be 12 %"
+  },
+  "not_in_v1": ["protective legs for spreads", "quote age as a filter (a 120-300 s chain quote can only locate a contract)", "open interest preference", "bound contracts preferred over broad ones"],
+  "read": {
+    "inputs": "the window role's OS inputs: the 15 prior daily bars of the OS equity context (1d RAW_UNADJUSTED RTH, load_equity_history_cursor over the history binding's source cohort, checked at the Equity cutoff) and the session's last 9 final LIVE_OBSERVED 5m bars known by the Equity receipt's known_by, ending by the Equity cutoff",
+    "statement_timeout_seconds": 10,
+    "daily_read_budget_seconds": 20,
+    "daily_cache": "per session and history source: the 15 prior sessions do not change inside a session; a name still missing is read again at the next window within the budget"
+  }
+}

@@ -468,6 +468,8 @@ def test_record_line_classifies_every_detected_event_after_the_floor_and_0dte_ga
 
 
 def test_record_with_floor_and_0dte_record_classifies_what_today_detects(monkeypatch, capsys):
+    # The floor and the 0DTE gate are permanent since r189: their old RECORD values no longer turn them off, so the
+    # line classifies the 3 events they keep (5 while RECORD gates dropped nothing).
     lane = _lane(monkeypatch, floor="RECORD", zero_dte="RECORD")
     monkeypatch.setenv(O1_IDENTITY_SETTING, "RECORD")
     _bar_read(monkeypatch, _bars(FALLING, prior_close=345))
@@ -475,7 +477,7 @@ def test_record_with_floor_and_0dte_record_classifies_what_today_detects(monkeyp
     capsys.readouterr()
     _execute(monkeypatch, attached, "RECORD")
     (line,) = _lines(capsys.readouterr().err)
-    assert line["detected"] == 5  # RECORD gates drop nothing: every event today detects is classified
+    assert line["detected"] == 3  # what the permanent floor and 0DTE gate leave: every one is classified
 
 
 def test_aggressor_off_means_flow_unknown_not_loaded(monkeypatch, capsys):

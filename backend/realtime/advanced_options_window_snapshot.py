@@ -9,39 +9,31 @@ serializable transactions run: one window connection took 591-7,149 SIReadLocks 
 Nov 16 (live max_pred_locks_per_transaction 64; Nov 13 crashed at ~38,600, R71). R71 fixed the same shape for Stock
 Alerts (b80fc4e): build in a REPEATABLE READ READ ONLY snapshot, keep SERIALIZABLE only for the short write.
 
-`REALTIME_V3_WINDOW_INPUT_SNAPSHOT` on the Options window (`realtime-v3-options-p8-window`):
-| OFF (default, unset, blank) | today, byte for byte: every transaction as before |
-| ON | reference / rolling / mark `produce()`: assemble in REPEATABLE READ READ ONLY (the preflight's own transaction
-       shape), then one short SERIALIZABLE transaction that persists the assembled state (the persist functions keep
-       their own conflict checks: an existing row that differs still raises, a diverged rolling checkpoint is still
-       AdvancedOptionsWindowRetryDiverged); native `load()`: REPEATABLE READ READ ONLY instead of SERIALIZABLE READ ONLY;
-       the window's other read-only reads at the default isolation (flow evidence, Equity receipt, runtime policy,
-       reference generation): REPEATABLE READ READ ONLY |
-Anything else and the window service refuses to start (never silently OFF).
+On the Options window, permanent since r189 (Nov 26 2026; was REALTIME_V3_WINDOW_INPUT_SNAPSHOT=ON, live since Nov 19):
+reference / rolling / mark `produce()` assemble in REPEATABLE READ READ ONLY (the preflight's own transaction shape),
+then one short SERIALIZABLE transaction persists the assembled state (the persist functions keep their own conflict
+checks: an existing row that differs still raises, a diverged rolling checkpoint is still
+AdvancedOptionsWindowRetryDiverged); native `load()` reads in REPEATABLE READ READ ONLY instead of SERIALIZABLE READ
+ONLY; the window's other read-only reads at the default isolation (flow evidence, Equity receipt, runtime policy,
+reference generation) read in REPEATABLE READ READ ONLY.
 
 What does not change: what is read (same SQL, same plans, same bounds: the inputs of a window are bounded by its cutoff,
 committed offsets and receipts), what is written, the retry policy (40001 / 40P01, same attempts and back-off around
 the assemble + write), every stage after the claim (claims, gates, cycle writes, publication keep their isolation).
-A snapshot read cannot fail with a serialization error, so ON also removes those retries from the reads.
+A snapshot read cannot fail with a serialization error, so those retries are gone from the reads.
 """
 from __future__ import annotations
 
-import os
 from contextlib import contextmanager
 from typing import Mapping
 
-WINDOW_INPUT_SNAPSHOT_SETTING = "REALTIME_V3_WINDOW_INPUT_SNAPSHOT"
 SNAPSHOT_ISOLATION = "REPEATABLE READ"
-_VALUES = ("OFF", "ON")
 
 
 def window_input_snapshot_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """`REALTIME_V3_WINDOW_INPUT_SNAPSHOT`; unset or blank is OFF. Anything but OFF or ON raises."""
-    raw = (os.environ if environ is None else environ).get(WINDOW_INPUT_SNAPSHOT_SETTING)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in _VALUES:
-        raise ValueError(f"{WINDOW_INPUT_SNAPSHOT_SETTING} must be OFF or ON, not {raw!r}")
-    return value == "ON"
+    """Always True: permanent since r189 (was REALTIME_V3_WINDOW_INPUT_SNAPSHOT=ON on the window; the key is ignored).
+    Kept as a function for the callers' existing call sites."""
+    return True
 
 
 class SnapshotReadProvider:
@@ -88,6 +80,6 @@ def snapshot_then_write(provider, role, assemble, persist):
 
 
 __all__ = [
-    "SNAPSHOT_ISOLATION", "SnapshotReadProvider", "WINDOW_INPUT_SNAPSHOT_SETTING", "snapshot_then_write",
+    "SNAPSHOT_ISOLATION", "SnapshotReadProvider", "snapshot_then_write",
     "window_input_reads", "window_input_snapshot_enabled",
 ]

@@ -51,7 +51,8 @@ from test_advanced_options_cycle import _gate_and_receipt
 
 UTC = timezone.utc
 CUTOFF = datetime(2026, 11, 16, 18, 0, tzinfo=UTC)
-POLICY_DEFAULT_SHA256 = "00cd2392eba84adbefb9b1e9ef5a348ba1576c1582d9cef21544e305f1e51d4b"
+# The v2 policy with the OS zero-DTE gate (permanent ON since r189; the gate-off hash was 00cd2392...).
+POLICY_DEFAULT_SHA256 = "32a148310e109caac74d71163a87b8b58fcdaac36345e8044aae87a01d260b33"
 # flow20 (Nov 17): its settings, cleared at every process start below.
 FLOW20_SETTINGS = ("REALTIME_V3_OS_PARTICIPATION_FLOW20_MIN_NET_PREMIUM",
                    "REALTIME_V3_OS_PARTICIPATION_FLOW20_MIN_IMBALANCE_PCT",
@@ -91,13 +92,11 @@ CALL = "O:NVDA261120C00180000"
 
 # --- switch and policy -----------------------------------------------------------------------------------------------
 
-def test_switch_values_and_loud_failure():
-    assert os_participation_mode({}) is OSParticipationMode.OFF
-    assert os_participation_mode({OS_PARTICIPATION_SETTING: " record "}) is OSParticipationMode.RECORD
-    assert os_participation_mode({OS_PARTICIPATION_SETTING: "On"}) is OSParticipationMode.ON
-    for bad in ("YES", "1", "RECORDED", "SHADOW"):
-        with pytest.raises(ValueError, match=OS_PARTICIPATION_SETTING):
-            os_participation_mode({OS_PARTICIPATION_SETTING: bad})
+def test_participation_is_permanently_on_whatever_the_old_key_says():
+    # Permanent since r189 (was REALTIME_V3_OS_PARTICIPATION=ON on the window): the key is ignored and never raises.
+    for value in (None, "OFF", " record ", "On", "SHADOW"):
+        assert os_participation_mode({} if value is None else {OS_PARTICIPATION_SETTING: value}) is (
+            OSParticipationMode.ON)
 
 
 def test_policy_hash_names_floor_and_alternative_thresholds():
@@ -118,7 +117,7 @@ def test_policy_hash_names_floor_and_alternative_thresholds():
             os_participation_policy_from({key: bad})
 
 
-@pytest.mark.parametrize("key", (OS_PARTICIPATION_SETTING, OS_PARTICIPATION_ALT_MIN_ASK_PREMIUM_SETTING))
+@pytest.mark.parametrize("key", (OS_PARTICIPATION_ALT_MIN_ASK_PREMIUM_SETTING,))
 def test_window_service_refuses_to_start_with_an_invalid_value(monkeypatch, key):
     from scripts import run_advanced_options_v3_production as cli
 
@@ -129,7 +128,7 @@ def test_window_service_refuses_to_start_with_an_invalid_value(monkeypatch, key)
     monkeypatch.setenv(key, "-1")
     with pytest.raises(ValueError, match=key):
         cli._docker_service_main(["--docker-service-kind", "WINDOW", "--continuous"])
-    monkeypatch.setenv(key, "RECORD" if key == OS_PARTICIPATION_SETTING else "75000")
+    monkeypatch.setenv(key, "75000")
     os_participation_policy.cache_clear()
     with pytest.raises(AssertionError, match="PROVIDER_REACHED"):
         cli._docker_service_main(["--docker-service-kind", "WINDOW", "--continuous"])

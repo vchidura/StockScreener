@@ -2596,6 +2596,10 @@ def test_market_state_retries_only_failed_logical_shard(
         "_wait_registration",
         lambda *_args, **_kwargs: registration,
     )
+    # The R67 late start is permanent on the V3 loop since r189: an empty journal (no late point, no first-frame start)
+    # skips no window, so the V3 loop keeps the P8 loop's outcome.
+    monkeypatch.setattr(roles_module, "options_first_frame_start", lambda *_args, **_kwargs: (False, None))
+    monkeypatch.setattr(roles_module, "options_late_start_point", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         roles_module,
         "_registration",

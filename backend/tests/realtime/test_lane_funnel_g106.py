@@ -118,27 +118,32 @@ def _o1(monkeypatch, rows=o1g.ROWS, funnel_mode=None, episodes=None, **modes):
 
 def test_o1_off_is_today_byte_for_byte_and_record_changes_nothing(monkeypatch, capsys):
     unset = _o1(monkeypatch)
-    assert capsys.readouterr().err == ""
+    unset_err = capsys.readouterr().err
+    # Since r189 the O1 debit vertical, liquidity floor and 0DTE gate are permanent ON: their own record lines appear
+    # in every run; the funnel OFF adds none of its own.
+    assert FUNNEL not in _events(unset_err)
     explicit = _o1(monkeypatch, funnel_mode="OFF")
-    assert capsys.readouterr().err == "" and explicit == unset
+    assert capsys.readouterr().err == unset_err and explicit == unset
     record = _o1(monkeypatch, funnel_mode="RECORD")
     err = capsys.readouterr().err
     assert record == unset  # identical evaluations, payloads, packages and lane state
-    assert _events(err) == [FUNNEL]
+    assert _events(err) == _events(unset_err) + [FUNNEL]
     (line,) = _lines(err)
     assert line["lane"] == "O1" and line["mode"] == "RECORD" and line["contract"] == "lane-funnel-record-v1"
     assert [stage["stage"] for stage in line["stages"]] == [
         "events", "assessed", "ratio_qualified", "liquidity_floor", "zero_dte", "aggressor", "packaged", "selected",
         "alerts", "published"]
-    # Five events, all detected, gates OFF (pass-through, not applied), five single-contract packages, all selected;
-    # the two LONG_CALL events are one alert; the session's alerts were not read (episodes OFF): published unknown.
-    assert _counts(line) == [("events", 5), ("assessed", 5), ("ratio_qualified", 5), ("liquidity_floor", 5),
-                             ("zero_dte", 5), ("aggressor", 5), ("packaged", 5), ("selected", 5), ("alerts", 4),
+    # Five events, all detected; the floor (ON since r189) takes the thin put and the 0DTE gate (ON since r189) the 0DTE
+    # call; the aggressor gate is OFF (pass-through); three single-contract packages, all selected; the two LONG_CALL
+    # events are one alert; the session's alerts were not read (episodes OFF): published unknown.
+    assert _counts(line) == [("events", 5), ("assessed", 5), ("ratio_qualified", 5), ("liquidity_floor", 4),
+                             ("zero_dte", 3), ("aggressor", 3), ("packaged", 3), ("selected", 3), ("alerts", 2),
                              ("published", None)]
     stages = _stages(line)
-    assert all(stages[name]["applied"] is False and stages[name]["mode"] == "OFF"
-               for name in ("liquidity_floor", "zero_dte", "aggressor"))
-    assert stages["packaged"]["detail"] == {"single": 5}
+    assert all(stages[name]["applied"] is True and stages[name]["mode"] == "ON"
+               for name in ("liquidity_floor", "zero_dte"))
+    assert stages["aggressor"]["applied"] is False and stages["aggressor"]["mode"] == "OFF"
+    assert stages["packaged"]["detail"]["single"] == 3
     assert stages["published"]["detail"]["stored_alerts"] == "O1_SESSION_ALERTS_NOT_READ"
     assert line["outcome"] == {"result": "UNAVAILABLE", "stage": "published", "class": "UNAVAILABLE"}
     assert "unbalanced" not in line
@@ -209,8 +214,9 @@ def test_o1_published_splits_new_from_already_published_alerts(monkeypatch, caps
     assert result == today  # the episode switch is OFF: the inputs change nothing
     (line,) = _lines(capsys.readouterr().err)
     published = _stages(line)["published"]
-    assert (published["count"], published["dropped"]) == (3, {"ZERO": {"O1_ALERT_ALREADY_PUBLISHED": 1}})
-    assert line["outcome"] == {"result": "PASSED", "stage": "published", "count": 3}
+    # Two alerts (the permanent floor and 0DTE gate take two of the five events); one was already published.
+    assert (published["count"], published["dropped"]) == (1, {"ZERO": {"O1_ALERT_ALREADY_PUBLISHED": 1}})
+    assert line["outcome"] == {"result": "PASSED", "stage": "published", "count": 1}
     failed = O1EpisodeInputs(session_date=O1_SESSION, cutoff=O1_CUTOFF, inputs_reason="O1EP_READ_FAILED")
     _o1(monkeypatch, funnel_mode="RECORD", episodes=failed)
     (line,) = _lines(capsys.readouterr().err)
@@ -222,7 +228,8 @@ def test_o1_selection_disabled_is_a_rule_rejection(monkeypatch, capsys):
     monkeypatch.setattr(adapters, "O1_PACKAGE_SELECTION_ENABLED", False)
     _o1(monkeypatch, funnel_mode="RECORD")
     (line,) = _lines(capsys.readouterr().err)
-    assert _stages(line)["selected"]["dropped"] == {"REJECTED": {"O1_PACKAGE_SELECTION_DISABLED": 5}}
+    # three packages reach selection (the permanent floor and 0DTE gate take two of the five events)
+    assert _stages(line)["selected"]["dropped"] == {"REJECTED": {"O1_PACKAGE_SELECTION_DISABLED": 3}}
     assert line["outcome"] == {"result": "STOPPED", "stage": "selected", "class": "REJECTED"}
 
 
@@ -237,7 +244,7 @@ def test_o1_record_never_raises_and_says_why(monkeypatch, capsys):
     monkeypatch.setattr(funnel, "o1_funnel_document", broken)
     assert _o1(monkeypatch, funnel_mode="RECORD") == today
     err = capsys.readouterr().err
-    assert _events(err) == [FAILED]
+    assert [event for event in _events(err) if event in (FUNNEL, FAILED)] == [FAILED]
     (line,) = _lines(err, FAILED)
     assert (line["lane"], line["status"], line["reason"]) == ("O1", "RECORD_FAILED", "RuntimeError: funnel broke")
     # An invalid value the service start would have refused: the window goes on, the line says so.
@@ -488,8 +495,8 @@ def test_f0dte_record_line_attributes_each_contract_once(monkeypatch, capsys):
     assert stages["with_prints"]["dropped"] == {"UNAVAILABLE": {"F0DTE_PRINTS_UNAVAILABLE": 1}}
     # The put fails two rules; it is counted once, under its stage's first reason.
     assert stages["triggered"]["dropped"] == {"REJECTED": {"F0DTE_PREMIUM_BELOW_THRESHOLD": 1}}
-    assert stages["delivered"]["applied"] is False and stages["delivered"]["mode"] == "RECORD"
-    assert line["outcome"] == {"result": "PASSED", "stage": "alerts", "count": 1}
+    assert stages["delivered"]["applied"] is True and stages["delivered"]["mode"] == "ON"  # F0DTE permanent ON
+    assert line["outcome"] == {"result": "PASSED", "stage": "delivered", "count": 1}  # ON: the alert is delivered
     assert line["policies"]["f0dte"]["sha256"] == f.F0DTE_POLICY.sha256 and "unbalanced" not in line
 
 

@@ -69,3 +69,17 @@ def rolled_back_connection():
             yield factory, connection
         finally:
             connection.rollback()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_provider_budget_counts():
+    """Nov 26 2026: provider_budget keeps a per-process running count of reservations; every test starts without one,
+    so a test's first reservation counts the (fake) ledger exactly, as before the running count existed."""
+    try:
+        from realtime.provider_budget import reset_provider_budget_counts
+    except Exception:  # noqa: BLE001 - a tree without the running count
+        yield
+        return
+    reset_provider_budget_counts()
+    yield
+    reset_provider_budget_counts()

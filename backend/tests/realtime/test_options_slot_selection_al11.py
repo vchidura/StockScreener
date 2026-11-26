@@ -1,8 +1,8 @@
 """G106 AL11 (Nov 18): pre-open selection of the Options watched set by the previous session's volume, RECORD first.
 
-`REALTIME_V3_OPTIONS_SLOT_SELECTION` (options-lifecycle, CAPACITY_SHARDS stage, after AL8): OFF (default) = today's
-allocation byte for byte, no read; RECORD = today's allocation stored, the rule's allocation computed and logged only;
-ON = the rule's allocation (same per-name counts), today's on any failure; invalid values refuse to start."""
+Permanent since r189 (was `REALTIME_V3_OPTIONS_SLOT_SELECTION=ON`, `..._POLICY=v3`; options-lifecycle, CAPACITY_SHARDS
+stage, after AL8): the rule's allocation (policy v3, same per-name counts), today's on any failure; the old keys are
+ignored."""
 from __future__ import annotations
 
 import json
@@ -20,7 +20,6 @@ from realtime import advanced_options_slot_selection as selection_module
 from realtime.advanced_options_activity_momentum_c6 import (
     SUCCESSOR_ACTIVITY_MOMENTUM_PROFILE_VERSION,
     V4_ACTIVITY_MOMENTUM_PROFILE_VERSION,
-    activity_momentum_allocation_payload,
     allocate_activity_momentum,
     load_activity_momentum_profile,
 )
@@ -30,18 +29,15 @@ from realtime.advanced_options_selection_c6 import OptionSide
 from realtime.advanced_options_slot_selection import (
     PREVIOUS_CHAIN_SQL,
     SLOT_SELECTION_POLICY,
+    SLOT_SELECTION_POLICY_V3,
     SLOT_SELECTION_RECORD_EVENT,
     SLOT_SELECTION_RECORD_FAILED_EVENT,
-    SLOT_SELECTION_SETTING,
-    SlotSelectionMode,
     allocate_with_slot_selection,
     load_previous_session_chain,
     previous_session_chain_from_rows,
     slot_selection_eligible,
-    slot_selection_mode,
 )
-from realtime.advanced_options_slot_side_balance import SLOT_SIDE_BALANCE_SETTING, SlotSideBalanceMode
-from realtime.contracts import canonical_sha256
+from realtime.advanced_options_slot_side_balance import SlotSideBalanceMode
 from tests.realtime.test_options_slot_side_balance_al8 import (
     GOLDEN_OFF_ALLOCATION_SHA256,
     MONDAY,
@@ -89,7 +85,7 @@ def setup():
     return profile, rows, resolution, off
 
 
-def _run(setup, mode, *, previous=None, side_balance=False, allocate=None, rows=None, emit=None, resolve=None):
+def _run(setup, *, previous=None, side_balance=False, allocate=None, rows=None, emit=None, resolve=None):
     profile, all_rows, resolution, off = setup
     rows = all_rows if rows is None else rows
     lines, calls = [], Counter()
@@ -111,7 +107,7 @@ def _run(setup, mode, *, previous=None, side_balance=False, allocate=None, rows=
         return allocate_activity_momentum(profile, **arguments)
 
     result = allocate_with_slot_selection(
-        mode=mode, used=off, profile=profile, resolution=resolution, candidates=rows, session_date=MONDAY,
+        used=off, profile=profile, resolution=resolution, candidates=rows, session_date=MONDAY,
         side_balance=side_balance, previous=load, resolve=resolve or resolve_restricted,
         allocate=allocate or allocate_restricted,
         emit=emit or (lambda event, document: lines.append((event, document))))
@@ -126,38 +122,23 @@ def _per_underlying(allocation, by_ticker):
     return Counter(by_ticker[ticker].underlying for ticker in allocation.selected_contract_tickers)
 
 
-# --- OFF: byte for byte, nothing read -------------------------------------------------------------------------------
+# --- the lines -------------------------------------------------------------------------------------------------------
 
-def test_off_returns_todays_allocation_without_reading_or_allocating(setup):
-    result, lines, calls = _run(setup, SlotSelectionMode.OFF)
-    assert result is setup[3]
-    assert result.allocation_sha256 == GOLDEN_OFF_ALLOCATION_SHA256
-    assert lines == [] and calls == Counter()
-    for raw in (None, "", " off "):
-        result, lines, calls = _run(setup, raw)
-        assert result is setup[3] and lines == [] and calls == Counter()
-
-
-# --- RECORD: today's allocation, the rule's only logged -------------------------------------------------------------
-
-def test_record_returns_todays_allocation_and_logs_summary_and_one_line_per_underlying(setup):
-    result, lines, calls = _run(setup, SlotSelectionMode.RECORD)
-    on, _lines, _calls = _run(setup, SlotSelectionMode.ON)
-    assert result is setup[3]
-    assert canonical_sha256(activity_momentum_allocation_payload(result)) == canonical_sha256(
-        activity_momentum_allocation_payload(setup[3]))
+def test_the_rule_is_used_and_logs_summary_and_one_line_per_underlying(setup):
+    result, lines, calls = _run(setup)
+    assert result is not setup[3] and result.allocation_sha256 != GOLDEN_OFF_ALLOCATION_SHA256
     assert calls == Counter({"previous": 1, "resolve": 1, "allocate": 1})
     assert [event for event, _document in lines] == [SLOT_SELECTION_RECORD_EVENT] * 3
     summary, *names = [document for _event, document in lines]
-    assert summary["part"] == "summary" and summary["mode"] == "RECORD" and summary["applied"] is False
+    assert summary["part"] == "summary" and summary["mode"] == "ON" and summary["applied"] is True
     assert summary["lines"] == 3 and summary["underlyings"] == 2 and summary["rule_applied_underlyings"] == 2
     assert summary["fallback_underlyings"] == {}
     assert summary["off_allocation_sha256"] == GOLDEN_OFF_ALLOCATION_SHA256
-    assert summary["selection_allocation_sha256"] == on.allocation_sha256 != GOLDEN_OFF_ALLOCATION_SHA256
+    assert summary["selection_allocation_sha256"] == result.allocation_sha256 != GOLDEN_OFF_ALLOCATION_SHA256
     assert summary["contracts"] == {"off": 48, "selection": 48}
     assert summary["overlap"] + summary["added"] == 48 and summary["added"] == summary["dropped"] > 0
     assert summary["previous_session"]["session_date"] == str(FRIDAY)
-    assert summary["policy"]["version"] == SLOT_SELECTION_POLICY["version"]
+    assert summary["policy"]["version"] == SLOT_SELECTION_POLICY_V3["version"]
     coverage = summary["previous_session_coverage"]
     assert coverage["selection"]["volume_share"] > coverage["off"]["volume_share"]
     assert [line["underlying"] for line in names] == ["ACME", "SPY"]
@@ -171,10 +152,10 @@ def test_record_returns_todays_allocation_and_logs_summary_and_one_line_per_unde
         assert set(line["dte_mix"]["selection"]) == {"0", "1-2", "3-4", "5-21", "22+"}
 
 
-def test_record_lines_are_json_under_the_docker_line_limit(setup, capsys):
+def test_lines_are_json_under_the_docker_line_limit(setup, capsys):
     profile, rows, resolution, off = setup
     allocate_with_slot_selection(
-        mode="RECORD", used=off, profile=profile, resolution=resolution, candidates=rows, session_date=MONDAY,
+        used=off, profile=profile, resolution=resolution, candidates=rows, session_date=MONDAY,
         side_balance=False, previous=lambda: _chain(rows), resolve=lambda r: _resolution(profile, r),
         allocate=lambda r: allocate_activity_momentum(
             profile, **{**_arguments(profile, r, r), "groups": r.groups, "resolution": r}))
@@ -183,15 +164,15 @@ def test_record_lines_are_json_under_the_docker_line_limit(setup, capsys):
     for line in err:
         event, _, body = line.partition(" ")
         assert event == SLOT_SELECTION_RECORD_EVENT
-        assert json.loads(body)["mode"] == "RECORD"
+        assert json.loads(body)["mode"] == "ON"
         assert len(line.encode()) < 16 * 1024
 
 
-def test_record_never_raises(setup):
+def test_never_raises(setup):
     def broken_allocate(_restricted):
         raise RuntimeError("restricted allocation exploded")
 
-    result, lines, _calls = _run(setup, SlotSelectionMode.RECORD, allocate=broken_allocate)
+    result, lines, _calls = _run(setup, allocate=broken_allocate)
     assert result is setup[3]
     assert [event for event, _document in lines] == [SLOT_SELECTION_RECORD_FAILED_EVENT]
     assert lines[0][1]["stage"] == "SELECTION" and "exploded" in lines[0][1]["error"]
@@ -199,7 +180,7 @@ def test_record_never_raises(setup):
     def broken_emit(_event, _document):
         raise OSError("stderr closed")
 
-    result, _lines, _calls = _run(setup, SlotSelectionMode.RECORD, emit=broken_emit)
+    result, _lines, _calls = _run(setup, emit=broken_emit)
     assert result is setup[3]
 
 
@@ -208,15 +189,18 @@ def test_record_never_raises(setup):
 def test_on_uses_the_rule_and_keeps_each_underlyings_count(setup):
     profile, rows, _resolution_, off = setup
     by_ticker = _by_ticker(setup)
-    result, lines, _calls = _run(setup, SlotSelectionMode.ON)
+    result, lines, _calls = _run(setup)
     assert result.allocation_sha256 != off.allocation_sha256
     assert _per_underlying(result, by_ticker) == _per_underlying(off, by_ticker) == Counter({"ACME": 24, "SPY": 24})
     assert lines[0][1]["applied"] is True and lines[0][1]["mode"] == "ON"
     chain = _chain(rows)
+    # Policy v3 keeps its protected legs (predicted O1-ready legs and their vertical partners) first; the v2 score order
+    # below holds for the other picks.
+    protected = {ticker for _event, line in lines[1:] for ticker, _why in line.get("protected", ())}
     for underlying in ("ACME", "SPY"):
         picked = [by_ticker[t] for t in result.selected_contract_tickers if by_ticker[t].underlying == underlying]
         same_day = [row for row in picked if row.dte_for(MONDAY) == 0]
-        rest = [row for row in picked if row.dte_for(MONDAY) > 0]
+        rest = [row for row in picked if row.dte_for(MONDAY) > 0 and row.contract_ticker not in protected]
         # SPY (DAILY_EXPIRY) keeps today's 0DTE count (calls and puts alternately, from today's admitted 0DTE
         # contracts); ACME (weekly) none.
         today_same_day = [by_ticker[t] for t in off.selected_contract_tickers
@@ -263,8 +247,8 @@ def test_the_same_day_quota_follows_todays_count(setup):
 
 def test_on_with_al8_on_alternates_calls_and_puts(setup):
     by_ticker = _by_ticker(setup)
-    plain, _lines, _calls = _run(setup, SlotSelectionMode.ON)
-    balanced, lines, _calls = _run(setup, SlotSelectionMode.ON, side_balance=True)
+    plain, _lines, _calls = _run(setup)
+    balanced, lines, _calls = _run(setup, side_balance=True)
     for underlying in ("ACME", "SPY"):
         sides = Counter(by_ticker[t].option_side for t in balanced.selected_contract_tickers
                         if by_ticker[t].underlying == underlying)
@@ -277,8 +261,7 @@ def test_on_with_al8_on_alternates_calls_and_puts(setup):
 def test_a_name_without_a_previous_chain_keeps_todays_picks(setup):
     profile, rows, _resolution_, off = setup
     by_ticker = _by_ticker(setup)
-    result, lines, _calls = _run(
-        setup, SlotSelectionMode.ON, previous=lambda: _chain(rows, skip=("ACME",)))
+    result, lines, _calls = _run(setup, previous=lambda: _chain(rows, skip=("ACME",)))
     acme_today = {t for t in off.selected_contract_tickers if by_ticker[t].underlying == "ACME"}
     acme_now = {t for t in result.selected_contract_tickers if by_ticker[t].underlying == "ACME"}
     assert acme_now == acme_today
@@ -293,14 +276,14 @@ def test_a_name_without_a_previous_chain_keeps_todays_picks(setup):
 def test_a_stale_or_empty_previous_chain_keeps_todays_picks(setup):
     rows = setup[1]
     stale_at = FRIDAY_CLOSE - timedelta(seconds=SLOT_SELECTION_POLICY["previous_chain_fresh_within_seconds"] + 60)
-    result, lines, calls = _run(setup, SlotSelectionMode.ON, previous=lambda: _chain(rows, observed_at=stale_at))
+    result, lines, calls = _run(setup, previous=lambda: _chain(rows, observed_at=stale_at))
     assert result is setup[3]  # no name applied: no restricted allocation at all
     assert calls["allocate"] == 0
     assert lines[0][1]["fallback_underlyings"] == {"ACME": "PREVIOUS_CHAIN_STALE", "SPY": "PREVIOUS_CHAIN_STALE"}
     zero = previous_session_chain_from_rows(
         [(u, t, e, 0, b, a, o) for u, t, e, _v, b, a, o in _chain_rows(rows)],
         previous_session_date=FRIDAY, previous_close=FRIDAY_CLOSE, session_date=MONDAY)
-    result, lines, _calls = _run(setup, SlotSelectionMode.ON, previous=lambda: zero)
+    result, lines, _calls = _run(setup, previous=lambda: zero)
     assert result is setup[3]
     assert set(lines[0][1]["fallback_underlyings"].values()) == {"PREVIOUS_VOLUME_EMPTY"}
 
@@ -309,12 +292,11 @@ def test_a_failed_previous_read_keeps_today_and_logs_it(setup):
     def broken():
         raise ConnectionError("database unavailable")
 
-    for mode in (SlotSelectionMode.RECORD, SlotSelectionMode.ON):
-        result, lines, _calls = _run(setup, mode, previous=broken)
-        assert result is setup[3]
-        assert lines[0][0] == SLOT_SELECTION_RECORD_FAILED_EVENT and lines[0][1]["stage"] == "PREVIOUS_CHAIN"
-        assert lines[1][0] == SLOT_SELECTION_RECORD_EVENT
-        assert set(lines[1][1]["fallback_underlyings"].values()) == {"PREVIOUS_CHAIN_UNAVAILABLE"}
+    result, lines, _calls = _run(setup, previous=broken)
+    assert result is setup[3]
+    assert lines[0][0] == SLOT_SELECTION_RECORD_FAILED_EVENT and lines[0][1]["stage"] == "PREVIOUS_CHAIN"
+    assert lines[1][0] == SLOT_SELECTION_RECORD_EVENT
+    assert set(lines[1][1]["fallback_underlyings"].values()) == {"PREVIOUS_CHAIN_UNAVAILABLE"}
 
 
 def test_a_second_shortfall_keeps_today(setup):
@@ -324,7 +306,7 @@ def test_a_second_shortfall_keeps_today(setup):
         dropped = next(row for row in restricted if row.underlying == "SPY")
         return _resolution(profile, tuple(row for row in restricted if row is not dropped))
 
-    result, lines, _calls = _run(setup, SlotSelectionMode.ON, resolve=always_lossy)
+    result, lines, _calls = _run(setup, resolve=always_lossy)
     assert result is setup[3]
     assert lines[-1][0] == SLOT_SELECTION_RECORD_FAILED_EVENT and "shortfall" in lines[-1][1]["error"]
 
@@ -333,7 +315,7 @@ def test_on_keeps_today_when_the_rule_fails(setup):
     def broken_allocate(_restricted):
         raise ValueError("restricted allocation refused")
 
-    result, lines, _calls = _run(setup, SlotSelectionMode.ON, allocate=broken_allocate)
+    result, lines, _calls = _run(setup, allocate=broken_allocate)
     assert result is setup[3]
     assert [event for event, _document in lines] == [SLOT_SELECTION_RECORD_FAILED_EVENT]
     assert lines[0][1]["kept"] == "TODAY"
@@ -351,7 +333,7 @@ def test_a_shortfall_falls_back_per_name_and_reallocates(setup):
             restricted = tuple(row for row in restricted if row is not dropped)
         return _resolution(profile, restricted)
 
-    result, lines, _calls = _run(setup, SlotSelectionMode.ON, resolve=lossy)
+    result, lines, _calls = _run(setup, resolve=lossy)
     assert len(seen) == 2
     assert lines[0][1]["fallback_underlyings"] == {"ACME": "SELECTION_SHORTFALL"}
     assert {t for t in result.selected_contract_tickers if by_ticker[t].underlying == "ACME"} == {
@@ -368,24 +350,25 @@ def test_a_thin_pool_is_topped_up_from_todays_picks(setup):
                                                                                    if row.option_side is OptionSide.CALL
                                                                                    else Decimal("-0.95"))
         for row in rows)
-    result, lines, _calls = _run(setup, SlotSelectionMode.RECORD, rows=thin)
+    result, lines, _calls = _run(setup, rows=thin)
     acme = next(line for _e, line in lines if line.get("underlying") == "ACME")
     assert acme["rule_applied"] is True and acme["selection_count"] == 24
-    assert acme["topped_up"] == 24 - sum(
-        1 for row in thin if row.underlying == "ACME" and slot_selection_eligible(row, profile, MONDAY))
-    assert result is off
+    protected = {ticker for ticker, _why in acme.get("protected", ())}
+    eligible = {row.contract_ticker for row in thin
+                if row.underlying == "ACME" and slot_selection_eligible(row, profile, MONDAY)}
+    assert acme["topped_up"] == 24 - len(eligible | protected)
+    assert result.allocation_sha256 == lines[0][1]["selection_allocation_sha256"]
 
 
-def test_helper_refuses_a_non_v4_profile_unless_off(setup):
+def test_a_non_v4_profile_keeps_today_and_reads_nothing(setup):
     _profile, rows, resolution, off = setup
     v3 = load_activity_momentum_profile(version=SUCCESSOR_ACTIVITY_MOMENTUM_PROFILE_VERSION)
+    lines = []
     assert allocate_with_slot_selection(
-        mode="OFF", used=off, profile=v3, resolution=resolution, candidates=rows, session_date=MONDAY,
-        side_balance=False, previous=None, resolve=None, allocate=None) is off
-    with pytest.raises(ValueError, match="v4 admission profile"):
-        allocate_with_slot_selection(
-            mode="RECORD", used=off, profile=v3, resolution=resolution, candidates=rows, session_date=MONDAY,
-            side_balance=False, previous=None, resolve=None, allocate=None)
+        used=off, profile=v3, resolution=resolution, candidates=rows, session_date=MONDAY,
+        side_balance=False, previous=None, resolve=None, allocate=None,
+        emit=lambda *line: lines.append(line)) is off
+    assert lines == []
 
 
 # --- the previous chain -----------------------------------------------------------------------------------------------
@@ -425,97 +408,6 @@ def test_previous_chain_is_one_query_on_the_previous_session(setup):
     assert chain.total_volume["SPY"] == sum(_previous_volume(r) for r in rows if r.underlying == "SPY")
     assert chain.state("SPY") is None and chain.state("ACME") is None and chain.state("QQQ") == (
         "PREVIOUS_CHAIN_MISSING")
-
-
-# --- the switch -------------------------------------------------------------------------------------------------------
-
-@pytest.mark.parametrize("raw, expected", [
-    (None, SlotSelectionMode.OFF), ("", SlotSelectionMode.OFF), ("  ", SlotSelectionMode.OFF),
-    ("OFF", SlotSelectionMode.OFF), ("record", SlotSelectionMode.RECORD), (" On ", SlotSelectionMode.ON),
-])
-def test_mode_values(raw, expected):
-    environ = {} if raw is None else {SLOT_SELECTION_SETTING: raw}
-    assert slot_selection_mode(environ) is expected
-
-
-@pytest.mark.parametrize("raw", ["YES", "1", "true", "VOLUME", "RECORD_ONLY", "OFF,ON"])
-def test_invalid_mode_raises_naming_the_key(raw):
-    with pytest.raises(ValueError, match=SLOT_SELECTION_SETTING):
-        slot_selection_mode({SLOT_SELECTION_SETTING: raw})
-    with pytest.raises(ValueError, match=SLOT_SELECTION_SETTING):
-        allocate_with_slot_selection(mode=raw, used=None, profile=None, resolution=None, candidates=(),
-                                     session_date=MONDAY, side_balance=False, previous=None, resolve=None,
-                                     allocate=None)
-
-
-def test_executor_refuses_an_invalid_value_and_a_non_v4_profile():
-    with pytest.raises(ValueError, match=SLOT_SELECTION_SETTING):
-        PostgresAutomaticOptionsPreparationExecutor(
-            None, api_key="k", backend_image_id="i", admission_profile_version=V4_ACTIVITY_MOMENTUM_PROFILE_VERSION,
-            slot_selection="MAYBE")
-    for mode in ("RECORD", "ON"):
-        with pytest.raises(ValueError, match=f"{SLOT_SELECTION_SETTING} requires the v4"):
-            PostgresAutomaticOptionsPreparationExecutor(
-                None, api_key="k", backend_image_id="i",
-                admission_profile_version=SUCCESSOR_ACTIVITY_MOMENTUM_PROFILE_VERSION, slot_selection=mode)
-    # A valid v4 value passes the AL11 check (the next check, the provider, then fails as before).
-    with pytest.raises(ValueError, match=r"configuration is invalid$"):
-        PostgresAutomaticOptionsPreparationExecutor(
-            None, api_key="k", backend_image_id="i", admission_profile_version=V4_ACTIVITY_MOMENTUM_PROFILE_VERSION,
-            slot_selection="ON")
-
-
-class _Constructed(Exception):
-    pass
-
-
-def _run_lifecycle_main(monkeypatch, value):
-    from scripts import run_advanced_options_v3_lifecycle as resident
-
-    seen = {}
-
-    def executor(*_args, **kwargs):
-        seen.update(kwargs)
-        raise _Constructed
-
-    monkeypatch.setenv("POLYGON_API_KEY", "offline-fixture")
-    monkeypatch.setenv("REALTIME_V3_OPTIONS_ADMISSION_PROFILE", V4_ACTIVITY_MOMENTUM_PROFILE_VERSION)
-    monkeypatch.delenv(SLOT_SIDE_BALANCE_SETTING, raising=False)
-    if value is None:
-        monkeypatch.delenv(SLOT_SELECTION_SETTING, raising=False)
-    else:
-        monkeypatch.setenv(SLOT_SELECTION_SETTING, value)
-    monkeypatch.setattr(resident, "dotenv_values", lambda *_: {})
-    monkeypatch.setattr(resident, "_provider", lambda: (SimpleNamespace(), SimpleNamespace(closeall=lambda: None)))
-    monkeypatch.setattr(resident, "PostgresAutomaticOptionsPreparationExecutor", executor)
-    args = ["--database", "stocks_realtime_v2", "--confirm-database-name", "stocks_realtime_v2", "--continuous",
-            "--execute"]
-    return resident, seen, args
-
-
-@pytest.mark.parametrize("value, expected", [
-    (None, SlotSelectionMode.OFF), ("RECORD", SlotSelectionMode.RECORD), ("on", SlotSelectionMode.ON)])
-def test_lifecycle_service_passes_the_switch(monkeypatch, value, expected):
-    resident, seen, args = _run_lifecycle_main(monkeypatch, value)
-    with pytest.raises(_Constructed):
-        resident.main(args)
-    assert seen["slot_selection"] is expected
-    assert seen["slot_side_balance"] is SlotSideBalanceMode.OFF
-
-
-def test_lifecycle_service_refuses_to_start_on_an_invalid_value(monkeypatch):
-    resident, seen, args = _run_lifecycle_main(monkeypatch, "VOLUME")
-    with pytest.raises(ValueError, match=SLOT_SELECTION_SETTING):
-        resident.main(args)
-    assert seen == {}
-
-
-def test_setting_line(capsys):
-    selection_module.log_slot_selection_setting(SlotSelectionMode.RECORD)
-    event, _, body = capsys.readouterr().err.strip().partition(" ")
-    assert event == "OPTIONS_SLOT_SELECTION_SETTING"
-    assert json.loads(body) == {"mode": "RECORD", "setting": SLOT_SELECTION_SETTING,
-                                "policy_version": SLOT_SELECTION_POLICY["version"]}
 
 
 # --- the executor: _allocate_capture end to end on a synthetic v4 capture ----------------------------------------------
@@ -626,69 +518,68 @@ def _allocate(executor, capture):
     return executor._allocate_capture(claim, json.loads(json.dumps(capture)))
 
 
+def _record_lines(text):
+    out = []
+    for line in text.splitlines():
+        event, _, body = line.partition(" ")
+        if event == SLOT_SELECTION_RECORD_EVENT and body.startswith("{"):
+            out.append(json.loads(body))
+    return out
+
+
 @pytest.fixture(scope="module")
 def executor_runs():
+    import io
+    from contextlib import redirect_stderr
+
     capture = _raw_capture()
     runs = {}
-    for label, attributes in (
-        ("legacy", {}),
-        ("OFF", {"_slot_selection": SlotSelectionMode.OFF}),
-        ("RECORD", {"_slot_selection": SlotSelectionMode.RECORD}),
-        ("ON", {"_slot_selection": SlotSelectionMode.ON}),
-        ("ON+AL8", {"_slot_selection": SlotSelectionMode.ON, "_slot_side_balance": SlotSideBalanceMode.ON}),
-        ("AL8", {"_slot_side_balance": SlotSideBalanceMode.ON}),
-    ):
+    for label, attributes in (("default", {}), ("AL8", {"_slot_side_balance": SlotSideBalanceMode.ON})):
         executor = _executor(capture, **attributes)
-        filtered, allocation = _allocate(executor, capture)
-        runs[label] = (filtered, allocation, executor._provider.previous_reads)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            filtered, allocation = _allocate(executor, capture)
+        runs[label] = (filtered, allocation, executor._provider.previous_reads, _record_lines(stderr.getvalue()))
     return runs
 
 
-def test_executor_off_is_byte_identical_and_reads_nothing(executor_runs):
-    legacy_capture, legacy, _reads = executor_runs["legacy"]
-    for label in ("OFF", "RECORD"):
-        filtered, allocation, reads = executor_runs[label]
-        assert allocation.allocation_sha256 == legacy.allocation_sha256
-        assert filtered["semantic_sha256"] == legacy_capture["semantic_sha256"]
-        assert canonical_sha256(filtered) == canonical_sha256(legacy_capture)
-        assert reads == (0 if label == "OFF" else 1)
-    assert executor_runs["legacy"][2] == 0
-
-
-def test_executor_on_stores_the_rule_set_within_the_same_capacity(executor_runs):
-    legacy_capture, legacy, _reads = executor_runs["legacy"]
-    for label in ("ON", "ON+AL8"):
-        filtered, allocation, reads = executor_runs[label]
-        assert reads == 1
-        assert allocation.allocation_sha256 != legacy.allocation_sha256
+def test_executor_stores_the_rule_set_within_the_same_capacity(executor_runs):
+    for label in ("default", "AL8"):
+        filtered, allocation, reads, lines = executor_runs[label]
+        summary, *names = lines
+        assert reads == 1 and summary["part"] == "summary" and summary["applied"] is True
+        assert allocation.allocation_sha256 == summary["selection_allocation_sha256"] != (
+            summary["off_allocation_sha256"])
+        assert summary["policy_version"] == SLOT_SELECTION_POLICY_V3["version"]
         assert set(filtered["selected_snapshots"]) == set(allocation.selected_contract_tickers)
         assert filtered["activity_momentum_allocation"]["allocation_sha256"] == allocation.allocation_sha256
-        names = Counter(ticker[2:6].rstrip("0123456789") for ticker in allocation.selected_contract_tickers)
-        legacy_names = Counter(ticker[2:6].rstrip("0123456789") for ticker in legacy.selected_contract_tickers)
-        assert names == legacy_names
-        assert len(allocation.selected_contract_tickers) == len(legacy.selected_contract_tickers)
-        def dte(ticker):
-            return (date(2000 + int(ticker[-15:-13]), int(ticker[-13:-11]), int(ticker[-11:-9])) - MONDAY).days
-
-        dtes = Counter(dte(t) for t in allocation.selected_contract_tickers)
-        assert dtes[3] == dtes[4] == 0
+        assert summary["contracts"]["off"] == summary["contracts"]["selection"] == len(
+            allocation.selected_contract_tickers)
+        for line in names:
+            assert line["selection_count"] == line["off_count"]
+        assert summary["dte_mix"]["selection"]["3-4"] == 0
         # SPY (daily expiries) keeps today's 0DTE count; AAPL (weekly) has none either way.
-        legacy_same_day = sum(1 for t in legacy.selected_contract_tickers if t.startswith("O:SPY") and dte(t) == 0)
-        assert legacy_same_day > 2
-        assert sum(1 for t in allocation.selected_contract_tickers if t.startswith("O:SPY") and dte(t) == 0) == (
-            legacy_same_day)
-    sides = Counter(t[-9] for t in executor_runs["ON+AL8"][1].selected_contract_tickers)
+        spy = next(line for line in names if line["underlying"] == "SPY")
+        assert spy["dte_mix"]["off"]["0"] > 2 and spy["dte_mix"]["selection"]["0"] == spy["dte_mix"]["off"]["0"]
+    sides = Counter(t[-9] for t in executor_runs["AL8"][1].selected_contract_tickers)
     assert sides["C"] == sides["P"]
 
 
-def test_allocate_capture_routes_through_the_switch():
-    """OFF skips the AL11 path entirely (no read, no call); executors built with __new__ have no attribute and read
-    OFF; the AL8 helper still makes today's allocation first."""
+def test_the_retired_keys_change_nothing(monkeypatch, executor_runs):
+    """r189: REALTIME_V3_OPTIONS_SLOT_SELECTION / ..._POLICY are no longer read: OFF / v2 still give the v3 selection."""
+    monkeypatch.setenv("REALTIME_V3_OPTIONS_SLOT_SELECTION", "OFF")
+    monkeypatch.setenv("REALTIME_V3_OPTIONS_SLOT_SELECTION_POLICY", "v2")
+    capture = _raw_capture()
+    _filtered, allocation = _allocate(_executor(capture), capture)
+    assert allocation.allocation_sha256 == executor_runs["default"][1].allocation_sha256
+
+
+def test_allocate_capture_always_runs_the_selection_after_al8():
     import inspect
 
     from realtime import advanced_options_automatic_preparation as preparation
 
     source = inspect.getsource(preparation.PostgresAutomaticOptionsPreparationExecutor._allocate_capture)
-    assert source.index("allocate_with_side_balance(") < source.index("self._slot_selection_allocation(")
-    assert '"_slot_selection"' in source and "SlotSelectionMode.OFF" in source
-    assert "if slot_selection is not SlotSelectionMode.OFF:" in source
+    assert source.index("allocate_with_side_balance(") < source.index("return self._slot_selection_allocation(")
+    assert '"_slot_selection"' not in source and "SlotSelectionMode" not in source
+

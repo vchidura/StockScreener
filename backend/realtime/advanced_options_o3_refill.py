@@ -57,13 +57,9 @@ class O3RefillMode(str, Enum):
 
 
 def o3_refill_mode(environ: Mapping[str, str] | None = None) -> O3RefillMode:
-    """`REALTIME_V3_O3_REFILL`; unset or blank is OFF. Anything but OFF, RECORD or ON raises (never silently OFF)."""
-    raw = (os.environ if environ is None else environ).get(O3_REFILL_SETTING)
-    value = (raw or "").strip().upper() or O3RefillMode.OFF.value
-    try:
-        return O3RefillMode(value)
-    except ValueError:
-        raise ValueError(f"{O3_REFILL_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+    """Permanent since r189 (Nov 26 2026): was REALTIME_V3_O3_REFILL=ON
+    on the Options window, live since Nov 19; the key is ignored."""
+    return O3RefillMode.ON
 
 
 def o3_refill_mode_or_off() -> O3RefillMode:

@@ -31,7 +31,7 @@ from realtime.contracts import canonical_json, canonical_sha256
 from realtime.preflight import DetectorFamily
 
 SETTING = "REALTIME_V3_SLIM_REJECTED_EVIDENCE"
-CAP = "REALTIME_V3_EVIDENCE_OBSERVATION_CAP"
+CAP = "REALTIME_V3_EVIDENCE_OBSERVATION_CAP"  # ignored since r189: the window keeps the newest 50 prints (+ own event)
 
 
 # --- the switch ----------------------------------------------------------------------------------------------------
@@ -127,7 +127,7 @@ def test_off_and_unset_build_the_full_documents(monkeypatch):
     assert off.batch_sha256 == unset.batch_sha256
     assert all(type(row) is AdvancedOptionsFlowPackageEvidence for row in off.evidences)
     assert [row.evidence_sha256 for row in off.evidences] == [row.evidence_sha256 for row in unset.evidences]
-    assert unset_rows[evaluations[0].evaluation_id].flow_observations == rows
+    assert unset_rows[evaluations[0].evaluation_id].flow_observations == rows[-50:]  # the r110 cap, permanent
 
 
 # --- ON ------------------------------------------------------------------------------------------------------------
@@ -156,10 +156,11 @@ def test_on_stores_the_own_print_and_the_count_and_digest_of_the_rest(monkeypatc
     oldest = _evaluation("rejected-oldest", rows[0].event_id)
     _off, off_rows = _build(monkeypatch, {}, rows, newest, oldest)
     _on, on_rows = _build(monkeypatch, {SETTING: "ON"}, rows, newest, oldest)
-    for evaluation, own in ((newest, rows[-1]), (oldest, rows[0])):
+    # the full document carries the r110-capped prints: the newest 50, plus the own event when it is older (51)
+    for evaluation, own, carried in ((newest, rows[-1], 50), (oldest, rows[0], 51)):
         full, light = off_rows[evaluation.evaluation_id], on_rows[evaluation.evaluation_id]
         assert light.flow_observations == (own,)
-        assert light.flow_observation_count == len(full.flow_observations) == 121
+        assert light.flow_observation_count == len(full.flow_observations) == carried
         assert light.flow_observations_sha256 == slim.flow_observations_digest(
             row.observation_sha256 for row in full.flow_observations)
         assert light.selection_status == "NOT_SELECTED" and light.package is None and light.package_mark is None
@@ -170,7 +171,8 @@ def test_on_stores_the_own_print_and_the_count_and_digest_of_the_rest(monkeypatc
         assert light.event_id == evaluation.event_id
         assert light.evaluation_payload_sha256 == evaluation.payload_sha256
         assert light.evidence_sha256 != full.evidence_sha256
-        assert len(canonical_json(light.identity)) * 20 < len(canonical_json(full.identity))
+        # the full document carries the r110-capped 50 prints (121 before r189 made the cap permanent): ~19x larger
+        assert len(canonical_json(light.identity)) * 15 < len(canonical_json(full.identity))
 
 
 def test_on_with_the_r110_cap_counts_the_capped_prints(monkeypatch):
@@ -190,9 +192,9 @@ def test_an_event_that_is_not_a_stored_print_carries_no_print(monkeypatch):
     evaluation = _evaluation("rejected-unstored", uuid5(NAMESPACE_URL, "r109-unstored-event"))
     _off, off_rows = _build(monkeypatch, {}, rows, evaluation)
     _on, on_rows = _build(monkeypatch, {SETTING: "ON"}, rows, evaluation)
-    assert len(off_rows[evaluation.evaluation_id].flow_observations) == 121  # the underlyer's prints
+    assert len(off_rows[evaluation.evaluation_id].flow_observations) == 50  # the underlyer's newest 50 (r110 cap)
     light = on_rows[evaluation.evaluation_id]
-    assert light.flow_observations == () and light.flow_observation_count == 121
+    assert light.flow_observations == () and light.flow_observation_count == 50
 
 
 def test_os_v2_rejected_evaluation_counts_its_one_fallback_print(monkeypatch):

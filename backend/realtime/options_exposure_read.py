@@ -1,5 +1,5 @@
 """G106 OV1 (Nov 16): dealer exposure per underlying for the Options Overview page, from the stored chain capture
-(`rt.option_breadth_current`), behind `REALTIME_V2_OPTIONS_EXPOSURE_READ` (off by default: the route answers 404).
+(`rt.option_breadth_current`). Permanent since r189 (Nov 26 2026); was REALTIME_V2_OPTIONS_EXPOSURE_READ=ON.
 
 Design: `docs/g106/G106_OV1_OPTIONS_OVERVIEW.md`. Per contract, exposure = greek x weight x 100 x dealer sign, in
 dollars (gamma: per 1% move, x spot^2 x 0.01; delta: x spot), summed per strike, per expiry and per strike x expiry.
@@ -24,7 +24,6 @@ from typing import Mapping
 
 import numpy as np
 
-OPTIONS_EXPOSURE_READ_SWITCH = "REALTIME_V2_OPTIONS_EXPOSURE_READ"
 OPTIONS_EXPOSURE_GREEKS_SWITCH = "REALTIME_V2_OPTIONS_EXPOSURE_GREEKS"
 EXPOSURE_READ_CONTRACT = "options-exposure-read-v1"
 IMPLEMENTED_GREEKS = ("gamma", "delta")
@@ -62,11 +61,6 @@ DEFINITIONS = (
     "weight, which is an estimate. Coverage is the captured band (about +/-20% of spot, expiries up to about 60 days), "
     "not the full listed chain."
 )
-
-
-def options_exposure_read_enabled(environment=None) -> bool:
-    value = (os.environ if environment is None else environment).get(OPTIONS_EXPOSURE_READ_SWITCH, "OFF")
-    return str(value).strip().upper() == "ON"
 
 
 def enabled_greeks(environment=None) -> tuple[str, ...]:

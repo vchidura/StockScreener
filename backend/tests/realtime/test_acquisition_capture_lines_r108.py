@@ -227,7 +227,6 @@ def test_an_observer_that_raises_never_stops_the_capture(tmp_path, monkeypatch, 
 def test_the_service_loop_prints_capturing_after_waiting(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("REALTIME_V2_ADVANCED_JOURNAL_DIR", str(tmp_path))
     monkeypatch.setenv("POLYGON_API_KEY", "test-key")
-    monkeypatch.delenv(runtime.LOCAL_BACKOFF_SETTING, raising=False)
     monkeypatch.setattr(script, "CAPTURE_POLL_SECONDS", 0.01)
     monkeypatch.setattr(script, "CAPTURE_HEARTBEAT_SECONDS", 0.05)
     monkeypatch.setattr(script, "validate_target_database_v2", lambda *a, **k: None)

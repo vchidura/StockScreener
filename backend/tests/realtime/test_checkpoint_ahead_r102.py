@@ -1,4 +1,5 @@
-"""G102 R102 (Nov 19): a window whose resident consumer is already past its planned offset ends at once (ON only).
+"""G102 R102 (Nov 19): a window whose resident consumer is already past its planned offset ends at once (permanent
+since r189; was REALTIME_V3_CHECKPOINT_AHEAD=ON).
 
 Nov 19 E:18:00 (window d6bc781e): completions at 19,724,996 (the journal's barrier for 18:05:00), the market-state
 checkpoint and option heads past it at the rolling check; the window deferred to its 18:10:00 deadline and held both
@@ -15,10 +16,8 @@ import pytest
 
 from realtime import advanced_options_p8_production as production
 from realtime.advanced_options_checkpoint_ahead import (
-    CHECKPOINT_AHEAD_SETTING,
     CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW,
     checkpoint_ahead_ends_window,
-    checkpoint_ahead_mode,
 )
 from realtime.advanced_options_control_plane import CANONICAL_MARKET_STATE_OWNER
 from realtime.advanced_options_mark_producer import (
@@ -45,11 +44,14 @@ MARKET_OFFSET = 19_724_996
 FLOW_OFFSET = 11_330_748
 
 
+OLD_KEY = "REALTIME_V3_CHECKPOINT_AHEAD"  # ignored since r189
+
+
 def _set_mode(monkeypatch, mode):
     if mode is None:
-        monkeypatch.delenv(CHECKPOINT_AHEAD_SETTING, raising=False)
+        monkeypatch.delenv(OLD_KEY, raising=False)
     else:
-        monkeypatch.setenv(CHECKPOINT_AHEAD_SETTING, mode)
+        monkeypatch.setenv(OLD_KEY, mode)
 
 
 def _plan():
@@ -84,52 +86,33 @@ def _check(plan, rows):
     return digests, evidence, _result(plan, evidence, None)
 
 
-# --- the switch --------------------------------------------------------------------
+# --- permanent: the old key has no effect --------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("raw", "mode"),
-    ((None, "OFF"), ("", "OFF"), ("  ", "OFF"), ("off", "OFF"), ("record", "RECORD"), (" ON ", "ON")),
-)
-def test_mode_values(raw, mode):
-    environ = {} if raw is None else {CHECKPOINT_AHEAD_SETTING: raw}
-    assert checkpoint_ahead_mode(environ) == mode
+@pytest.mark.parametrize("old_key", (None, "OFF", "RECORD", "ON", "junk"))
+def test_the_old_key_changes_nothing(monkeypatch, old_key):
+    _set_mode(monkeypatch, old_key)
+    plan = _plan()
+    _digests, evidence, result = _check(plan, _rows(plan, market=MARKET_OFFSET + 504))
+    assert result.reason_codes == (AHEAD, MISMATCH) and evidence[0].reason_codes == (AHEAD, MISMATCH)
+    assert checkpoint_ahead_ends_window(AdvancedOptionsRollingPreflightBlocked(result)) is True
 
 
-@pytest.mark.parametrize("raw", ("1", "TRUE", "ENABLED", "OFFF"))
-def test_an_unknown_value_refuses(raw):
-    with pytest.raises(ValueError, match=CHECKPOINT_AHEAD_SETTING):
-        checkpoint_ahead_mode({CHECKPOINT_AHEAD_SETTING: raw})
-
-
-def test_the_window_service_checks_the_switch_at_start():
+def test_the_window_service_no_longer_checks_a_switch():
     from scripts import run_advanced_options_v3_production as script
 
-    assert "checkpoint_ahead_mode()" in inspect.getsource(script)
+    assert "checkpoint_ahead_mode" not in inspect.getsource(script)
 
 
 # --- the rolling check -------------------------------------------------------------
 
 
-@pytest.mark.parametrize("mode", (None, "OFF"))
-def test_off_names_nothing_new(monkeypatch, mode):
-    _set_mode(monkeypatch, mode)
-    plan = _plan()
-
-    digests, evidence, result = _check(plan, _rows(plan, market=MARKET_OFFSET + 504))
-
-    assert digests is None
-    assert result.status is RollingProducerStatus.BLOCKED
-    assert result.reason_codes == (MISMATCH,)
-    assert [row.reason_codes for row in evidence] == [(MISMATCH,), ()]
-
-
-@pytest.mark.parametrize("mode", ("RECORD", "ON"))
+@pytest.mark.parametrize("mode", ("ON",))
 @pytest.mark.parametrize(("market", "flow", "member"), (
     (MARKET_OFFSET + 504, FLOW_OFFSET, 0),
     (MARKET_OFFSET, FLOW_OFFSET + 1, 1),
 ))
-def test_record_and_on_name_a_consumer_past_the_window(monkeypatch, mode, market, flow, member):
+def test_a_consumer_past_the_window_is_named(monkeypatch, mode, market, flow, member):
     _set_mode(monkeypatch, mode)
     plan = _plan()
 
@@ -162,18 +145,6 @@ def test_a_consumer_at_the_window_is_ready_in_every_mode(monkeypatch):
 
     assert outcomes[0][0] is not None
     assert outcomes[0] == outcomes[1] == outcomes[2]
-
-
-def test_ahead_does_not_change_the_off_evidence(monkeypatch):
-    plan = _plan()
-    rows = _rows(plan, market=MARKET_OFFSET + 504)
-    _set_mode(monkeypatch, "OFF")
-    _digests, off, off_result = _check(plan, rows)
-    _set_mode(monkeypatch, None)
-    _digests, unset, unset_result = _check(plan, rows)
-
-    assert off == unset
-    assert off_result.preflight_sha256 == unset_result.preflight_sha256
 
 
 # --- the window loop ---------------------------------------------------------------
@@ -245,21 +216,6 @@ def test_on_ends_the_window_at_once_and_reports_it(monkeypatch, capsys):
     assert [(row["status"], row["window_state"], row["reason_codes"]) for row in attempt_lines] == [
         ("FINISHED", "FAILED", [AHEAD]),
     ]
-
-
-@pytest.mark.parametrize("mode", (None, "OFF", "RECORD"))
-def test_off_and_record_defer_as_today(monkeypatch, mode):
-    _set_mode(monkeypatch, mode)
-    error = _rolling_blocked()
-
-    result, attempts, failed = _run(monkeypatch, (error,))
-
-    assert failed == []
-    assert next(iter(result["windows"].values())) == {
-        "status": "DEFERRED",
-        "reason_codes": list(error.result.reason_codes),
-    }
-    assert (AHEAD in error.result.reason_codes) == (mode == "RECORD")
 
 
 def test_on_defers_a_consumer_behind_the_window(monkeypatch):

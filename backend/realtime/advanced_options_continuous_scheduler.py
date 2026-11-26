@@ -543,17 +543,36 @@ def _run_schedule_cycle(
         scanned = _record_broad_scan(
             broad_scan, provider, package=package, acquisition=acquisition, equity_cutoff=receipt[1],
             window_id=target_window_id, api_key=api_key, clock=clock, transport_factory=transport_factory,
+            **_signal_context(broad_scan, binding=binding, receipt=receipt, options_cutoff=options_cutoff),
         )
         if scanned is not None:
             result["broad_scan"] = scanned
     return result
 
 
+def _signal_context(recorder, *, binding, receipt, options_cutoff):
+    """G106 RB9: what the broad scan's STOCK_SIGNAL route reads the window role's OS inputs with (the Equity receipt,
+    the Options cutoff as the decision time, the history binding's source cohort, the security ids and the Options
+    underlyings). Nothing is built or passed when that route is off (the call is the one before)."""
+    if getattr(recorder, "signal_route", None) is None:
+        return {}
+    try:
+        return {"signal_context": {
+            "equity_receipt_id": str(receipt[0]), "decision_at": options_cutoff,
+            "history_source_cohort_id": binding.history.source_cohort_id,
+            "security_ids": dict(binding.enrollment.equity_plan.security_ids),
+            "underlyings": tuple(binding.enrollment.control_plane.universe.option_underlyings),
+        }}
+    except Exception as error:  # noqa: BLE001 - the route says why it requested nothing
+        return {"signal_context": {"error": f"{type(error).__name__}: {str(error)[:160]}"}}
+
+
 def _record_broad_scan(recorder, provider, *, package, acquisition, equity_cutoff, window_id, api_key, clock,
-                       transport_factory):
+                       transport_factory, signal_context=None):
     """G106 RB (RECORD only): after the chain capture and the other lanes, store the window's versioned chain
     observations, select the broad candidates and, when REALTIME_V3_OPTIONS_REST_TRADES is RECORD, fetch their trades
-    and write the activity rows. It never changes the window and never fails the cycle."""
+    and write the activity rows. It never changes the window and never fails the cycle. `signal_context`: the RB9
+    signal route's inputs, None (and not passed on) when that route is off."""
     try:
         return recorder.record_window(
             provider, session_date=acquisition.authority.session_date, equity_cutoff=equity_cutoff,
@@ -564,6 +583,7 @@ def _record_broad_scan(recorder, provider, *, package, acquisition, equity_cutof
                 "authorization_reference": str(package["authorization_reference"]),
                 "authorized_until": acquisition.authority.acquisition_stop,
             },
+            **({} if signal_context is None else {"signal_context": signal_context}),
         )
     except Exception as error:  # noqa: BLE001 - the recorder never raises; this only guards the call itself
         return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}

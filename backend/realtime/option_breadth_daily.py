@@ -12,8 +12,8 @@ outcome research) only has value once it has accumulated.
 - `load_csv_session_cursor`: the same rows from a CSV copy of the current table (`COPY (SELECT * FROM
   rt.option_breadth_current WHERE session_date = X ...) TO STDOUT WITH (FORMAT csv, HEADER true)`, optionally gzip), for
   a session whose current rows are gone.
-- `ClosedSessionSnapshotter`: the automatic call in the Options scheduler once the session's decision stop has passed,
-  behind `REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT` (default OFF: nothing is read or written).
+- `ClosedSessionSnapshotter`: the automatic call in the Options scheduler once the session's decision stop has passed
+  (permanent since r189 (Nov 26 2026); was `REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT=ON`, now ignored).
 
 Every row keeps its capture time (`observed_at`) and says whether it belongs to its underlying's last capture of the
 session (`final_capture`, the G102 R55 rule); `snapshot_at`, `snapshot_source` and `source_reference` say when and from
@@ -26,7 +26,6 @@ import hashlib
 import io
 import json
 import logging
-import os
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Mapping
@@ -34,7 +33,6 @@ from typing import Callable, Mapping
 UTC = timezone.utc
 _LOGGER = logging.getLogger(__name__)
 
-SNAPSHOT_SWITCH = "REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT"
 SNAPSHOT_MARGIN = timedelta(minutes=20)
 CURRENT_TABLE_SOURCE = "CURRENT_TABLE"
 CSV_SOURCE = "CSV_COPY"
@@ -55,37 +53,6 @@ _CSV_STAGE = "option_breadth_csv_stage"
 
 class SessionStillOpen(ValueError):
     """The session has not closed (plus the margin) yet: its chain can still change."""
-
-
-SNAPSHOT_SETTING_EVENT = "OPTIONS_BREADTH_DAILY_SNAPSHOT_SETTING"
-SNAPSHOT_MODES = ("OFF", "ON")
-
-
-def parse_snapshot_mode(raw: object) -> str:
-    """`REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT`: unset or blank is OFF; OFF or ON in any case, spaces trimmed.
-    Anything else raises, so the Options scheduler refuses to start (as its other switches do)."""
-    if raw is not None and not isinstance(raw, str):
-        raise ValueError(f"{SNAPSHOT_SWITCH} must be OFF or ON, not {raw!r}")
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in SNAPSHOT_MODES:
-        raise ValueError(f"{SNAPSHOT_SWITCH} must be OFF or ON, not {raw!r}")
-    return value
-
-
-def snapshot_mode(environment: Mapping[str, str] | None = None) -> str:
-    return parse_snapshot_mode((os.environ if environment is None else environment).get(SNAPSHOT_SWITCH))
-
-
-def snapshot_enabled(environment: Mapping[str, str] | None = None) -> bool:
-    return snapshot_mode(environment) == "ON"
-
-
-def setting_line(mode: str) -> str:
-    """The scheduler's start line when the switch is ON (OFF logs nothing)."""
-    return SNAPSHOT_SETTING_EVENT + " " + json.dumps(
-        {"mode": mode, "setting": SNAPSHOT_SWITCH, "margin_minutes": int(SNAPSHOT_MARGIN.total_seconds() // 60)},
-        sort_keys=True, separators=(",", ":"),
-    )
 
 
 def _calendar(calendar=None):
@@ -310,26 +277,19 @@ class ClosedSessionSnapshotter:
     no open session (the decision stop has passed), the newest session in the current table is copied once it is past
     its close plus the margin. Once per session per process (the copy is idempotent anyway); a failure is reported and
     retried after `retry_seconds`; with nothing to do it looks again after `idle_seconds` (the scheduler polls every
-    2 s while it waits). With the switch off it returns None without touching the database."""
+    2 s while it waits). Permanent since r189 (Nov 26 2026); was REALTIME_V3_OPTIONS_BREADTH_DAILY_SNAPSHOT=ON."""
 
     def __init__(self, provider, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC), calendar=None,
-                 environment: Mapping[str, str] | None = None, retry_seconds: float = 300.0,
-                 idle_seconds: float = 600.0):
+                 retry_seconds: float = 300.0, idle_seconds: float = 600.0):
         self._provider = provider
         self._clock = clock
         self._calendar = calendar
-        self._environment = environment
         self._retry = timedelta(seconds=retry_seconds)
         self._idle = timedelta(seconds=idle_seconds)
         self._done: set[date] = set()
         self._next_attempt: datetime | None = None
-        # Read once: the process's environment does not change, and an invalid value raises here (the scheduler has
-        # already refused it at start, in parse_args).
-        self.enabled = snapshot_enabled(environment)
 
     def maybe_run(self) -> dict[str, object] | None:
-        if not self.enabled:
-            return None
         from .database_access_v2 import APP_ROLE
 
         now = _utc(self._clock(), "clock")

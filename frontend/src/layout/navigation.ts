@@ -70,11 +70,12 @@ export type NavGroup = {
 
 export const NAV_GROUPS: NavGroup[] = [
   {
+    // The landing page, always visible at the top of the rail. No section heading (empty label): it is not a section.
     id: 'console',
-    label: 'Console',
+    label: '',
     icon: LayoutDashboard,
     collapsible: false,
-    items: [{ to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true }],
+    items: [{ to: '/', label: 'Market Board', icon: LayoutDashboard, end: true }],
   },
   {
     id: 'market',
@@ -116,11 +117,12 @@ export const NAV_GROUPS: NavGroup[] = [
     label: 'Options',
     icon: FlaskConical,
     items: [
-      { to: '/options/overview', label: 'Options Overview', icon: LayoutGrid },
       { to: '/options/activity', label: 'Option Activity', icon: Activity },
       { to: '/options/flow', label: 'Options Flow', icon: Route },
       { to: '/options/screener', label: 'Options Screener', icon: ScanSearch },
       { to: '/options/alerts', label: 'Options Alerts', icon: Bell },
+      // Dealer gamma / delta exposure (research observation); the URL stays /options/overview for saved links.
+      { to: '/options/overview', label: 'Options Research', icon: LayoutGrid },
     ],
   },
 ]
@@ -147,7 +149,7 @@ export function breadcrumbFor(pathname: string): string[] {
     const item = group.items
       .filter(candidate => candidate.end ? pathname === candidate.to : pathname.startsWith(candidate.to))
       .sort((left, right) => right.to.length - left.to.length)[0]
-    if (item) return [group.label, item.label]
+    if (item) return group.label ? [group.label, item.label] : [item.label]
   }
   return []
 }

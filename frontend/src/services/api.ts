@@ -321,6 +321,8 @@ export interface MarketBoardResponse {
   session: string
   expected_session: string
   as_of: string
+  /** Nov 25: present while the rows show the running session's price; the completed session the daily bars end with. */
+  bar_date?: string
   generated_at: string
   snapshot_id: string
   benchmarks: string[]

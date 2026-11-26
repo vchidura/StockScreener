@@ -34,11 +34,14 @@ from tests.realtime import op5_fast_preparation_support as support
 UTC = timezone.utc
 # Produced by `support.off_digests` on the untouched tree (ea66c43, main checkout): scenario -> (digest of every
 # stored row, number of cycles). The switch OFF must reproduce them exactly.
+# Nov 26 2026: re-pinned after the provider account ceilings were raised (64,000 -> 1,000,000 requests, 512 GiB ->
+# 4 TiB): the budget scope's sha256 (stamped on every ledger row of the store) includes the ceiling. Report counts are
+# unchanged, and with the old ceilings patched in the previous pins still pass (verified on the combined r190 tree).
 BASE_OFF = {
-    "clean": ("e6120730f9de350ba5a3647af57bf9ade15ca53e169f7dd5b06bb163b17bf343", 25),
-    "one_read_fails": ("177d6d966168222dfa28d3eae27e4b7b3f0fdd4bbddedb55c372af768af9fad8", 50),
-    "one_capture_stale": ("7db4734b4da2f4720b5d996a0a2666ba9a8207afd0de92441972ce12e160dcfc", 29),
-    "budget_exhausted": ("efd4530c26f6e1031ab52fd6d62766308876bcc23c5ce1c638fd5f3d79a39a4a", 72),
+    "clean": ("9db4da69866c371bfd060434da37a978e0c4ee87c87c8fad1ad9cb14b6c2d0c0", 25),
+    "one_read_fails": ("ffb2ede459fe65c21df6c5b5a70ad908e65814d403b64a71a8c6f110dfcd6a03", 50),
+    "one_capture_stale": ("2919e5a59d257f89197d981c07448599fa80e924aab491fe07386e6b34108a5a", 29),
+    "budget_exhausted": ("8a106cb5152442622108dd7d43ceb5363aac0f0a4ad9b2dd1850dea4a214cbb8", 72),
 }
 # The claim statement on the untouched tree (sha256 of the statement text; it takes five parameters).
 BASE_CLAIM_STATEMENT_SHA256 = "7887feb529a4d58ad196125cf90d2b3fffa717f8bb00e8b571ee200c93abc354"

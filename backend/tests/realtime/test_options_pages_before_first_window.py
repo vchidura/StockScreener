@@ -108,6 +108,15 @@ class _Cursor:
             complete_only = "state='COMPLETE'" in statement
             return [dict(row) for row in self.captures if parameters[0] == SESSION
                     and row["underlying"] in parameters[1] and (row["state"] == "COMPLETE" or not complete_only)]
+        if "count(*) AS row_count" in statement:
+            # The breadth row cache's identity read (R47, permanent since r189): one summary row per underlying.
+            found = {}
+            for row in self.breadth:
+                if parameters[0] == SESSION and row["underlying"] in parameters[1]:
+                    found.setdefault(row["underlying"], []).append(row["observed_at"])
+            return [{"underlying": name, "row_count": len(seen), "catalog_count": len(seen),
+                     "first_observed": min(seen), "last_observed": max(seen),
+                     "observed_sum": sum(item.timestamp() for item in seen)} for name, seen in sorted(found.items())]
         if "FROM rt.option_breadth_current" in statement:
             return [dict(row) for row in self.breadth if parameters[0] == SESSION and row["underlying"] in parameters[1]]
         if "manifest.manifest_kind='MARKET_OPTIONS'" in statement:
@@ -129,6 +138,15 @@ class _Cursor:
         return [statement for statement in self.statements if any(marker in statement for marker in (
             "advanced_options_read_pins", "option_breadth", "option_flow_events", "MARKET_OPTIONS", "SAVEPOINT",
         ))]
+
+
+@pytest.fixture(autouse=True)
+def _empty_breadth_row_cache():
+    from realtime import advanced_options_breadth
+
+    advanced_options_breadth._BREADTH_ROW_CACHE.clear()
+    yield
+    advanced_options_breadth._BREADTH_ROW_CACHE.clear()
 
 
 def _factory(cursor):
@@ -183,8 +201,6 @@ def release(monkeypatch):
     monkeypatch.setattr("realtime.portal_compatibility_repository.load_enabled_advanced_options_release_cursor", pin)
     monkeypatch.setattr("realtime.portal_compatibility_repository.load_release", load)
     monkeypatch.setattr("realtime.advanced_options_projection.load_advanced_options_page_release_cursor", pages)
-    monkeypatch.delenv("REALTIME_V2_FLOW_BREADTH_CACHE", raising=False)
-    monkeypatch.delenv("REALTIME_V2_BREADTH_LATEST_CAPTURE_ONLY", raising=False)
     return state
 
 
@@ -593,6 +609,9 @@ def test_oi_change_off_reads_nothing_more_and_serves_the_rows_as_before(monkeypa
     monkeypatch.delenv(OI_SWITCH, raising=False)
     before = _OiCursor()
     expected = _screener(before)
+    from realtime import advanced_options_breadth
+
+    advanced_options_breadth._BREADTH_ROW_CACHE.clear()  # both reads build their rows (R47 cache, permanent)
     if value is not None:
         monkeypatch.setenv(OI_SWITCH, value)
     cursor = _OiCursor()

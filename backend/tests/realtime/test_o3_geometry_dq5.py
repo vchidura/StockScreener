@@ -354,7 +354,8 @@ def _today_line(lines):
 def test_record_writes_exactly_what_off_writes_and_adds_one_line(monkeypatch, capsys):
     off, off_writes, off_sql, off_lines, off_calls = _produce(monkeypatch, capsys, None)
     rec, rec_writes, rec_sql, rec_lines, rec_calls = _produce(monkeypatch, capsys, "RECORD")
-    assert off_calls == [[]] and rec_calls == [["geometry_mode"]]
+    # the O3 refill is ON permanently since r189 (was REALTIME_V3_O3_REFILL=ON), so every build gets its mode
+    assert off_calls == [["refill_mode"]] and rec_calls == [["geometry_mode", "refill_mode"]]
     assert off.status == rec.status == "COMPLETE" and rec_writes == off_writes
     assert off_sql == [] and rec_sql == ["SAVEPOINT o3_geometry_record", "RELEASE SAVEPOINT o3_geometry_record"]
     assert _today_line(rec_lines) == _today_line(off_lines)

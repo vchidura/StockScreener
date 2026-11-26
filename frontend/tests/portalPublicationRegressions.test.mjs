@@ -978,3 +978,45 @@ test('All Tickers renders weekly-200 columns for both missing and available publ
     }
   }
 })
+
+test('Nov 25: a lag inside the session is not reported as "0 sessions behind"; whole sessions read as before', async () => {
+  const previous = globalThis.__regressionEnvironment
+  const originalWindow = globalThis.window
+  globalThis.__regressionEnvironment = { VITE_REALTIME_ONLY: 'true' }
+  globalThis.window = { setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 2, clearTimeout: () => {} }
+  try {
+    for (const [sessions, wording] of [[0, 'Behind within the current session.'], [1, '1 session behind.'], [2, '2 sessions behind.']]) {
+      let state, effect
+      const { StalenessBanner } = compile('layout/StalenessBanner.tsx', {
+        react: { ...React, useState: () => [state ?? null, value => { state = value }],
+          useEffect: callback => { effect ??= callback } },
+        'react-router-dom': { useLocation: () => ({ pathname: '/ticker/SPY' }), useSearchParams: () => [new URLSearchParams()] },
+        './navigation': { activeTickerSymbol: () => 'SPY' },
+        '../pages/publicationNavigation': { isDailyStrategyPath: () => false },
+        '../services/api': {
+          fetchMarketNotificationWindow: async () => ({
+            calendar: 'XNYS', session: '2026-11-25', checked_at: '2026-11-25T16:31:00Z',
+            is_trading_session: true, notifications_enabled: true,
+            session_open: '2026-11-25T14:30:00Z', session_close: '2026-11-25T21:00:00Z',
+          }),
+          fetchMaterializationStatus: async () => ({
+            status: 'STALE', last_market_time: '2026-11-25T16:30:00Z', oldest_stale_market_time: '2026-11-25T16:00:00Z',
+            retained_setup_generated_at: '2026-11-25T16:01:00Z', stale_intervals: ['30m'], staleness_sessions: sessions,
+          }),
+        },
+      })
+      StalenessBanner()
+      const cleanup = effect()
+      await new Promise(setImmediate)
+      const html = renderToStaticMarkup(StalenessBanner())
+      assert.match(html, /STALE DATA/)
+      assert.ok(html.includes(`Showing the latest retained content. ${wording} Oldest published timestamp:`), html)
+      assert.doesNotMatch(html, /0 sessions behind/)
+      assert.equal(html.includes('tm-staleness--severe'), sessions >= 1)
+      cleanup()
+    }
+  } finally {
+    globalThis.window = originalWindow
+    globalThis.__regressionEnvironment = previous
+  }
+})

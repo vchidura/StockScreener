@@ -1,0 +1,29 @@
+{
+  "version": "options-rest-cutoff-quotes-v1",
+  "description": "G106 X5 / RB10, Nov 26 2026: the newest REST quote at or before a window's Options cutoff K for the few contracts the stream does not carry but the window's live signals would need. Every number is a seed for the RECORD measurement, not a calibrated threshold. A fetched quote is evidence of the market at K; it never confers stream membership and never classifies a trade.",
+  "applied": false,
+  "endpoint": "/v3/quotes/{contract}",
+  "query": {"timestamp.lte": "the cutoff K in nanoseconds", "order": "desc", "sort": "timestamp", "limit": 1},
+  "promotion": {
+    "max_unique_contracts": 20,
+    "unit": "unique contracts across every required unbound leg of every admitted request; a request is admitted whole or not at all, so 20 contracts are not 20 two-leg packages",
+    "priority": ["MONITORED", "NEEDS_STREAM_PROMOTION", "CHAIN_ONLY"],
+    "within_source": "more signals wanting the contract first, then the higher volume / open interest ratio, then the ticker"
+  },
+  "fetch": {
+    "workers": 6,
+    "max_requests_per_window": 30,
+    "fetch_seconds": 4,
+    "request_timeout_seconds": 3,
+    "latest_start_after_cutoff_seconds": 120,
+    "response_byte_ceiling": 65536,
+    "retry": {"statuses": [500, 502, 503, 504], "attempts": 2},
+    "stop_on_status": [429]
+  },
+  "session_request_ceiling": {"default": 2400, "minimum": 100, "maximum": 5000},
+  "cutoff_mark": {
+    "maximum_age_seconds": 1,
+    "rule": "the stream's rule: market time at or before K and no more than maximum_age_seconds before it, both sides positive, ask not below bid, both sizes positive, both exchanges present"
+  },
+  "record_ages_seconds": [1, 5, 15]
+}

@@ -111,14 +111,10 @@ def _fresh_process(monkeypatch):
 
 # --- switch and policy ----------------------------------------------------------------------------------------------
 
-def test_switch_values_and_loud_failure():
-    assert f0dte_mode({}) is F0DTEMode.OFF
-    assert f0dte_mode({F0DTE_SETTING: " "}) is F0DTEMode.OFF
-    assert f0dte_mode({F0DTE_SETTING: "record"}) is F0DTEMode.RECORD
-    assert f0dte_mode({F0DTE_SETTING: " On "}) is F0DTEMode.ON
-    for bad in ("1", "TRUE", "SHADOW", "OFFF"):
-        with pytest.raises(ValueError, match=F0DTE_SETTING):
-            f0dte_mode({F0DTE_SETTING: bad})
+def test_f0dte_is_permanently_on_whatever_the_old_key_says():
+    # Permanent since r189 (was REALTIME_V3_F0DTE=ON on the window): the key is ignored and never raises.
+    for value in (None, "", "OFF", "RECORD", "ON", "SHADOW"):
+        assert f0dte_mode({} if value is None else {F0DTE_SETTING: value}) is F0DTEMode.ON
 
 
 def test_policy_defaults_and_integer_settings():
@@ -140,7 +136,7 @@ def test_policy_is_read_once_per_process(monkeypatch):
     assert f0dte_policy().maximum_alerts_per_window == 3
 
 
-@pytest.mark.parametrize("key,value", [(F0DTE_SETTING, "MAYBE"), ("REALTIME_V3_F0DTE_MIN_WINDOW_VOLUME_STOCK", "-1")])
+@pytest.mark.parametrize("key,value", [("REALTIME_V3_F0DTE_MIN_WINDOW_VOLUME_STOCK", "-1")])
 def test_window_service_refuses_to_start_with_an_invalid_value(monkeypatch, key, value):
     from scripts import run_advanced_options_v3_production as cli
 
@@ -429,16 +425,9 @@ def _lines(err):
     return rows
 
 
-def test_off_reads_nothing_and_logs_nothing(capsys):
-    for mode in (None, "OFF", "off"):
-        output, calls = _window(mode)
-        assert output is None and calls.reads == [] and calls.db == []
-    assert capsys.readouterr().err == ""
-
-
-def test_record_logs_the_window_and_the_would_alert_and_adds_no_evaluation(capsys):
-    output, calls = _window("RECORD")
-    assert output.evaluations == ()
+def test_the_window_logs_the_window_and_the_alert_and_adds_the_evaluation(capsys):
+    output, calls = _window(None)  # permanent: no key needed
+    assert len(output.evaluations) == 1
     (path, read), = calls.reads
     assert path == "/journal/options.sqlite" and read["barrier_offset"] == 1234
     assert read["window_start"] == CUTOFF - timedelta(minutes=5) and read["window_end"] == CUTOFF
@@ -447,7 +436,7 @@ def test_record_logs_the_window_and_the_would_alert_and_adds_no_evaluation(capsy
     lines = _lines(capsys.readouterr().err)
     assert [event for event, _ in lines] == ["F0DTE_RECORD", "F0DTE_ALERT_RECORD"]
     window, alert = lines[0][1], lines[1][1]
-    assert (window["mode"], window["status"], window["applied"], window["alerts"]) == ("RECORD", "OK", False, 1)
+    assert (window["mode"], window["status"], window["applied"], window["alerts"]) == ("ON", "OK", True, 1)
     assert window["would_alert"] == [CALL.contract_ticker] and window["policy_sha256"] == F0DTE_POLICY.sha256
     rows = {"O:" + row["ticker"]: row for row in window["rows"]}
     assert rows[CALL.contract_ticker]["verdict"] == "ALERT"
@@ -455,7 +444,7 @@ def test_record_logs_the_window_and_the_would_alert_and_adds_no_evaluation(capsy
     assert rows[PUT.contract_ticker]["reasons"] == [F0DTE_PREMIUM_BELOW_THRESHOLD, F0DTE_AGGRESSOR_UNCLEAR]
     assert rows[CALL_2.contract_ticker]["reasons"] == ["F0DTE_PRINTS_UNAVAILABLE"]  # no tally read for it
     assert (alert["detector_id"], alert["direction"], alert["entry_limit"], alert["applied"]) == (
-        "F0DTE", 1, "1.0400", False)
+        "F0DTE", 1, "1.0400", True)
     assert alert["exit_deadline"] == (CUTOFF + timedelta(minutes=45)).isoformat()
 
 
@@ -481,19 +470,11 @@ def test_on_leaves_a_selected_single_leg_long_package_for_the_o1_lane(capsys):
     assert (payload["target_price"], payload["stop_price"]) == ("1.5600", "0.6760")
     lines = _lines(capsys.readouterr().err)
     assert lines[0][1]["applied"] is True and lines[1][1]["applied"] is True
-    # The O1 executor hook picks them up for this cutoff only, and only under ON.
+    # The O1 executor hook picks them up for this cutoff only.
     from realtime.advanced_options_native_adapters import _f0dte_evaluations
 
-    import os
-    os.environ[F0DTE_SETTING] = "ON"
-    try:
-        assert _f0dte_evaluations(SimpleNamespace(cutoff=CUTOFF)) == output.evaluations
-        assert _f0dte_evaluations(SimpleNamespace(cutoff=CUTOFF + timedelta(minutes=5))) == ()
-        os.environ[F0DTE_SETTING] = "RECORD"
-        assert _f0dte_evaluations(SimpleNamespace(cutoff=CUTOFF)) == ()
-    finally:
-        os.environ.pop(F0DTE_SETTING, None)
-    assert _f0dte_evaluations(SimpleNamespace(cutoff=CUTOFF)) == ()
+    assert _f0dte_evaluations(SimpleNamespace(cutoff=CUTOFF)) == output.evaluations
+    assert _f0dte_evaluations(SimpleNamespace(cutoff=CUTOFF + timedelta(minutes=5))) == ()
 
 
 def test_time_exit_stops_15_minutes_before_the_close():
@@ -559,9 +540,9 @@ def test_any_failure_is_one_record_failed_line_and_a_degraded_fault(capsys, mode
     assert (fault["kind"], fault["severity"], fault["action"]) == ("F0DTE_FAILED", "DEGRADED", "LANE_SKIPPED")
 
 
-def test_an_invalid_switch_fails_loudly_in_the_window():
-    with pytest.raises(ValueError, match=F0DTE_SETTING):
-        _window("SOMETIMES")
+def test_the_old_key_never_fails_the_window():
+    output, _ = _window("SOMETIMES")  # ignored since r189
+    assert len(output.evaluations) == 1
 
 
 def test_outcome_lines_at_each_horizon_and_the_managed_exit(capsys):
@@ -603,7 +584,7 @@ def _on_evaluation():
                            payload=native.payload, package=native.package)
 
 
-def test_the_o1_executor_adds_the_f0dte_alerts_only_under_on(monkeypatch, capsys):
+def test_the_o1_executor_adds_the_f0dte_alerts(monkeypatch, capsys):
     from realtime.advanced_options_native_adapters import AdvancedOptionsLaneInputs, build_advanced_o1_executor
     from test_o1_liquidity_floor import _context
 
@@ -611,13 +592,11 @@ def test_the_o1_executor_adds_the_f0dte_alerts_only_under_on(monkeypatch, capsys
     output, _ = _window("ON", cutoff=context.cutoff)
     capsys.readouterr()
     executor = build_advanced_o1_executor(AdvancedOptionsLaneInputs())
-    off = executor(context)
-    monkeypatch.setenv(F0DTE_SETTING, "RECORD")
-    assert executor(context) == off and off.evaluations == ()
-    monkeypatch.setenv(F0DTE_SETTING, "ON")
+    monkeypatch.setenv(F0DTE_SETTING, "OFF")  # ignored since r189
     on = executor(context)
     assert on.state.value == "COMPLETE" and on.evaluations == output.evaluations
-    assert capsys.readouterr().err == ""  # the executor logs nothing for F0DTE
+    # the executor logs nothing for F0DTE (the O1 debit vertical's own record line, permanent ON, may appear)
+    assert not [line for line in capsys.readouterr().err.splitlines() if line.startswith("F0DTE")]
 
 
 def test_alert_rows_show_detector_f0dte_with_its_management_and_entry_limit():
@@ -926,13 +905,6 @@ def test_the_cycle_carries_an_f0dte_alert_in_the_o1_lane_and_persists_it(monkeyp
     assert event_row[0] == str(package.event_id) and event_row[8] == "SELECTED"
     (evaluation_row,) = [params for sql, params in calls if sql.startswith("INSERT INTO rt.detector_evaluations")]
     assert evaluation_row[3] == "O1" and json.loads(evaluation_row[8])["detector_id"] == "F0DTE"
-    # OFF: the same executor adds nothing.
-    monkeypatch.setenv(F0DTE_SETTING, "OFF")
-    off = run_advanced_options_cycle(
-        control_plane=control, input_gate=gate, input_receipt=receipt, executors=executors, cutoff=NOW,
-        reference_generation=7, reference_repository=_reference_repository(), build_id="p4-build")
-    assert off.evaluations == () and {row.detector: row for row in off.outcomes}[DetectorFamily.O1].state is (
-        CycleLaneState.COMPLETE_ZERO)
 
 
 def test_a_restarted_on_process_goes_on_tracking_stored_alerts(capsys):

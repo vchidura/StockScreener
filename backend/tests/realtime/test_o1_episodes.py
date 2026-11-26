@@ -317,9 +317,9 @@ def test_record_resimulates_stored_alerts_and_on_counts_them_all():
 
 def test_off_is_todays_o1_byte_for_byte(monkeypatch, capsys):
     unset, unset_identity, calls = _run(monkeypatch)
-    assert calls == [] and capsys.readouterr().err == ""
+    assert calls == [] and "O1_EPISODE" not in capsys.readouterr().err  # the permanent O1 gates still log their lines
     explicit, explicit_identity, calls = _run(monkeypatch, "OFF")
-    assert calls == [] and capsys.readouterr().err == ""
+    assert calls == [] and "O1_EPISODE" not in capsys.readouterr().err
     assert unset == explicit and unset_identity == explicit_identity
     assert set(_status(unset).values()) == {"SELECTED"}
     lane, _identity, _calls = _load(monkeypatch)

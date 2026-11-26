@@ -61,6 +61,14 @@ OWNED_SECRETS = {
     "options-p8-executor": frozenset({"app_dsn", "provider_key"}),
     "api": frozenset({"api_dsn"}),
 }
+# --- G106 X5 (Nov 26): secrets a component MAY be given beside the ones it requires. The Options window role holds the
+# provider key only when its service command passes --provider-key-file (REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES=RECORD
+# fetches as-of-cutoff quotes there); without it the role stays keyless, exactly as before. An ambient POLYGON_API_KEY is
+# still refused: the key reaches a child only through the secret file.
+OPTIONAL_SECRETS = {
+    "options-p8-window": frozenset({"provider_key"}),
+}
+# --- end G106 X5
 SECRET_ENVIRONMENT = {
     "app_dsn": "REALTIME_V2_APP_DSN",
     "api_dsn": "REALTIME_V2_API_DSN",
@@ -151,14 +159,16 @@ def parse_args(argv=None):
         args.environment_file = args.environment_file.resolve()
         args.secret_paths = {}
     else:
-        if supplied != set(owned):
+        optional = OPTIONAL_SECRETS.get(args.component, frozenset())
+        if not set(owned) <= supplied <= set(owned) | set(optional):
             parser.error(
                 f"{args.component} requires exactly: "
                 f"{', '.join(sorted(owned))}"
+                + (f" (and may take: {', '.join(sorted(optional))})" if optional else "")
             )
         args.secret_paths = {
             name: paths[name].resolve()
-            for name in owned
+            for name in sorted(supplied)
         }
     return args
 
@@ -181,7 +191,11 @@ def child_environment(component, secret_paths, base_environment):
             raise RuntimeError(
                 f"{variable} must be supplied only through a secret file"
             )
-        if secret_name in owned:
+        if secret_name in owned or (
+            # G106 X5: an optional secret reaches the child only when its file was supplied.
+            secret_name in OPTIONAL_SECRETS.get(component, frozenset())
+            and secret_name in secret_paths
+        ):
             environment[variable] = _secret(
                 secret_paths[secret_name],
                 secret_name,

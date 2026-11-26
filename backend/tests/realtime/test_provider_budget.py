@@ -328,3 +328,50 @@ def test_advanced_repair_rejects_exhausted_account_without_usage_update():
         "UPDATE rt.advanced_ingress_plan_usage" in statement
         for statement in statements
     )
+
+
+# Nov 26 2026 (user: the data package sets no API request limit): the account ceiling became a 1,000,000 runaway
+# guard. A session date may already hold rows stamped with the old, lower value (the evening rollover reserves for the
+# next session before the services move); a raise is accepted, a lowering is still refused.
+def test_the_account_ceiling_is_a_runaway_guard_not_a_budget():
+    from realtime.provider_budget import MASSIVE_ADVANCED_ACCOUNT_REQUEST_CEILING
+
+    assert MASSIVE_ADVANCED_ACCOUNT_REQUEST_CEILING == 1_000_000
+
+
+def _account_status(stamped_requests, stamped_bytes, scope):
+    cursor = MagicMock()
+    cursor.fetchone.return_value = (147, 1_000, 0, 147, 0, 0, *stamped_requests, *stamped_bytes)
+    return account_provider_budget_status_cursor(cursor, scope)
+
+
+def test_account_status_accepts_rows_stamped_with_a_lower_ceiling():
+    scope = _scope(request_ceiling=10, decoded_byte_ceiling=10_000,
+                   account_request_ceiling=1_000_000, account_decoded_byte_ceiling=20_000)
+    status = _account_status((64_000, 1_000_000), (20_000, 20_000), scope)
+    assert status.request_ceiling == 1_000_000 and status.requests_reserved == 147
+    assert status.requests_remaining == 1_000_000 - 147
+
+
+def test_account_status_refuses_a_ceiling_lower_than_one_already_stamped():
+    old = _scope(request_ceiling=10, decoded_byte_ceiling=10_000,
+                 account_request_ceiling=64_000, account_decoded_byte_ceiling=20_000)
+    with pytest.raises(ValueError, match="ceilings conflict"):
+        _account_status((64_000, 1_000_000), (20_000, 20_000), old)
+    with pytest.raises(ValueError, match="ceilings conflict"):
+        _account_status((64_000, 64_000), (20_000, 30_000), old)
+
+
+def test_account_status_refuses_rows_without_a_stamped_ceiling():
+    scope = _scope(request_ceiling=10, decoded_byte_ceiling=10_000,
+                   account_request_ceiling=1_000_000, account_decoded_byte_ceiling=20_000)
+    with pytest.raises(ValueError, match="ceilings conflict"):
+        _account_status((None, None), (None, None), scope)
+
+
+def test_account_status_with_no_rows_ignores_the_empty_stamps():
+    scope = _scope(request_ceiling=10, decoded_byte_ceiling=10_000,
+                   account_request_ceiling=1_000_000, account_decoded_byte_ceiling=20_000)
+    cursor = MagicMock()
+    cursor.fetchone.return_value = (0, 0, 0, 0, 0, 0, None, None, None, None)
+    assert account_provider_budget_status_cursor(cursor, scope).requests_reserved == 0

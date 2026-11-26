@@ -7,49 +7,28 @@ offset (CONSUMER_CHECKPOINT_OFFSET_MISMATCH, CANONICAL_CURRENT_HEAD_AHEAD_OF_CHE
 a consumer never moves back, so no retry could pass: the window deferred every few seconds until its 18:10:00 deadline,
 and while it stayed open the consumer hold kept both consumers on its barrier, so E:18:05 ran 257 s after its release.
 
-`REALTIME_V3_CHECKPOINT_AHEAD` on the Options window (`realtime-v3-options-p8-window`):
-| OFF (default, unset, blank) | today, byte for byte |
-| RECORD | the rolling check also names CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW when a consumer's committed offset is past the
-           window's planned offset (a checkpoint behind it is not named: it can still catch up); the window defers as
-           today |
-| ON     | as RECORD, and the window loop ends that window at once as FAILED (`fail_v3_window_attempt`, the path a retry
-           that cannot match its durable rows already takes), so the hold moves to the next window |
-Anything else and the window service refuses to start (never silently OFF).
+The rolling check names CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW when a consumer's committed offset is past the window's
+planned offset (a checkpoint behind it is not named: it can still catch up), and the window loop ends that window at
+once as FAILED (`fail_v3_window_attempt`, the path a retry that cannot match its durable rows already takes), so the
+hold moves to the next window. Permanent since r189 (Nov 26 2026; was REALTIME_V3_CHECKPOINT_AHEAD=ON on the Options
+window, live since Nov 20).
 
 What does not change: what the rolling check reads, every other reason and its handling, a checkpoint that is behind
 (still DEFERRED), the mark and native preflights, and every window that passes the rolling check.
 """
 from __future__ import annotations
 
-import os
-from typing import Mapping
-
-CHECKPOINT_AHEAD_SETTING = "REALTIME_V3_CHECKPOINT_AHEAD"
 CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW = "CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW"
-_MODES = ("OFF", "RECORD", "ON")
 
 
-def checkpoint_ahead_mode(environ: Mapping[str, str] | None = None) -> str:
-    """`REALTIME_V3_CHECKPOINT_AHEAD`: OFF (unset or blank), RECORD or ON. Anything else raises."""
-    raw = (os.environ if environ is None else environ).get(CHECKPOINT_AHEAD_SETTING)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in _MODES:
-        raise ValueError(f"{CHECKPOINT_AHEAD_SETTING} must be OFF, RECORD or ON, not {raw!r}")
-    return value
-
-
-def checkpoint_ahead_ends_window(error, environ: Mapping[str, str] | None = None) -> bool:
-    """True when ON and a blocked rolling preflight names a consumer past the window's offset."""
+def checkpoint_ahead_ends_window(error) -> bool:
+    """True when a blocked rolling preflight names a consumer past the window's offset."""
     from .advanced_options_rolling_producer import AdvancedOptionsRollingPreflightBlocked
 
     return (
         isinstance(error, AdvancedOptionsRollingPreflightBlocked)
         and CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW in error.result.reason_codes
-        and checkpoint_ahead_mode(environ) == "ON"
     )
 
 
-__all__ = [
-    "CHECKPOINT_AHEAD_SETTING", "CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW", "checkpoint_ahead_ends_window",
-    "checkpoint_ahead_mode",
-]
+__all__ = ["CONSUMER_CHECKPOINT_AHEAD_OF_WINDOW", "checkpoint_ahead_ends_window"]

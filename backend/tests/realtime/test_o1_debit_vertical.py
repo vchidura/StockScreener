@@ -1,9 +1,9 @@
-"""G106 AL2 (Nov 16): O1 debit verticals behind REALTIME_V3_O1_DEBIT_VERTICAL (OFF / RECORD / ON).
+"""G106 AL2 (Nov 16): O1 debit verticals, permanent since r189 (was REALTIME_V3_O1_DEBIT_VERTICAL=ON; the key is
+ignored).
 
 Rule: long leg = the O1 event's contract; short leg = same underlying, expiry and type, further OTM, among the window's
-watched contracts marked at the cutoff; limits from the legacy DIRECTIONAL_DEBIT_SPREAD block. OFF keeps today's
-single contract byte for byte; RECORD builds and logs the vertical but publishes today's package; ON publishes the
-vertical when it qualifies, else today's single contract.
+watched contracts marked at the cutoff; limits from the legacy DIRECTIONAL_DEBIT_SPREAD block. The window publishes the
+vertical when it qualifies, else the single contract.
 """
 import json
 from datetime import date, datetime, timedelta, timezone
@@ -88,22 +88,18 @@ def _select(long=LONG_CALL, marks=None, quotes=None, unmarked=(), spot=SPOT, con
 
 # --- switch ----------------------------------------------------------------------------------------------------------
 
-def test_switch_values_and_loud_failure():
-    assert o1_debit_vertical_mode({}) is O1DebitVerticalMode.OFF
-    assert o1_debit_vertical_mode({O1_DEBIT_VERTICAL_SETTING: "  "}) is O1DebitVerticalMode.OFF
-    assert o1_debit_vertical_mode({O1_DEBIT_VERTICAL_SETTING: "record"}) is O1DebitVerticalMode.RECORD
-    assert o1_debit_vertical_mode({O1_DEBIT_VERTICAL_SETTING: " On "}) is O1DebitVerticalMode.ON
-    for bad in ("YES", "1", "RECORDED", "TRUE"):
-        with pytest.raises(ValueError, match=O1_DEBIT_VERTICAL_SETTING):
-            o1_debit_vertical_mode({O1_DEBIT_VERTICAL_SETTING: bad})
+@pytest.mark.parametrize("environ", [{}, {O1_DEBIT_VERTICAL_SETTING: "OFF"}, {O1_DEBIT_VERTICAL_SETTING: "YES"}])
+def test_the_vertical_is_permanent_and_the_old_key_has_no_effect(environ):
+    assert o1_debit_vertical_mode(environ) is O1DebitVerticalMode.ON
 
 
-def test_window_service_start_checks_the_switch():
+def test_window_service_start_checks_no_switch():
     source = (Path(loader.__file__).parents[1] / "scripts" / "run_advanced_options_v3_production.py").read_text(
         encoding="utf-8")
     start = source.index("kind = AdvancedOptionsProcessKind(")
-    assert "if kind is AdvancedOptionsProcessKind.WINDOW:" in source[start:start + 400]
-    assert "o1_debit_vertical_mode()" in source[start:start + 600]
+    block = source[start:source.index("provider = None", start)]
+    assert "if kind is AdvancedOptionsProcessKind.WINDOW:" in block
+    assert "o1_debit_vertical_mode()" not in block and "o1_debit_vertical_policy()" in block
 
 
 def test_policy_is_the_legacy_debit_spread_block():
@@ -288,24 +284,12 @@ def _load(monkeypatch, mode, rows=None, plan=None, inputs=INPUTS):
     return lane, identity, calls, cursor
 
 
-def test_off_is_todays_single_contract_and_reads_nothing_more(monkeypatch):
-    lane, identity, calls, cursor = _load(monkeypatch, None)
-    (invocation,) = lane.invocations
-    assert invocation.package.candidate_id == loader.options_alert_v1_candidate_id(COHORT, EVENT)
-    assert len(invocation.package.legs) == 1 and invocation.debit_vertical is None
-    assert calls == [] and len(cursor.statements) == 2
-    off_again, *_ = _load(monkeypatch, "OFF")
-    assert off_again.invocations[0].package == invocation.package
-
-
-def test_record_publishes_todays_package_and_records_the_vertical(monkeypatch):
-    off, off_identity, *_ = _load(monkeypatch, None)
-    lane, identity, calls, _ = _load(monkeypatch, "RECORD")
-    (invocation,) = lane.invocations
-    assert invocation.package == off.invocations[0].package and identity == off_identity
-    outcome = invocation.debit_vertical
-    assert isinstance(outcome, O1DebitVerticalOutcome) and outcome.used is False
-    assert outcome.vertical.short is SHORT_CALL and len(calls) == 1
+@pytest.mark.parametrize("old_value", [None, "OFF", "RECORD", "YES"])
+def test_the_old_key_changes_nothing(monkeypatch, old_value):
+    lane, identity, calls, _ = _load(monkeypatch, old_value)
+    on, on_identity, *_ = _load(monkeypatch, "ON")
+    assert lane == on and identity == on_identity and len(calls) == 1
+    assert is_o1_debit_vertical_package(lane.invocations[0].package) and lane.invocations[0].debit_vertical.used
 
 
 def test_on_publishes_the_vertical_when_it_qualifies_else_the_single_contract(monkeypatch):
@@ -322,11 +306,6 @@ def test_on_publishes_the_vertical_when_it_qualifies_else_the_single_contract(mo
     lane, *_ = _load(monkeypatch, "ON", inputs=None)
     assert loader.is_options_alert_v1_package(lane.invocations[0].package)
     assert lane.invocations[0].debit_vertical.reason == "O1DV_INPUTS_UNAVAILABLE"
-
-
-def test_invalid_switch_fails_the_window_loudly(monkeypatch):
-    with pytest.raises(ValueError, match=O1_DEBIT_VERTICAL_SETTING):
-        _load(monkeypatch, "YES")
 
 
 def test_a_stored_vertical_with_an_unmarked_leg_is_never_replaced(monkeypatch):
@@ -369,15 +348,12 @@ def test_one_record_line_per_window(monkeypatch, capsys):
     rejected = O1DebitVerticalOutcome(LONG_PUT.contract_ticker, reason="O1DV_SHORT_LEG_UNMARKED")
     entries = [(EVENT, "DETECTED", built), (uuid5(NAMESPACE_URL, "e2"), "NOT_DETECTED", built),
                (uuid5(NAMESPACE_URL, "e3"), "DETECTED", rejected), (uuid5(NAMESPACE_URL, "e4"), "DETECTED", None)]
-    monkeypatch.delenv(O1_DEBIT_VERTICAL_SETTING, raising=False)
-    _log_o1_debit_vertical_record(SimpleNamespace(cutoff=CUTOFF), entries)
-    assert capsys.readouterr().err == ""
-    monkeypatch.setenv(O1_DEBIT_VERTICAL_SETTING, "RECORD")
+    monkeypatch.setenv(O1_DEBIT_VERTICAL_SETTING, "OFF")  # ignored since r189
     _log_o1_debit_vertical_record(SimpleNamespace(cutoff=CUTOFF), entries)
     (line,) = capsys.readouterr().err.strip().splitlines()
     assert line.startswith("O1_DEBIT_VERTICAL_RECORD ")
     document = json.loads(line.split(" ", 1)[1])
-    assert document["mode"] == "RECORD" and document["cutoff"] == CUTOFF.isoformat()
+    assert document["mode"] == "ON" and document["cutoff"] == CUTOFF.isoformat()
     assert (document["o1_events"], document["detected"], document["built"], document["built_detected"]) == (4, 3, 2, 1)
     assert document["used"] == 0 and document["stored_package_reused"] == 1
     assert document["rejected"] == {"O1DV_SHORT_LEG_UNMARKED": 1}

@@ -1,4 +1,4 @@
-"""G102 R103: REALTIME_V3_JOURNAL_FAST_READ. ON must return exactly the records OFF returns (same values, same types,
+"""G102 R103: the fast journal read (permanent since r189 on the flow and market-state roles). Fast must return exactly the records OFF returns (same values, same types,
 same order, same errors) while (a) taking the consumer's hold limit into the query and (b) converting normalized rows
 from plain tuples with caches. Built on the hold test's real journal (pump + normalizer)."""
 from __future__ import annotations
@@ -13,13 +13,14 @@ import pytest
 from realtime.advanced_options_ingress import AdvancedOptionsJournalPump, AdvancedOptionsJournalSource
 from realtime.buffer import BufferLimits, RawMessageBuffer
 from realtime.contracts import AssetClass, MarketFeed, RawMessageEnvelope
+import realtime.journal as journal_module
 from realtime.journal import (
-    JOURNAL_FAST_READ_ENV,
     NormalizedJournalRecord,
     PersistentRawJournalReader,
     RawJournalReader,
     _json_tuple,
-    journal_fast_read_mode,
+    journal_fast_read_in_process,
+    use_journal_fast_read,
 )
 from realtime.normalizer import InstrumentAdmission
 from tests.realtime import test_advanced_options_consumer_hold as hold
@@ -91,32 +92,35 @@ def _assert_same(slow, fast):
             assert repr(left) == repr(right), field.name
 
 
-# --- the switch ----------------------------------------------------------------------------------------------
+# --- the role default (no environment switch since r189) ------------------------------------------------------
 
 
-@pytest.mark.parametrize(("value", "mode"), [(None, "OFF"), ("", "OFF"), ("  ", "OFF"), ("off", "OFF"), ("ON", "ON"),
-                                             (" on ", "ON")])
-def test_mode_reads_off_and_on(value, mode):
-    environ = {} if value is None else {JOURNAL_FAST_READ_ENV: value}
-    assert journal_fast_read_mode(environ) == mode
-
-
-@pytest.mark.parametrize("value", ["YES", "RECORD", "1", "true"])
-def test_mode_refuses_anything_else(value):
-    with pytest.raises(ValueError, match=JOURNAL_FAST_READ_ENV):
-        journal_fast_read_mode({JOURNAL_FAST_READ_ENV: value})
-
-
-def test_reader_takes_the_switch_at_construction(mixed, monkeypatch):
+@pytest.mark.parametrize("old_key", [None, "OFF", "ON", "maybe"])
+def test_reader_takes_the_process_role_default_and_ignores_the_old_key(mixed, monkeypatch, old_key):
     journal, _ = mixed
-    monkeypatch.delenv(JOURNAL_FAST_READ_ENV, raising=False)
-    assert RawJournalReader(journal.path).fast_read is False
-    monkeypatch.setenv(JOURNAL_FAST_READ_ENV, "ON")
+    if old_key is None:
+        monkeypatch.delenv("REALTIME_V3_JOURNAL_FAST_READ", raising=False)
+    else:
+        monkeypatch.setenv("REALTIME_V3_JOURNAL_FAST_READ", old_key)
+    monkeypatch.setattr(journal_module, "_PROCESS_FAST_READ", False)
+    assert journal_fast_read_in_process() is False
+    assert RawJournalReader(journal.path).fast_read is False  # Equity ingress, bridge, acquisition, window, ingress
+    use_journal_fast_read()  # what the flow and market-state roles do at start
+    assert journal_fast_read_in_process() is True
     assert RawJournalReader(journal.path).fast_read is True
     assert PersistentRawJournalReader(journal.path).fast_read is True
-    monkeypatch.setenv(JOURNAL_FAST_READ_ENV, "maybe")
-    with pytest.raises(ValueError):
-        RawJournalReader(journal.path)
+    assert RawJournalReader(journal.path, fast_read=False).fast_read is False  # an explicit value still wins
+
+
+def test_only_the_flow_and_market_state_roles_turn_it_on():
+    import inspect
+
+    from scripts import run_advanced_options_v3_production as production
+
+    source = inspect.getsource(production._docker_service_main)
+    on = source.index("use_journal_fast_read()")
+    assert "kind in (AdvancedOptionsProcessKind.FLOW, AdvancedOptionsProcessKind.MARKET_STATE)" in source[:on]
+    assert source.count("use_journal_fast_read()") == 1
 
 
 # --- normalized reads: ON == OFF -------------------------------------------------------------------------------

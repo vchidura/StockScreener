@@ -352,9 +352,10 @@ class AdvancedOptionsJournalSource:
         self._maximum_event_offset = event_offset
 
     def _read_bound(self, name: str, value: int | None) -> dict[str, int]:
-        """G102 R103: with REALTIME_V3_JOURNAL_FAST_READ=ON the reader applies the hold limit in its query, so a
-        consumer held at a window barrier stops reading (and dropping) rows past it. OFF, or a reader without the
-        switch (test doubles), reads unbounded and the filter below keeps the same prefix."""
+        """G102 R103: a fast reader (the flow and market-state roles, `journal.use_journal_fast_read`) applies the hold
+        limit in its query, so a consumer held at a window barrier stops reading (and dropping) rows past it. Any other
+        reader, or one without the attribute (test doubles), reads unbounded and the filter below keeps the same
+        prefix."""
         if value is None or getattr(self._reader, "fast_read", False) is not True:
             return {}
         return {name: value}
