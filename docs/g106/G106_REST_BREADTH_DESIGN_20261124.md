@@ -339,13 +339,79 @@ Service allow limits "at any time". A 429 comes without Retry-After or rate-limi
 rows. The pass therefore keeps stopping at the first 429, and the combined REST rate is self-capped at about 100 requests
 per second. Sources: `G106_COMBINED_RELEASE_GATE_20261126.md` section B.
 
+**Implemented and live since Nov 26** (r191 on the Options scheduler and window, deployed 06:01-06:07 UTC, outside a
+session):
+- **Pacing.** `REALTIME_V3_OPTIONS_REST_TRADES_MAX_REQUESTS_PER_SECOND=100` gives evenly spaced request starts across
+  the six workers, so there are no bursts. The rate is part of the policy sha256 (813d50c8), and each record line
+  carries `pacing`.
+  - Unpaced, the pass burst at 200-233 req/s.
+  - Paced, the VM probe measured 94-98 req/s, at most 100 starts in any second, 3.5-3.6 s for 340 first pages.
+  - A full window needs 4-6.6 s of the 40 s fetch limit.
+- **X5 RECORD.** The window holds the provider key; the P8 guard allows it only while X5 is RECORD.
+- First-page cap still unset (340). Commits: r190 + f57 = 250f1a64, r191 = 4586ecee.
+
 ### 5.2 Where the REST data reaches the portal (Nov 26)
 
 | REST source | Feeds | Not shown on |
 |---|---|---|
 | Chain snapshot (every window; ~27,000 contracts) | Options Research gamma / delta (`rt.option_breadth_current`); the Flow and Activity pages' per-strike / expiry volume and open interest (`rt.option_breadth_daily`) | - |
 | Targeted trade pass (RB3 / RB4; 3.47 M trades on 2,192 contracts on Nov 25) | the OS detector input (RB5, ON) and the RECORD shadows (RB5b, RB9, RB3c) | every page: no portal API reads the RB tables |
-| Options tide (Market Conditions, Market Board) | stream prints only (`rt.option_flow_events`, ~300 trade-subscribed contracts) | REST trades carry no side, and the tide nets bought at the ask minus sold at the bid. Classifying them is RB12; a REST activity column is RB13 |
+| Options tide (Market Conditions, Market Board) | stream prints only (`rt.option_flow_events`, ~300 trade-subscribed contracts) | REST trades carry no side, and the tide nets bought at the ask minus sold at the bid. Classifying them is RB12; a REST activity table is RB13 (parked, section 5.3) |
+
+### 5.3 Portal view of REST activity (RB13): PARKED, design kept for later (Nov 26)
+
+**Status:** parked by the user on Nov 26 2026, for implementation as needed. Nothing is built; this section records the
+design agreed in discussion so the work can start from it.
+
+**What it would show** (from `rt.option_contract_activity`, one row per contract and window batch):
+- 5-, 10- and 30-minute traded volume and trade count;
+- 30-minute premium;
+- the newest trade time and the coverage state;
+- the data is about 1-6 minutes behind (60 s settle plus the 5-minute cadence).
+
+**Why it is worth showing** (Nov 25, from the local copy of the close):
+
+| | Contracts |
+|---|---|
+| Streamed (all the Flow page and the tide see) | 268 |
+| Covered by the REST pass | 2,273 |
+| Covered by REST, not streamed | 2,005 |
+| Reached >= $250k premium in some 30-minute window | 1,365 |
+| ... of those, not streamed (never visible on the portal today) | 1,305 |
+
+**Limits the view must state:**
+- **No buy / sell side.** 0 of 46,254 rows are side-classified until RB12.
+- **Partial coverage.** Only 56 % of rows (25,839) fully cover their window. The rest show as partial, never as zero.
+- **Selective.** Only contracts the selector picked are covered, so a missing contract does not mean it was quiet.
+
+**Placement decided: a separate section on Options Research, not inside the gamma strike x expiry heatmap.**
+- **Merging the values was rejected:**
+  - The heatmap shows positioning (OI or OI + day volume x greek, from the stored chain). REST is the last 5-30 minutes:
+    two time scales in one cell.
+  - The cells would be mostly empty. On Nov 25 the SPY grid had ~4,280 strike x expiry cells against 209 REST-covered
+    SPY contracts; QQQ had ~4,560 cells against 265. A blank would read as quiet.
+  - A heatmap cell nets calls and puts; REST trades belong to one contract.
+  - The heatmap colours mean dealer long / short gamma, which unsigned volume cannot share.
+- **A third weight was rejected too** ("OI + recent REST volume"): it would lift only the selected contracts, so walls
+  and flip would move with the selection instead of the market.
+- **The section: "Recent trading (REST)",** below the heatmap, for the page's selected underlying and expiry scope.
+  - Rows: expiry, strike, call / put, 5 / 30-minute volume, trades, 30-minute premium, newest trade, coverage.
+  - Sorted by 30-minute premium.
+  - Each row also shows that strike's OI and gamma exposure from the same chain capture, so fresh trading on a wall is
+    visible.
+  - The header states: side unknown, selected contracts only, lag.
+- **Optional phase 2:** a thin outline on heatmap cells whose contracts had large recent REST premium, with the figures
+  in the tooltip. Cell values stay unchanged.
+
+**Build plan, when taken up:**
+- A new portal API read per underlying: the latest batch per contract, frozen to recorded batch ids the way
+  `load_contract_activity_cursor` does. That is a new backend image on the API service only.
+- The section in the frontend, as the next frontend image.
+- Validate both on a local copy of a recent close: response shape, missing coverage shown as null rather than zero,
+  response time on the full day, and figures checked against SQL for a few contracts. The copy cannot show in-session
+  refresh; that is first seen in a live session.
+- Deploy with the other held portal changes on the user's go.
+- RB12 (side) is the later step that lets these contracts count in the tide and on the Flow page.
 
 ## 6. Not built
 
