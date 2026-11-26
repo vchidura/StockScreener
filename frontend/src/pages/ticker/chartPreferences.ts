@@ -5,6 +5,7 @@ import {
   CHART_INTERVALS, defaultPeriodForInterval,
   parsePatternChoice, patternChoiceValue, supportsPatternInterval,
 } from './tickerShared'
+import { parseDealerScope } from './dealerLevelsModel'
 
 export const CHART_PERIODS = ['1d', '5d', '1mo', '3mo', '6mo', '1y', '2y', '5y'] as const
 
@@ -18,6 +19,10 @@ export function readChartPreferences(params: URLSearchParams) {
     showRsi: params.get('rsi') === 'on',
     showAutoPatterns: params.get('patterns') === 'on',
     showPriceChannel: params.get('channel') === 'on' && interval !== '1m',
+    // Nov 26 (user): dealer gamma clusters on the chart; written only when on / not the default, so older links and the
+    // URLs of names without options gamma stay as they were.
+    showDealerLevels: params.get('gex') === 'on',
+    dealerScope: parseDealerScope(params.get('gex_scope')),
     patternSelection: pattern === 'all' ? 'all'
       : pattern && pattern !== 'best' && supportsPatternInterval(interval) ? patternChoiceValue(interval, pattern) : 'best',
   }
@@ -56,6 +61,10 @@ export function writeChartPreferences(previous: URLSearchParams, changes: Partia
   next.set('patterns', state.showAutoPatterns ? 'on' : 'off')
   next.set('channel', state.showPriceChannel && state.interval !== '1m' ? 'on' : 'off')
   next.set('rsi', state.showRsi ? 'on' : 'off')
+  if (state.showDealerLevels) next.set('gex', 'on')
+  else next.delete('gex')
+  if (state.dealerScope !== 'all') next.set('gex_scope', state.dealerScope)
+  else next.delete('gex_scope')
   // Nov 12 (TP1): analysis always follows the chart interval; links saved with the old pin drop it on the next write.
   next.delete('analysis_interval')
   const choice = parsePatternChoice(state.patternSelection)

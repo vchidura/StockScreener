@@ -16,6 +16,7 @@ function load(file, dependencies = {}) {
   module.require = specifier => {
     if (Object.hasOwn(dependencies, specifier)) return dependencies[specifier]
     if (specifier === './tickerShared') return load('../src/pages/ticker/tickerShared.tsx')
+    if (specifier === './dealerLevelsModel') return load('../src/pages/ticker/dealerLevelsModel.ts')
     if (specifier === 'lightweight-charts') return { TickMarkType: {} }
     return require(specifier)
   }
@@ -54,7 +55,8 @@ test('legacy ticker links keep their interval defaults and linked pattern', () =
 test('all chart preferences round-trip without changing publication or date identity', () => {
   const initial = new URLSearchParams('session_date=2026-10-15&cohort_id=cohort&snapshot_id=saved&filter=keep')
   const changes = { interval: '1h', period: '6mo', showRsi: true,
-    showAutoPatterns: true, showPriceChannel: true, patternSelection: 'frame|1h|RISING_WEDGE' }
+    showAutoPatterns: true, showPriceChannel: true, showDealerLevels: true, dealerScope: '7d',
+    patternSelection: 'frame|1h|RISING_WEDGE' }
   const saved = writeChartPreferences(initial, changes)
   assert.deepEqual(readChartPreferences(saved), changes)
   for (const key of ['session_date', 'cohort_id', 'snapshot_id', 'filter']) assert.equal(saved.get(key), initial.get(key))

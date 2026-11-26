@@ -494,6 +494,29 @@ def _underlyers(cursor, session_date) -> list[str]:
     return [str(_scalar(row)) for row in cursor.fetchall()]
 
 
+EXPOSURE_NAMES_CONTRACT = "options-exposure-names-v1"
+# Both on `rt.option_breadth_captures` (a few thousand rows per session; its index leads with session_date), never on
+# the large current-rows table: the ticker chart asks this once for every name instead of one exposure read per name.
+_NAMES_SESSION_SQL = ("SELECT max(session_date) FROM rt.option_breadth_captures "
+                      "WHERE state='COMPLETE' AND observed_at<=%s")
+_NAMES_SQL = ("SELECT DISTINCT underlying FROM rt.option_breadth_captures "
+              "WHERE session_date=%s AND state='COMPLETE' AND observed_at<=%s ORDER BY 1")
+
+
+def exposure_names_cursor(cursor, *, available_by: datetime) -> dict:
+    """Nov 26 (user, ticker chart): the names with a COMPLETE chain capture in the newest session that has one at
+    `available_by`, i.e. the names whose exposure read (and its dealer levels) exists."""
+    cursor.execute(_NAMES_SESSION_SQL, (available_by,))
+    session_date = _scalar(cursor.fetchone())
+    if session_date is None:
+        return {"contract": EXPOSURE_NAMES_CONTRACT, "available": False, "reason": "NO_CHAIN_CAPTURE",
+                "session_date": None, "underlyers": []}
+    cursor.execute(_NAMES_SQL, (session_date, available_by))
+    names = [str(_scalar(row)).strip().upper() for row in cursor.fetchall()]
+    return {"contract": EXPOSURE_NAMES_CONTRACT, "available": True, "reason": None,
+            "session_date": session_date.isoformat(), "underlyers": names}
+
+
 def exposure_from_breadth_cursor(cursor, *, underlyer: str, available_by: datetime, greek: str = "gamma",
                                  weight: str = "oi", scope: str = "all", session_date: date | None = None,
                                  environment=None) -> dict:

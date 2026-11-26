@@ -660,6 +660,15 @@ class RealtimeOptionFlowRepository(_RealtimeCompatibilityRepository):
                 return since_open_exposure(cursor, result, cutoff=cutoff)
             return result
 
+    def exposure_names(self, *, available_by: datetime) -> dict[str, object]:
+        """Nov 26: the names whose exposure read has a capture (`options_exposure_read.exposure_names_cursor`)."""
+        from .options_exposure_read import exposure_names_cursor
+
+        cutoff = _utc(available_by, "available_by")
+        with self._cursor() as cursor:
+            self._begin(cursor)
+            return exposure_names_cursor(cursor, available_by=cutoff)
+
     def tide(self, *, available_by: datetime, cohort_id: UUID | None, underlyer: str) -> dict[str, object]:
         """Nov 24 (user): net option premium and volume through the session from the stored prints
         (`options_tide_read`); one answer per cohort and underlying is kept for a minute."""

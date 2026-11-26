@@ -381,6 +381,65 @@ export const getOptionExposureLevels = async (underlyer: string): Promise<Option
   return response.data
 }
 
+/** Nov 26: one dealer gamma band (rule `dealer-clusters-v1`, backend `options_dealer_clusters`). Place and share come
+ * from gross gamma; `side` depends on the stated dealer convention (long calls, short puts). */
+export interface OptionDealerCluster {
+  rank: number
+  low_strike: string
+  high_strike: string
+  band_low: string
+  band_high: string
+  center: string
+  share: number
+  gross: number
+  net: number
+  call: number
+  put: number
+  net_share: number
+  side: 'POSITIVE' | 'NEGATIVE' | 'ZERO'
+  strikes: number
+  distance_to_spot_fraction: number
+  contains_spot: boolean
+  tags: Array<'CALL_WALL' | 'PUT_WALL' | 'PEAK_GAMMA' | 'FLIP_INSIDE'>
+}
+
+export interface OptionDealerClusters {
+  version: string
+  available: boolean
+  reason: string | null
+  clusters: OptionDealerCluster[]
+  clustered_share?: number
+  gross?: number
+}
+
+export type OptionDealerLevels = OptionExposureLevels
+  & Partial<Pick<OptionExposureRead, 'scope' | 'quality_reasons' | 'capture' | 'phase'>>
+  & { clusters?: OptionDealerClusters }
+
+/** Nov 26 (user, ticker chart): the levels read with the dealer gamma bands, for one expiry scope. */
+export const getOptionDealerLevels = async (underlyer: string, scope: OptionExposureScope): Promise<OptionDealerLevels> => {
+  requireRealtimeOptionsReads()
+  const response = await api.get('/options/exposure/levels', { params: optionParams({ underlyer, scope, clusters: true }) })
+    .catch(error => { throw storedReadError(error) })
+  return response.data
+}
+
+export interface OptionExposureNames {
+  contract: 'options-exposure-names-v1'
+  available: boolean
+  reason: string | null
+  session_date: string | null
+  underlyers: string[]
+}
+
+/** Nov 26: the names with a complete chain capture in the newest session, i.e. whose dealer gamma levels exist. */
+export const getOptionExposureNames = async (): Promise<OptionExposureNames> => {
+  requireRealtimeOptionsReads()
+  const response = await api.get('/options/exposure/names', { params: optionParams() })
+    .catch(error => { throw storedReadError(error) })
+  return response.data
+}
+
 /** Nov 24: premium and contracts traded at the ask minus at the bid, calls and puts, from the stored option prints. */
 export const getOptionsTide = async (underlyer: string): Promise<OptionsTideRead> => {
   requireRealtimeOptionsReads()

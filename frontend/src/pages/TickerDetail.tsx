@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Eraser, ScanLine, TrendingUp, X } from 'lucide-react'
+import { Eraser, Layers, ScanLine, TrendingUp, X } from 'lucide-react'
 import {
   createChart,
   IChartApi,
@@ -24,6 +24,8 @@ import {
   scanTickerChartPatterns,
   getLatestQuote, 
   getMultiTradeSetup,
+  getOptionDealerLevels,
+  getOptionExposureNames,
   ChartDataPoint,
   FormingChartPattern,
   MultiTradeSetupResponse,
@@ -94,6 +96,10 @@ import { confluenceZonesAtPrice, fibonacciPriceContext } from './ticker/priceCon
 import { CHART_PERIODS, selectChartPatterns, useChartPreferences } from './ticker/chartPreferences'
 import { msUntilMinuteRead } from '../utils/refreshTiming'
 import { keepsPreviousWindowSetup } from './ticker/setupPlaceholder'
+import {
+  DEALER_DEFINITION, DEALER_LEVELS_ON_CHART, DEALER_SCOPES, dealerOverlay, dealerSummary, dealerToolState, parseDealerScope,
+} from './ticker/dealerLevelsModel'
+import { DealerBandsPrimitive } from './ticker/dealerBandsPrimitive'
 
 export type TickerView = 'overview' | 'timeframes' | 'levels' | 'fibonacci' | 'financials'
 
@@ -115,7 +121,7 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
   const snapshotId = publication?.snapshot_id
   const closingView = publication?.read_mode === 'SESSION_CLOSE'
   const queryScope = realtimeOnly ? [publication?.cohort_id, snapshotId, ...(closingView ? ['session_close'] : [])] : []
-  const { period, interval, showRsi, showAutoPatterns, showPriceChannel, patternSelection, updateChartPreferences } = useChartPreferences()
+  const { period, interval, showRsi, showAutoPatterns, showPriceChannel, showDealerLevels, dealerScope, patternSelection, updateChartPreferences } = useChartPreferences()
   const chartContainerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
@@ -196,6 +202,32 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
     [publishedChartData, formingBar, realtimeOnly, closingView],
   )
   const loading = publicationLoading || chartLoading
+  // Nov 26 (user): dealer gamma clusters, zero gamma and walls, only for names with an options chain capture. One small
+  // names read gates the tool for every ticker; the levels read runs only while the tool is on for such a name.
+  const dealerNames = useQuery({
+    queryKey: ['option-exposure-names'],
+    queryFn: getOptionExposureNames,
+    enabled: DEALER_LEVELS_ON_CHART && readsEnabled,
+    staleTime: 300_000,
+    refetchInterval: 300_000,
+    retry: false,
+  })
+  const dealerTool = dealerToolState(symbol, dealerNames.data, {
+    loading: dealerNames.isLoading,
+    error: dealerNames.error ? dealerNames.error.message : null,
+  })
+  const dealerActive = DEALER_LEVELS_ON_CHART && showDealerLevels && dealerTool.enabled
+  const dealerRead = useQuery({
+    queryKey: ['option-dealer-levels', symbol, dealerScope],
+    queryFn: () => getOptionDealerLevels(symbol!, dealerScope),
+    enabled: !!symbol && dealerActive,
+    staleTime: 60_000,
+    refetchInterval: 300_000,
+    retry: false,
+  })
+  const dealerView = dealerRead.error
+    ? { tone: 'unavailable' as const, headline: `Dealer gamma unavailable: ${dealerRead.error.message}`, detail: null, notes: [] }
+    : dealerSummary(dealerRead.data, dealerScope)
   const visibleChartData = getVisibleChartData(chartData, period, interval)
   const finalizedChartData = useMemo(
     () => chartData.filter(point => !point.provisional),
@@ -379,6 +411,7 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
   }, [chartData, period, interval])
 
   const handleRefresh = useCallback(async () => {
+    void queryClient.invalidateQueries({ queryKey: ['option-dealer-levels', symbol] })
     if (onRefreshPublication) {
       await onRefreshPublication()
       return
@@ -640,6 +673,40 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
       }
     }
   }, [selectedLevel, chartTheme, snapshotId])
+
+  // Nov 26 (user): dealer gamma clusters as bands under the candles; zero gamma and the walls as price lines.
+  const dealerData = dealerActive ? dealerRead.data : undefined
+  useEffect(() => {
+    const series = candleSeriesRef.current
+    if (!series || !dealerData) return
+    const overlay = dealerOverlay(dealerData)
+    const primitive = new DealerBandsPrimitive(overlay.bands, {
+      positive: chartTheme.up,
+      negative: chartTheme.down,
+      neutral: chartTheme.muted,
+      text: chartTheme.ink,
+      background: chartTheme.background,
+    })
+    series.attachPrimitive(primitive)
+    // Zero gamma is a line; a wall outside every band is an axis label only (a wall inside a band is named on it).
+    const lines = overlay.lines.map(line => series.createPriceLine({
+      price: line.price,
+      color: line.kind === 'flip' ? chartTheme.accent : chartTheme.muted,
+      lineWidth: 2,
+      lineStyle: 0,
+      lineVisible: line.lineVisible,
+      axisLabelVisible: true,
+      title: line.title,
+    }))
+    return () => {
+      try {
+        for (const line of lines) series.removePriceLine(line)
+        series.detachPrimitive(primitive)
+      } catch {
+        // The chart may already be disposed during route teardown.
+      }
+    }
+  }, [dealerData, chartTheme])
 
   const handleZoomIn = useCallback(() => {
     if (chartRef.current) {
@@ -1104,6 +1171,29 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
           >
             <TrendingUp size={17} strokeWidth={2} aria-hidden="true" />
           </button>
+          {/* Nov 26 (user): enabled only for names whose options gamma is computed; the tooltip says why when not. Hidden
+              for every ticker while DEALER_LEVELS_ON_CHART is false (until longer expiries are captured). */}
+          {DEALER_LEVELS_ON_CHART && <button
+            onClick={() => updateChartPreferences({ showDealerLevels: !showDealerLevels })}
+            disabled={!dealerTool.enabled}
+            title={dealerTool.title}
+            aria-label="Toggle dealer gamma clusters"
+            aria-pressed={dealerActive}
+            style={{
+              width: 30,
+              height: 28,
+              border: 'none',
+              borderRadius: '4px',
+              background: dealerActive ? INFO_SOFT : 'transparent',
+              color: dealerActive ? INFO : MUTED,
+              cursor: dealerTool.enabled ? 'pointer' : 'default',
+              opacity: dealerTool.enabled ? 1 : 0.35,
+              display: 'grid',
+              placeItems: 'center',
+            }}
+          >
+            <Layers size={16} strokeWidth={2} aria-hidden="true" />
+          </button>}
           <button
             onClick={clearResearchOverlays}
             disabled={!showAutoPatterns && !showPriceChannel}
@@ -1391,6 +1481,45 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
             </div>
           )}
         </div>
+        {/* Nov 26 (user): the dealer gamma read as a strip under the chart, so it never covers a band or the candles. */}
+        {dealerActive && (
+          <div
+            role="status"
+            aria-live="polite"
+            title={DEALER_DEFINITION}
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              gap: '0.25rem 0.75rem',
+              padding: '0.4rem 0.6rem',
+              borderTop: `1px solid ${LINE}`,
+              color: MUTED,
+              fontSize: '0.72rem',
+              flexShrink: 0,
+            }}
+          >
+            <strong style={{ color: INK }}>Dealer gamma</strong>
+            <select
+              aria-label="Dealer gamma expiries"
+              value={dealerScope}
+              onChange={event => updateChartPreferences({ dealerScope: parseDealerScope(event.target.value) })}
+              style={{ border: `1px solid ${LINE}`, borderRadius: 4, padding: '1px 4px', fontSize: '0.72rem', background: 'var(--tm-surface)', color: 'var(--tm-ink)' }}
+            >
+              {DEALER_SCOPES.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
+            </select>
+            <span style={{ color: dealerView.tone === 'unavailable' ? MUTED : INK, fontWeight: 600 }}>{dealerView.headline}</span>
+            {dealerView.detail && <span>{dealerView.detail}</span>}
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+              <i aria-hidden="true" style={{ width: 10, height: 10, borderRadius: 2, background: chartTheme.up, opacity: 0.7 }} />+γ hedging leans against moves
+              <i aria-hidden="true" style={{ width: 10, height: 10, borderRadius: 2, background: chartTheme.down, opacity: 0.7, marginLeft: '0.4rem' }} />−γ hedging follows moves
+            </span>
+            {dealerView.notes.map(note => (
+              <span key={note} style={{ color: dealerView.tone === 'caution' ? WARN : MUTED }}>{note}</span>
+            ))}
+            <span>Assumes dealers long calls, short puts · research observation, not a signal</span>
+          </div>
+        )}
       </div>
       </div>
       </section>

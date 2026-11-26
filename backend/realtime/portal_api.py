@@ -1010,12 +1010,37 @@ def create_realtime_portal_app(
             raise unavailable(error) from error
 
     @app.get("/api/options/exposure/levels")
-    def option_exposure_levels(underlyer: str):
+    def option_exposure_levels(
+        underlyer: str,
+        scope: Literal["0dte", "7d", "all"] = "all",
+        clusters: bool = False,
+    ):
         """Nov 24 (user, Dashboard): the gamma levels of the exposure read alone - the same stored capture, switch and
-        per-capture cache as `/api/options/exposure` (gamma, open interest, all expiries), without its tables."""
+        per-capture cache as `/api/options/exposure` (gamma, open interest), without its tables.
+        Nov 26 (user, ticker chart): `scope` picks the expiries (default all, as before) and `clusters=true` adds the
+        dealer gamma bands (`options_dealer_clusters`) computed from the same read; without it the answer is unchanged."""
         from .options_exposure_read import levels_only
 
-        return levels_only(option_exposure(underlyer=underlyer, greek="gamma", weight="oi", scope="all", session_date=None))
+        read = option_exposure(underlyer=underlyer, greek="gamma", weight="oi", scope=scope, session_date=None)
+        answer = levels_only(read)
+        if clusters:
+            from .options_dealer_clusters import dealer_clusters
+
+            answer["clusters"] = dealer_clusters(read)
+        return answer
+
+    @app.get("/api/options/exposure/names")
+    def option_exposure_names():
+        """Nov 26 (user, ticker chart): the names with a COMPLETE chain capture in the newest captured session, i.e. the
+        names whose dealer gamma levels exist. The chart enables its dealer levels tool for these only. Permanent like
+        `/api/options/exposure` (its switch was retired in r189)."""
+        if repositories.option_flow is None:
+            raise HTTPException(503, "Realtime Options Flow repository is unavailable")
+        try:
+            return repositories.option_flow.exposure_names(available_by=cutoff())
+        except Exception as error:
+            logging.getLogger(__name__).exception("Realtime Options exposure names read failed")
+            raise unavailable(error) from error
 
     @app.get("/api/options/discovery-catalog")
     def option_discovery_catalog(cohort_id: UUID | None = None):
