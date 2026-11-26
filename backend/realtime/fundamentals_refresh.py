@@ -26,6 +26,7 @@ from equity.polygon import normalize_fundamental_reports
 from options.calendar import OptionExchangeCalendar
 
 from .contracts import canonical_sha256
+from research.gics_sectors import effective_sector
 from .database_access_v2 import APP_ROLE
 from .earnings_calendar_refresh import _universe, desired_equity_members_cursor
 from .fed_calendar_refresh import latest_completed_session_close
@@ -71,7 +72,7 @@ def stored_security_revisions_cursor(cursor, tickers: Sequence[str]) -> dict[str
             ticker=str(row["ticker"]).upper(), active=bool(row["active"]), company_name=row["company_name"],
             security_type=row["security_type"], cik=row["cik"], composite_figi=row["composite_figi"],
             share_class_figi=row["share_class_figi"], primary_exchange=row["exchange"], sic_code=row["sic_code"],
-            sic_description=row["sic_description"], sector=row["sector"], industry=row["industry"],
+            sic_description=row["sic_description"], sector=effective_sector(row["ticker"], row["sector"]), industry=row["industry"],
             list_date=row["list_date"], delisted_date=row["delisted_date"], weighted_shares=row["weighted_shares"],
             free_float=row["free_float"],
             free_float_percent=None if row["free_float_percent"] is None else float(row["free_float_percent"]),

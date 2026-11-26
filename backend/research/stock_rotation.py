@@ -10,7 +10,7 @@ from pathlib import Path
 import exchange_calendars
 import pandas as pd
 
-from research.gics_sectors import SECTOR_BENCHMARK_ETF, sector_for_sic
+from research.gics_sectors import SECTOR_BENCHMARK_ETF, sector_for_ticker
 from research.stock_alert_context import SPLIT_PRICE_BASIS, daily_price_context, dated_reference, market_context, observation, same_time_volume_context, utc
 
 
@@ -513,7 +513,7 @@ def build_rotation_snapshot(members, facts, cutoff):
     for member in members:
         identity, ticker = member["security_id"], member["ticker"]
         ref = dated_reference(references[ticker], identity, ticker, cutoff)
-        sector = sector_for_sic(ref.get("sic_code")) if ref and ref["security_type"] == "CS" else None
+        sector = sector_for_ticker(ticker, ref.get("sic_code")) if ref and ref["security_type"] == "CS" else None
         proxy = SECTOR_BENCHMARK_ETF.get(sector)
         stock = context(ticker, dates[-1], identity)
         proxy_context = context(proxy, dates[-1]) if proxy else None

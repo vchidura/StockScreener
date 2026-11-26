@@ -86,6 +86,59 @@ MANUAL_SECTORS: dict[str, str] = {
     "TSEM": IT_HARDWARE,              # Tower Semiconductor
 }
 
+# Nov 26 2026 (user): tracked companies whose SIC code lands in a different sector than the one S&P / MSCI publish.
+# SIC 7389 ("business services") put the card networks and Accenture in Industrials, 5331 (variety stores) put
+# Walmart and Costco in Consumer Discretionary, 7370 put Alphabet and Meta in software, 6324 put UnitedHealth in
+# Financials, 3021 put Nike in Materials, and so on. This is a short hand-checked list of the published sectors of
+# those names, not a GICS feed: verify the company before adding a row. It wins over the SIC sector, both when a
+# reference is stored and when a stored reference is read (stored revisions are immutable, so a name corrected here
+# reads right without a new revision). Names whose published sector is unsettled (IREN, MSTR, IONQ, RGTI, TTD,
+# CRWV) are left to SIC.
+SECTOR_OVERRIDES: dict[str, str] = {
+    "V": "Financials",                       # Visa (Transaction & Payment Processing, Financials since 2023)
+    "MA": "Financials",                      # Mastercard
+    "PYPL": "Financials",                    # PayPal
+    "UNH": "Health Care",                    # UnitedHealth Group (Managed Health Care)
+    "CVS": "Health Care",                    # CVS Health (Health Care Services)
+    "TMO": "Health Care",                    # Thermo Fisher Scientific (Life Sciences Tools)
+    "WMT": "Consumer Staples",               # Walmart (Consumer Staples Merchandise Retail since 2023)
+    "COST": "Consumer Staples",              # Costco
+    "GOOGL": "Communication Services",       # Alphabet (Interactive Media & Services)
+    "GOOG": "Communication Services",        # Alphabet class C
+    "META": "Communication Services",        # Meta Platforms
+    "PINS": "Communication Services",        # Pinterest
+    "SNAP": "Communication Services",        # Snap
+    "RBLX": "Communication Services",        # Roblox (Interactive Home Entertainment)
+    "DIS": "Communication Services",         # Walt Disney (Movies & Entertainment)
+    "ABNB": "Consumer Discretionary",        # Airbnb (Hotels, Resorts & Cruise Lines)
+    "BKNG": "Consumer Discretionary",        # Booking Holdings
+    "CCL": "Consumer Discretionary",         # Carnival
+    "LEN": "Consumer Discretionary",         # Lennar (Homebuilding)
+    "NKE": "Consumer Discretionary",         # Nike (Footwear)
+    "ACN": IT_SOFTWARE,                      # Accenture (IT Consulting & Other Services)
+    "IBM": IT_SOFTWARE,                      # IBM (IT Consulting & Other Services)
+    "FTNT": IT_SOFTWARE,                     # Fortinet (Systems Software)
+    "PANW": IT_SOFTWARE,                     # Palo Alto Networks (Systems Software)
+    "LRCX": IT_HARDWARE,                     # Lam Research (Semiconductor Materials & Equipment)
+    "VRT": "Industrials",                    # Vertiv (Electrical Components & Equipment)
+}
+
+
+def _symbol(ticker) -> str:
+    return str(ticker or "").strip().upper()
+
+
+def sector_for_ticker(ticker, sic_code) -> str | None:
+    """The sector of a company: the hand-checked override, else its SIC sector, else the manual sector of a filer
+    with no SIC code. Use this wherever a sector is derived; `sector_for_sic` alone misses the overrides."""
+    symbol = _symbol(ticker)
+    return SECTOR_OVERRIDES.get(symbol) or sector_for_sic(sic_code) or MANUAL_SECTORS.get(symbol)
+
+
+def effective_sector(ticker, stored_sector):
+    """The sector to use for a stored reference row: the override when the ticker has one, else what was stored."""
+    return SECTOR_OVERRIDES.get(_symbol(ticker)) or stored_sector
+
 # (low, high, sector) inclusive on both ends, evaluated top to bottom.
 _SIC_RANGES: tuple[tuple[int, int, str], ...] = (
     # Health care carve-outs from chemicals, instruments and research services.

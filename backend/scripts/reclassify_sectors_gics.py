@@ -23,7 +23,7 @@ if str(BACKEND_DIR) not in sys.path:
 from database import get_db_cursor  # noqa: E402
 from http_client import build_session  # noqa: E402
 from research.gics_sectors import (  # noqa: E402
-    ETF_SECTOR, MANUAL_SECTORS, UNCLASSIFIED_SECTOR, sector_for_sic,
+    ETF_SECTOR, MANUAL_SECTORS, SECTOR_OVERRIDES, UNCLASSIFIED_SECTOR, sector_for_sic,
 )
 
 load_dotenv(BACKEND_DIR / ".env")
@@ -94,7 +94,10 @@ def main() -> int:
     overridden: list[tuple[str, str, str]] = []
     unmapped: list[tuple[str, object, object, object]] = []
     for row in reference:
-        sector = sector_for_sic(row["sic_code"])
+        # Nov 26: the hand-checked overrides win over SIC (research/gics_sectors.py SECTOR_OVERRIDES).
+        sector = SECTOR_OVERRIDES.get(row["ticker"]) or sector_for_sic(row["sic_code"])
+        if row["ticker"] in SECTOR_OVERRIDES:
+            overridden.append((row["ticker"], row["name"] or "?", sector))
         if sector is None and row["ticker"] in MANUAL_SECTORS:
             sector = MANUAL_SECTORS[row["ticker"]]
             overridden.append((row["ticker"], row["name"] or "?", sector))

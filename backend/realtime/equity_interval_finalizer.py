@@ -18,6 +18,8 @@ from equity.domain import (
     SecurityReferenceRevision,
 )
 
+from research.gics_sectors import effective_sector
+
 from .acquisition_ledger import (
     AcquisitionWatermark,
     WatermarkTerminalState,
@@ -408,7 +410,7 @@ def _load_finalizer_security_cursor(
         primary_exchange=values[9],
         sic_code=values[10],
         sic_description=values[11],
-        sector=values[12],
+        sector=effective_sector(values[2], values[12]),
         industry=values[13],
         list_date=values[14],
         delisted_date=values[15],

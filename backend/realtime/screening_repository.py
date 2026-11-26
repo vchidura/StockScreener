@@ -10,6 +10,7 @@ from uuid import UUID
 import exchange_calendars
 
 from .contracts import canonical_sha256
+from research.gics_sectors import effective_sector
 from .database_access import RealtimeDatabaseRole
 from .equity_intraday_history import (
     BAR_DEPTH_PREDICATE, IntradayHistoryDepth, IntradayHistoryWindow, resolve_intraday_history_window,
@@ -828,6 +829,8 @@ def load_screening_input(cursor, *, cohort_id: UUID, session: date,
                 known_by=known_by,
             )
         )
+    # Nov 26: stored reference rows read with the hand-checked sector overrides (research/gics_sectors.py).
+    members = tuple({**row, "sector": effective_sector(row.get("ticker"), row.get("sector"))} for row in members)
     if len(members) != manifest["stock_count"]:
         raise ValueError("Exact realtime screening reference membership is incomplete")
     scope = BarScope(

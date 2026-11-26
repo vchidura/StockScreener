@@ -14,7 +14,7 @@ from equity.domain import SecurityReferenceRevision
 from equity.polygon import normalize_fundamental_reports
 from market_events import FomcCalendarSnapshot, build_public_calendar_document
 from options.model_inputs import parse_treasury_curve
-from research.gics_sectors import MANUAL_SECTORS, sector_for_sic
+from research.gics_sectors import effective_sector, sector_for_ticker
 
 from .contracts import canonical_sha256
 from .reference_facts import ReferenceFact, ReferenceFactRelation
@@ -154,7 +154,7 @@ def _security_fact(
         share_class_figi=str(body["share_class_figi"]) if body.get("share_class_figi") else None,
         sic_code=sic_code,
         sic_description=str(body["sic_description"]) if body.get("sic_description") else None,
-        sector=sector_for_sic(sic_code) or MANUAL_SECTORS.get(ticker),
+        sector=sector_for_ticker(ticker, sic_code),
         industry=str(body["sic_description"]) if body.get("sic_description") else None,
         list_date=_date_value(body.get("list_date")),
         delisted_date=_date_value(body.get("delisted_utc")),
@@ -178,7 +178,7 @@ def _security_revision(fact: ReferenceFact) -> SecurityReferenceRevision:
         ticker=row["ticker"], active=bool(row["active"]), company_name=row["company_name"],
         security_type=row["security_type"], cik=row["cik"], composite_figi=row["composite_figi"],
         share_class_figi=row["share_class_figi"], primary_exchange=row["exchange"],
-        sic_code=row["sic_code"], sic_description=row["sic_description"], sector=row["sector"],
+        sic_code=row["sic_code"], sic_description=row["sic_description"], sector=effective_sector(row["ticker"], row["sector"]),
         industry=row["industry"], list_date=row["list_date"], delisted_date=row["delisted_date"],
         weighted_shares=row["weighted_shares"], free_float=row["free_float"],
         free_float_percent=row["free_float_percent"], market_cap=row["market_cap"],

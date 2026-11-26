@@ -304,12 +304,12 @@ def dated_reference(references, security_id, ticker, cutoff):
 
 
 def sector_context(reference, stock, proxy, spy):
-    from research.gics_sectors import SECTOR_BENCHMARK_ETF, sector_for_sic
+    from research.gics_sectors import SECTOR_BENCHMARK_ETF, sector_for_ticker
     if reference is None:
         return observation("UNAVAILABLE", "DATED_SECURITY_REFERENCE_MISSING")
     if reference["security_type"] != "CS":
         return observation("NOT_APPLICABLE", "NOT_A_COMMON_STOCK")
-    sector = sector_for_sic(reference.get("sic_code"))
+    sector = sector_for_ticker(reference.get("ticker"), reference.get("sic_code"))
     proxy_ticker = SECTOR_BENCHMARK_ETF.get(sector)
     result = observation("UNAVAILABLE", "SECTOR_PRICE_CONTEXT_MISSING", sector=sector, proxy=proxy_ticker,
         mapping_basis="SIC_DERIVED_PROXY_NOT_LICENSED_GICS", reference_id=str(reference["revision_id"]))

@@ -33,6 +33,7 @@ from research.forming_patterns import detect_forming_patterns, summarize_cross_f
 from research.price_channels import detect_price_channel
 
 from .contracts import canonical_json, canonical_sha256
+from research.gics_sectors import effective_sector
 from .equity_bar_adapter import RealtimeEquityBarFact
 from .equity_interval_derivation import derive_realtime_interval_facts
 from .equity_materialization_adapter import (
@@ -251,7 +252,7 @@ def _security(member):
         source="REALTIME_REFERENCE_V1", raw_payload_json="{}",
         cik=member.get("cik"), composite_figi=member.get("composite_figi"),
         share_class_figi=member.get("share_class_figi"), sic_code=member.get("sic_code"),
-        sic_description=member.get("sic_description"), sector=member.get("sector"),
+        sic_description=member.get("sic_description"), sector=effective_sector(member["ticker"], member.get("sector")),
         industry=member.get("industry"), list_date=member.get("list_date"),
         delisted_date=member.get("delisted_date"), weighted_shares=decimal_value("weighted_shares"),
         free_float=decimal_value("free_float"),
@@ -1710,7 +1711,7 @@ def produce_realtime_pattern_watch_publication(
                 if sum(ref["evidence_type"] == EvidenceType.FEATURE_SNAPSHOT.value for ref in refs) != 1:
                     raise ValueError("Pattern Watch completed analysis receipt is missing")
                 analysis_refs[snapshot.snapshot_key] = list(refs)
-            rows.extend(dict(ticker=snapshot.snapshot_key, sector=payload["profile"]["security"].get("sector"),
+            rows.extend(dict(ticker=snapshot.snapshot_key, sector=effective_sector(snapshot.snapshot_key, payload["profile"]["security"].get("sector")),
                              interval=interval, last_close=patterns["last_close"], pattern=pattern, channel=channel["channel"])
                         for pattern in patterns["patterns"])
         sort_pattern_watch_rows(rows)
@@ -1897,7 +1898,7 @@ def produce_realtime_ticker_workspace_summary(
             close, basis = live
             high, low = max(high, basis), min(low, basis)
         overview.append(_without_negative_zero(dict(
-            ticker=payload["ticker"], sector=profile.get("sector"), date=quote["trade_date"],
+            ticker=payload["ticker"], sector=effective_sector(payload["ticker"], profile.get("sector")), date=quote["trade_date"],
             open=latest["open"], high=latest["high"], low=latest["low"], close=close,
             volume=int(latest["volume"]), chg_pct=quote.get("change_percent"),
             rel_vol=technicals.get("relative_volume"), high_52w=round(high, 2),

@@ -17,7 +17,7 @@ import requests
 
 from http_client import get_session
 from provider_endpoints import REST_BASE_URL, REST_HOSTS
-from research.gics_sectors import MANUAL_SECTORS, sector_for_sic
+from research.gics_sectors import sector_for_ticker
 
 from .domain import (
     BarAvailabilityMode,
@@ -313,7 +313,7 @@ def normalize_security_reference(
         raw["float"] = dict(float_payload)
     digest = sha256_json(raw)
     sic_code = _optional_string(payload.get("sic_code"))
-    sector = sector_for_sic(sic_code) or MANUAL_SECTORS.get(ticker)
+    sector = sector_for_ticker(ticker, sic_code)
     return SecurityReferenceRevision(
         security_revision_id=uuid5(
             NAMESPACE_URL,

@@ -20,6 +20,8 @@ from equity.domain import BarAvailabilityMode, BarSourceKind
 from equity.polygon import PolygonEquityClient, normalize_native_bars
 from options.calendar import OptionExchangeCalendar
 
+from research.gics_sectors import effective_sector
+
 from .advanced_equity_lifecycle import (
     AdvancedEquityLifecyclePhase,
     AdvancedEquityLifecyclePlanner,
@@ -3210,7 +3212,7 @@ def load_equity_preparation_status_cursor(
             str(row[0]): {
                 "security_revision_id": str(row[1]),
                 "ticker": str(row[2]),
-                "sector": row[3],
+                "sector": effective_sector(row[2], row[3]),
                 "industry": row[4],
                 "observed_at": _utc(
                     row[5],

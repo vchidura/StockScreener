@@ -17,7 +17,7 @@ import zlib
 BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
 
-from research.gics_sectors import SECTOR_BENCHMARK_ETF, sector_for_sic
+from research.gics_sectors import SECTOR_BENCHMARK_ETF, sector_for_ticker
 from research.stock_alert_context import (VERSION, READINESS_VERSION, comparable_iv_context, daily_price_context,
     dated_reference, event_context, financial_context, market_context, native_window_context, observation, sector_context, utc)
 from research.stock_idea_engine import digest, read_candidate
@@ -312,7 +312,7 @@ def build_manifest(state, policy, publications, facts, audit_cutoff, configurati
         for member in targets:
             identity, ticker = member["security_id"], member["ticker"]
             reference = dated_reference(references[identity], identity, ticker, cutoff)
-            sector = sector_for_sic(reference.get("sic_code")) if reference and reference["security_type"] == "CS" else None
+            sector = sector_for_ticker(ticker, reference.get("sic_code")) if reference and reference["security_type"] == "CS" else None
             proxy = SECTOR_BENCHMARK_ETF.get(sector)
             stock = price_context(ticker, identity)
             factors = dict(stock_daily=stock, sector=sector_context(reference, stock, price_context(proxy) if proxy else None, spy),
