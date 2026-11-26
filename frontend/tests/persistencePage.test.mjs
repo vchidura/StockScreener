@@ -16,18 +16,19 @@ const collect = (source, predicate) => {
   return matches
 }
 
-test('Persistence is standalone and retired routes redirect without importing Stock Research', () => {
+test('Stocks Research took the place of Persistence, and the retired routes redirect to it', () => {
   const source = parse('frontend/src/App.tsx')
   const routes = collect(source, node => ts.isJsxSelfClosingElement(node) && node.tagName.getText(source) === 'Route')
   const pathOf = node => node.attributes.properties.find(attribute => attribute.name?.getText(source) === 'path')?.initializer?.text
-  assert.ok(routes.some(route => pathOf(route) === '/stocks/persistence' && route.getText(source).includes('<PersistencePage')))
-  for (const path of ['/stock-research/*', '/scanner-results', '/scanner-evaluation', '/backtest']) {
+  assert.equal(routes.filter(route => pathOf(route) === '/stocks/research' && route.getText(source).includes('<StockResearchPage')).length, 2)
+  assert.ok(!read('frontend/src/App.tsx').includes('PersistencePage'))
+  for (const path of ['/stocks/persistence', '/stock-research/*', '/scanner-results', '/scanner-evaluation', '/backtest']) {
     assert.ok(routes.find(route => pathOf(route) === path)?.getText(source).includes('<PersistenceRedirect'))
   }
   assert.ok(!read('frontend/src/App.tsx').includes('ScannerResults'))
-  assert.match(read('frontend/src/layout/navigation.ts'), /to: '\/stocks\/persistence', label: 'Persistence'/)
-  assert.ok(!read('frontend/src/layout/navigation.ts').includes("label: 'Stock Research'"))
-  assert.match(read('frontend/src/App.tsx'), /Navigate to={`\/stocks\/persistence\$\{location.search\}`}/)
+  assert.match(read('frontend/src/layout/navigation.ts'), /to: '\/stocks\/research', label: 'Stocks Research'/)
+  assert.ok(!read('frontend/src/layout/navigation.ts').includes("label: 'Persistence'"))
+  assert.match(read('frontend/src/App.tsx'), /Navigate to={`\/stocks\/research\$\{location.search\}`}/)
 })
 
 test('the ticker page no longer requests scanner history; sector intelligence remains', () => {

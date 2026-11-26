@@ -15,6 +15,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('../src/', import.meta.url))
 const board = JSON.parse(readFileSync(new URL('./fixtures/marketBoard.json', import.meta.url), 'utf8'))
+// Stocks Research: a board and one stock produced by the backend's `stock_research.Universe` (see `generated_by`).
+const research = JSON.parse(readFileSync(new URL('./fixtures/stockResearch.json', import.meta.url), 'utf8'))
 
 const answer = key => {
   const source = globalThis.__boardQueries?.[key[0]]
@@ -34,6 +36,8 @@ const stubs = {
   '../services/api': {}, '../services/stockDiscovery': {},
   '../services/portalIdentity': { usePortalIdentity: () => globalThis.__boardIdentity ?? null },
   '../layout/pageContext': { usePublishPageContext: () => {} },
+  '../layout/sessionDate': { useSessionDate: () => globalThis.__boardSessionDate ?? { pinned: null, runningSession: null } },
+  './TickersOverview': { default: () => React.createElement('div', null, 'closing table of a past session') },
 }
 
 function compile(file) {
@@ -44,6 +48,8 @@ function compile(file) {
   module.require = specifier => {
     if (specifier.endsWith('.css')) return {}
     if (specifier === './marketBoardModel') return compile('pages/marketBoardModel.ts')
+    if (specifier === './MarketConditionsPage') return compile('pages/MarketConditionsPage.tsx')
+    if (specifier === './StockResearchPage') return compile('pages/StockResearchPage.tsx')
     return Object.hasOwn(stubs, specifier) ? stubs[specifier] : require(specifier)
   }
   module._compile(ts.transpileModule(readFileSync(filename, 'utf8'), {
@@ -69,6 +75,8 @@ const tide = underlyer => ({
 
 const MarketConditions = compile('pages/MarketConditionsPage.tsx').default
 const Dashboard = compile('pages/DashboardNext.tsx').default
+const StockResearch = compile('pages/StockResearchPage.tsx').default
+const AllTickers = compile('pages/AllTickersBoard.tsx').default
 
 test('Market Conditions draws every panel from a backend-built board', () => {
   const html = render(MarketConditions, { 'market-board': board, 'market-board-intraday': key => bars(key[1] === 'SPY' ? 100 : 50), 'options-tide': key => tide(key[1]) })
@@ -140,4 +148,101 @@ test('Dashboard (new) before the first window: empty runs and unavailable option
   }
   assert.doesNotMatch(html, /NaN|undefined|Infinity/)
   assert.ok(render(Dashboard, { 'market-board': new Error('busy') }).includes('Market Board unavailable'))
+})
+
+test('Stocks Research draws one stock and the board from a backend-built read', () => {
+  const html = render(StockResearch, { 'stock-research-board': research.board, 'stock-research': research.stock }, 'ticker=JPM&bench=QQQ')
+  for (const text of ['Stock · type to search', 'Measure against', 'price, trend and strategies by session', 'Direction evidence', 'Relative strength · JPM against SPY, QQQ, XLF',
+    'Volatility · JPM', 'Strategies on JPM today', 'What followed each setup', 'Levels around', 'Momentum · JPM', 'Research board', 'How to read this page',
+    'Momentum pullback', 'Bearish bounce', 'Fair value gap', 'completed daily sessions', 'strategy states since']) {
+    assert.ok(html.includes(text), text)
+  }
+  assert.equal((html.match(/class="ov-brief /g) ?? []).length, 1, 'one summary strip: the data stamp is folded into it')
+  assert.ok(html.indexOf('class="ov-brief ') < html.indexOf('class="ov-command"'), 'the summary banner sits under the page header, above the controls')
+  assert.match(html, /class="ov-brief__facts">250 completed daily sessions through /)
+  assert.ok(!html.includes('ov-stamp') && !html.includes('Sample page'))
+  assert.match(html, /<input list="sr-tickers"[^>]*value="JPM"/)
+  const row = research.board.rows.find(item => item.ticker === 'JPM')
+  assert.ok(html.includes('JPM price · last close') && html.includes(`<strong>$${row.close.toFixed(2)}</strong>`), 'without a quote the last close and its change are shown')
+  const live = render(StockResearch, { 'stock-research-board': research.board, 'stock-research': research.stock,
+    'stock-research-quote': { ticker: 'JPM', price: 123.45, previous_close: 120, change: 3.45, change_percent: 2.875, as_of: '2026-11-24T15:35:00+00:00', trade_date: '2026-11-24', source: '5m' } }, 'ticker=JPM')
+  assert.ok(live.includes('JPM price · as of Nov 24, 10:35 AM ET') && live.includes('<strong>$123.45</strong>') && live.includes('+$3.45 (+2.88%)'), 'a stored quote is shown with its time')
+  assert.equal((html.match(/<option value="/g) ?? []).length, research.board.rows.length)
+  assert.ok((html.match(/<svg/g) ?? []).length >= 20, 'charts and strips are drawn')
+  assert.match(html, /XLF · sector/)
+  assert.doesNotMatch(html, /NaN|undefined|Infinity/)
+})
+
+test('Stocks Research without strategy history or a trend read says so and keeps the price reads', () => {
+  const stock = structuredClone(research.stock)
+  stock.facts = { available: false, sessions: 0, first: null, latest: null, current: false, reconstructed: false, rule_version: stock.facts.rule_version }
+  stock.reads.trend = { ...stock.reads.trend, state: null, label: 'Not enough history', sessions: 0, strength: null }
+  stock.reads.volatility = { ...stock.reads.volatility, state: null, direction: null }
+  stock.trend = stock.trend.map(() => null)
+  stock.lanes = stock.lanes.map(lane => ({ ...lane, cells: lane.cells.map(() => [0, 0]), states: lane.states.map(() => 'Not evaluated'), evaluated: lane.evaluated.map(() => false) }))
+  stock.strategies = stock.strategies.map(card => ({ ...card, direction: 0, strength: 0, state: 'Not evaluated', evaluated: false, run: 0, previous: null, detail: null }))
+  stock.seasonality = null
+  const html = render(StockResearch, { 'stock-research-board': { ...research.board, unavailable: ['GONE'] }, 'stock-research': stock }, 'ticker=JPM')
+  for (const text of ['has too little stored history for a trend read', 'no strategy history recorded yet', 'Needs a 200-day average', 'No strategy history is recorded for JPM yet',
+    'No reading', 'No monthly bars are stored for JPM.', 'no stored daily bars: GONE']) {
+    assert.ok(html.includes(text), text)
+  }
+  assert.doesNotMatch(html, /NaN|undefined|Infinity/)
+  assert.ok(render(StockResearch, { 'stock-research-board': new Error('Realtime portal is busy') }).includes('Realtime portal is busy'))
+  assert.ok(render(StockResearch, { 'stock-research-board': research.board, 'stock-research': new Error('read failed') }, 'ticker=JPM').includes('JPM could not be read.'))
+})
+
+test('All Tickers lists every stock with counted filters, and a filter brings the column it tests', () => {
+  const stocks = research.board.rows.filter(row => row.kind === 'STOCK')
+  const html = render(AllTickers, { 'stock-research-board': research.board })
+  for (const text of ['Overview', 'Trend &amp; averages', 'Relative strength', 'Ideas', 'Group by sector', 'Choose columns', 'More filters', `${stocks.length} of ${stocks.length} stocks · Overview`,
+    'Everything is as of the last close', '20-session line', '52-week range']) {
+    assert.ok(html.includes(text), text)
+  }
+  assert.ok(!html.includes('Sample page') && !html.includes('ov-brief') && !html.includes('flow-summary') && !html.includes('Measure against'), 'no banner, tiles or yardstick control')
+  assert.ok(!html.includes('at-live'), 'nothing is marked as today so far after the close')
+  assert.equal((html.match(/class="at-ticker"/g) ?? []).length, stocks.length)
+  assert.match(html, new RegExp(`>Up<b>${stocks.filter(row => row.change > 0).length}</b>`))
+  assert.match(html, /href="\/stocks\/research\?ticker=JPM"/)
+  assert.doesNotMatch(html, /NaN|undefined|Infinity/)
+
+  const filtered = render(AllTickers, { 'stock-research-board': research.board }, 'chips=rsilow,above200w&view=trend&group=1&kind=all')
+  assert.ok(filtered.includes('RSI 14') && filtered.includes('at-fromfilter'), 'the RSI filter adds its column to a view that lacks it')
+  assert.ok(filtered.includes('From 200-week') && filtered.includes('tickers · Trend &amp; averages'))
+  assert.ok(filtered.includes('RSI 14 · filter') && filtered.includes('Trend and averages'), 'the column menu is grouped and marks the filter column')
+  assert.doesNotMatch(filtered, /NaN|undefined|Infinity/)
+})
+
+test('All Tickers marks what follows today’s price during a session, and hands a past session to the closing table', () => {
+  const live = { ...research.board, live: { session: '2026-11-24', tickers: research.board.rows.length, as_of: '2026-11-24T15:35:00+00:00' },
+    rows: research.board.rows.map(row => ({ ...row, live: true, session: '2026-11-24' })) }
+  const html = render(AllTickers, { 'stock-research-board': live })
+  for (const text of ['at-live', 'uses today’s price so far', 'are as of the last close (Nov 23)']) {
+    assert.ok(html.includes(text), text)
+  }
+  assert.match(html, /at-live[^>]*>● <\/i>Last/)
+  assert.doesNotMatch(html, /at-live[^>]*>● <\/i>(Volume|Direction|Setups)/, 'daily results carry no live mark')
+
+  globalThis.__boardSessionDate = { pinned: '2026-11-10', runningSession: '2026-11-24' }
+  try {
+    // The closing table is loaded on demand, so a static render shows its loading line instead of the board.
+    const past = render(AllTickers, { 'stock-research-board': live })
+    assert.ok(past.includes('Loading the session of 2026-11-10') && !past.includes('stocks · Overview'))
+    globalThis.__boardSessionDate = { pinned: '2026-11-24', runningSession: '2026-11-24' }
+    assert.ok(render(AllTickers, { 'stock-research-board': live }).includes('stocks · Overview'))
+  } finally {
+    globalThis.__boardSessionDate = undefined
+  }
+  assert.ok(render(AllTickers, { 'stock-research-board': new Error('Realtime portal is busy') }).includes('Realtime portal is busy'))
+})
+
+test('Market Conditions totals trend, volatility and setups from the research board and links each to All Tickers', () => {
+  const html = render(MarketConditions, { 'market-board': board, 'stock-research-board': research.board })
+  const stocks = research.board.rows.filter(row => row.kind === 'STOCK')
+  for (const text of ['Trend mix · tracked stocks', 'Volatility · tracked stocks', 'Strategy setups', 'href="/overview?chips=uptrend"', 'href="/overview?chips=compressed"', 'href="/overview?chips=setup"',
+    `▲ ${stocks.filter(row => row.trend > 0).length}`]) {
+    assert.ok(html.includes(text), text)
+  }
+  assert.ok(!html.includes('Not in the tracked universe'), 'the index tiles the Market Board already shows are gone')
+  assert.ok(render(MarketConditions, { 'market-board': board }).includes('Trend read unavailable'))
 })

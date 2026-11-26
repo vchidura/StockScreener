@@ -344,6 +344,80 @@ export const getMarketBoard = async (): Promise<MarketBoardResponse> => {
   return response.data
 }
 
+/** Stocks Research (stock-research-v1): one stock's trend, direction, volatility, relative strength, per-session
+ * strategy states and what followed them, from completed daily bars and the recorded strategy states. A lane cell is [direction (1 long, -1 short, 0 none),
+ * strength (2 = active setup, 1 = context only, 0 = nothing)]. */
+export type StockResearchCell = [number, number]
+export interface StockResearchStats { n: number; hit: number | null; median: number | null; average: number | null; excess: number | null }
+export interface StockResearchRelative {
+  benchmark: string; relative: Record<string, number | null>; beta: number | null; correlation: number | null
+  ratio_trend: 'RISING' | 'FALLING' | null; ratio_high_60: boolean; ratio_low_60: boolean; closes: Array<number | null>
+}
+export interface StockResearchEvidence { group: string; name: string; value: string; lean: number }
+export interface StockResearchLevel { price: number; top: number | null; label: string; kind: string; distance: number | null }
+export interface StockResearchStrategy {
+  key: string; label: string; direction: number; strength: number; state: string; evaluated: boolean; run: number; previous: string | null; active_20: number
+  detail: Record<string, string | number | boolean | string[] | null> | null
+}
+/** How much strategy history is recorded for the stock: `current` = the newest states describe its last bar;
+ * `reconstructed` = some sessions were re-evaluated later from stored bars rather than recorded on the day. */
+export interface StockResearchFacts {
+  available: boolean; sessions: number; first: string | null; latest: string | null; current: boolean; reconstructed: boolean; rule_version: string
+}
+export interface StockResearchResponse {
+  contract: string; ticker: string; sector: string | null; kind: 'STOCK' | 'ETF'; session: string; sessions: string[]
+  close: Array<number | null>; volume: number[]; series: Record<string, Array<number | null>>; trend: Array<number | null>
+  lanes: Array<{ key: string; label: string; cells: StockResearchCell[]; states: string[]; evaluated: boolean[] }>
+  reads: {
+    trend: { state: number | null; label: string; sessions: number; adx: number | null; strength: string | null; slope50: number | null
+      distance: Record<string, number | null>; range_position: number | null; high_52w: number | null; low_52w: number | null }
+    direction: { label: string; long: number; short: number; neutral: number; net: number; evidence: StockResearchEvidence[] }
+    volatility: { hv20: number | null; hv60: number | null; hv_percentile: number | null; atr_pct: number | null; bb_width: number | null
+      bb_width_percentile: number | null; state: string | null; direction: string | null; expected_move_1d: number | null; expected_move_5d: number | null }
+    relative: { benchmarks: StockResearchRelative[]; sector_etf: string | null; rank_60: number | null }
+  }
+  strategies: StockResearchStrategy[]
+  outcomes: Array<{ key: string; label: string; long_entries: number; short_entries: number
+    stock: Record<string, StockResearchStats>; all: Record<string, StockResearchStats> }>
+  levels: StockResearchLevel[]
+  seasonality: MarketBoardSeasonality | null
+  horizons: number[]
+  facts: StockResearchFacts
+}
+export interface StockResearchBoardRow {
+  ticker: string; sector: string | null; kind: 'STOCK' | 'ETF'; session: string; close: number | null; change: number | null
+  trend: number | null; trend_label: string; trend_sessions: number; adx: number | null; net: number; direction: string
+  hv20: number | null; hv_percentile: number | null; volatility_state: string | null; relative: Record<string, number | null>
+  sector_etf: string | null; rank_60: number | null; lanes: Record<string, StockResearchCell[]>
+  active_long: number; active_short: number; new_today: string[]
+  /** The fields the All Tickers table scans and sorts on. */
+  volume: number; relative_volume: number | null; returns: Record<string, number | null>; distance: Record<string, number | null>; slope50: number | null
+  rsi: number | null; macd: { above: boolean; rising: boolean; lean: number } | null; atr_pct: number | null; band_rank: number | null
+  range_position: number | null; from_high: number | null; from_low: number | null
+  strength: Record<string, Record<string, number | null>>; beta: number | null; spark: Array<number | null>
+  /** Distance of the price from the 50 and 200-week averages. */
+  weekly: Record<string, number | null>
+  /** The row's price fields use today's price so far (its `session` is then today, not the last completed bar). */
+  live: boolean
+}
+export interface StockResearchBoard {
+  contract: string; session: string | null; sessions: string[]; strategies: Array<{ key: string; label: string }>; rows: StockResearchBoardRow[]
+  unavailable: string[]
+  facts: { available: boolean; latest: string | null; reconstructed: boolean; rule_version: string; reason?: string | null }
+  /** Set during a session: the rows' price fields follow today's price as of this window. */
+  live: { session: string; tickers: number; as_of: string | null } | null
+}
+
+export const getStockResearch = async (ticker: string): Promise<StockResearchResponse> => {
+  const response = await api.get('/stocks/research', { params: tickerParams({ ticker }) }).catch(error => { throw storedReadError(error) })
+  return response.data
+}
+
+export const getStockResearchBoard = async (): Promise<StockResearchBoard> => {
+  const response = await api.get('/stocks/research/board', { params: tickerParams() }).catch(error => { throw storedReadError(error) })
+  return response.data
+}
+
 export interface OptionsTideBucket {
   time: number
   call_net_premium: number

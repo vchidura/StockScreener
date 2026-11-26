@@ -96,7 +96,8 @@ export const NAV_GROUPS: NavGroup[] = [
       { to: `/ticker/${DEFAULT_STOCK_SYMBOL}`, label: 'Overview', icon: Activity, activeFor: 'ticker' },
       { to: '/stocks/screener', label: 'Stock Screener', icon: ScanSearch },
       { to: '/stocks/alerts', label: 'Stock Alerts', icon: Bell },
-      { to: '/stocks/persistence', label: 'Persistence', icon: History },
+      // Nov 26 (user): Stocks Research took the place of Persistence (/stocks/persistence redirects here).
+      { to: '/stocks/research', label: 'Stocks Research', icon: History },
     ],
   },
   {

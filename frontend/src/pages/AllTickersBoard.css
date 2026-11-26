@@ -1,0 +1,70 @@
+/* All Tickers (Nov 26). One table of every tracked ticker in switchable views; panels and marks reuse the
+   Market Conditions and Stocks Research classes. Up/down always carries a sign, an arrow or a position beside colour. */
+.at-tiles strong { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.at-tiles i { font-style: normal; }
+.at-tile__pick { padding: 0; color: inherit; background: none; border: 0; border-bottom: 1px dashed var(--tm-line-strong); font: inherit; cursor: pointer; }
+.at-tile__pick:hover { border-bottom-color: var(--tm-accent); }
+.at-tile__pick.is-on { border-bottom: 2px solid var(--tm-accent); }
+.at-tile__pick:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 2px; }
+
+/* The controls stay on one row: the view buttons take what is left, and the two icon buttons sit at the end. */
+.at-page .ov-command { flex-wrap: nowrap; gap: 10px; }
+.at-page .ov-command .ov-control { min-width: 0; }
+.at-page .ov-command .ov-control--select { min-width: 0; flex: 0 1 150px; }
+.at-page .ov-command .ov-control--select select, .at-page .ov-command .sr-pick input { width: 100%; }
+.at-page .ov-command .sr-pick { flex: 0 1 96px; }
+.at-page .ov-segmented button { padding-left: 8px; padding-right: 8px; white-space: nowrap; }
+.at-tools { display: flex; align-items: end; gap: 6px; margin-left: auto; }
+.at-icon { width: 30px; height: 30px; padding: 0; display: grid; place-items: center; color: var(--tm-muted); background: var(--tm-surface-sunken); border: 1px solid var(--tm-line-strong); border-radius: 2px; cursor: pointer; }
+.at-icon:hover { color: var(--tm-ink); }
+.at-icon.is-on { color: var(--tm-accent); background: var(--tm-accent-soft); border-color: var(--tm-accent); }
+.at-icon:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 1px; }
+@media (max-width: 1180px) { .at-page .ov-command { flex-wrap: wrap; } }
+.at-chips { display: grid; gap: 6px; padding: 9px 11px; background: var(--tm-surface); border: 1px solid var(--tm-line); }
+.at-chips__group { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.at-chips__group em { flex: 0 0 76px; color: var(--tm-faint); font-size: 9px; font-style: normal; font-weight: 800; text-transform: uppercase; }
+.at-chips__group button b { margin-left: 6px; color: var(--tm-ink); font-weight: 800; font-variant-numeric: tabular-nums; }
+.at-chips__group button.is-empty { opacity: 0.45; }
+.at-chips__group button.is-on b { color: var(--tm-accent); }
+.at-chips__foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding-left: 81px; color: var(--tm-muted); font-size: 10px; }
+.at-chips__foot .ov-link:disabled { color: var(--tm-faint); cursor: default; text-decoration: none; }
+.at-chips__group button { padding: 3px 9px; color: var(--tm-muted); background: var(--tm-surface-sunken); border: 1px solid var(--tm-line-strong); border-radius: 11px; font: inherit; font-size: 10px; font-weight: 700; cursor: pointer; }
+.at-chips__group button:hover { color: var(--tm-ink); }
+.at-chips__group button.is-on { color: var(--tm-accent); background: var(--tm-accent-soft); border-color: var(--tm-accent); }
+.at-chips__group button:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 1px; }
+
+.at-columns { position: relative; align-self: end; }
+.at-columns summary { list-style: none; }
+.at-columns summary::-webkit-details-marker { display: none; }
+.at-columns[open] summary { color: var(--tm-accent); border-color: var(--tm-accent); }
+.at-columns > div { position: absolute; right: 0; top: 34px; z-index: 5; width: 520px; max-height: 70vh; overflow: auto; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 16px; padding: 10px 12px; background: var(--tm-float); border: 1px solid var(--tm-line-strong); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
+.at-columns fieldset { min-width: 0; margin: 0; padding: 0 0 6px; border: 0; display: grid; gap: 3px; align-content: start; }
+.at-columns legend { width: 100%; display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; padding: 0 0 3px; color: var(--tm-faint); border-bottom: 1px solid var(--tm-line); font-size: 9px; font-weight: 800; text-transform: uppercase; }
+.at-columns legend small { color: var(--tm-muted); font-size: 9px; font-weight: 700; text-transform: none; }
+.at-columns label { display: flex; align-items: center; gap: 6px; color: var(--tm-ink); font-size: 11px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.at-columns .ov-link { grid-column: 1 / -1; justify-self: start; margin-top: 4px; }
+.at-fromfilter { background: color-mix(in srgb, var(--tm-accent) 7%, transparent); }
+th.at-fromfilter { box-shadow: inset 0 -2px 0 var(--tm-accent); }
+
+.at-wrap { max-height: 72vh; overflow: auto; }
+.at-table { min-width: 980px; }
+.at-table thead th { position: sticky; top: 0; z-index: 2; }
+.at-table th:first-child, .at-table td:first-child { position: sticky; left: 0; z-index: 1; background: var(--tm-surface); box-shadow: inset -1px 0 0 var(--tm-line); white-space: nowrap; }
+.at-table thead th:first-child { z-index: 3; background: var(--tm-surface-sunken); }
+.at-table .at-left { text-align: left; }
+.at-table td i { font-style: normal; font-weight: 700; }
+.at-ticker { display: inline-flex; align-items: baseline; gap: 6px; }
+.at-ticker > a:first-child { color: var(--tm-ink); font-weight: 800; text-decoration: none; }
+.at-ticker > a:first-child:hover { color: var(--tm-accent); }
+.at-ticker small { color: var(--tm-faint); font-size: 9px; }
+.at-research { color: var(--tm-accent); font-size: 9px; font-weight: 700; text-decoration: none; opacity: 0; }
+tr:hover .at-research, .at-research:focus-visible { opacity: 1; }
+.at-live { color: var(--tm-accent); font-style: normal; font-size: 8px; vertical-align: 1px; }
+.at-hot { color: var(--tm-accent) !important; font-weight: 800 !important; }
+.at-spark { display: block; margin-left: auto; }
+.at-spark path { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+.at-spark--up path { stroke: var(--tm-pos); }
+.at-spark--down path { stroke: var(--tm-neg); }
+.at-table .sr-strip { margin-left: auto; }
+.at-group th { position: static !important; padding: 7px 9px; color: var(--tm-ink); background: var(--tm-surface-sunken) !important; font-size: 11px; font-weight: 800; text-align: left; text-transform: none; }
+.at-group th small { color: var(--tm-muted); font-size: 10px; font-weight: 600; }

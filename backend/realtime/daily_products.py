@@ -47,6 +47,7 @@ writes nothing to the release: the previous publications stay served, and the ca
 """
 from __future__ import annotations
 
+import logging
 import multiprocessing
 import os
 import time
@@ -77,6 +78,7 @@ from .strategy_projection import (
     project_realtime_strategy_history,
 )
 from .strategy_repository import persist_strategy_snapshot_cursor, write_strategy_evidence
+from .strategy_session_facts import STORED, facts_from_payload, record_facts_cursor
 from .worker_database import RealtimeProcessDatabase
 
 DAILY_PRODUCTS_SWITCH = "REALTIME_V2_DAILY_PRODUCTS"
@@ -457,6 +459,21 @@ def store_daily_products_cursor(cursor, products: DailyProducts) -> None:
         persist_realtime_dashboard_cursor(cursor, products.dashboard, session_close=False)
 
 
+def record_strategy_session_facts(publication_database, snapshot):
+    """Stocks Research (Nov 26): the published session's strategy states, one compact row per ticker and strategy
+    (`rt.strategy_session_facts`), in a transaction of its own after the release. Never fails the job: a database
+    without the table (migration 059 not applied) or any other error is logged and reported as the count's reason,
+    and the session can be written later by the backfill tool."""
+    try:
+        rows = facts_from_payload(snapshot.payload)
+        with publication_database.transaction(dict_cursor=True) as cursor:
+            return record_facts_cursor(cursor, rows, provenance=STORED, source_reference=f"snapshot:{snapshot.snapshot_id}",
+                                       recorded_at=datetime.now(timezone.utc))
+    except Exception as error:
+        logging.getLogger(__name__).warning("Strategy session facts were not recorded: %s", error)
+        return f"NOT_RECORDED:{type(error).__name__}"
+
+
 def default_cutoff_cursor(cursor, cohort_id, now: datetime) -> datetime:
     """Now, or the cohort's effective time when that is later (a run before the open: the cohort exists from activation
     but is effective from the open, and the input loader reads it only as of an effective cutoff)."""
@@ -523,6 +540,8 @@ def run_daily_products(compute_database, publication_database, *, cohort_id: UUI
     if status == OUTRANKED:
         raise ValueError(f"Daily products generation is below the current release ({reason})")
     products.timings["publish_seconds"] = round(clock() - step, 2)
+    if status == PUBLISHED:
+        products.counts["strategy_session_facts"] = record_strategy_session_facts(publication_database, products.strategy.snapshot)
     return DailyProductsOutcome(
         status, str(cohort_id), str(session), mode, input_sha256=products.input_sha256,
         snapshots=snapshots if status == PUBLISHED else {},

@@ -24,6 +24,8 @@
 .mb-focus__stock { border-left: 2px solid var(--mb-focus) !important; }
 
 .mb-up { color: var(--tm-pos) !important; }
+.mb-tile-link { color: inherit; text-decoration: none; border-bottom: 1px dashed var(--tm-line-strong); }
+.mb-tile-link:hover, .mb-tile-link:focus-visible { border-bottom-color: var(--tm-accent); }
 .mb-down { color: var(--tm-neg) !important; }
 .mb-faint { color: var(--tm-faint); }
 .flow-summary small i.mb-up, .flow-summary small i.mb-down { font-weight: 800; }

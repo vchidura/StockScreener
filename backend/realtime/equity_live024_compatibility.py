@@ -125,6 +125,8 @@ POST024_RELATIONS = frozenset({
     "rt.option_rest_cutoff_quotes",
     "rt.option_rest_cutoff_quote_selections",
     # --- end G106 X5
+    # Stocks Research (migration 059_stock_research_strategy_session_facts)
+    "rt.strategy_session_facts",
 })
 SYMBOLS = ("SPY",)
 CHANNELS = ("AM",)

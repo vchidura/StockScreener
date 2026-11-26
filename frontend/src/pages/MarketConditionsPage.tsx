@@ -3,7 +3,7 @@ import { keepPreviousData, useQueries, useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Activity, AlertTriangle, BarChart3, CalendarRange, Compass, Database, Info, Layers, LineChart, ListOrdered, Radio, Waves } from 'lucide-react'
 import {
-  getChartData, getMarketBoard, getOptionsTide,
+  getChartData, getMarketBoard, getOptionsTide, getStockResearchBoard,
   type MarketBoardInstrument, type MarketBoardResponse, type MarketBoardSeasonality,
 } from '../services/api'
 import { usePublishPageContext } from '../layout/pageContext'
@@ -21,7 +21,7 @@ const FOCUS_COLOR = 'var(--mb-focus)'
 const colorOf = (key: string) => SERIES_COLORS[key] ?? FOCUS_COLOR
 const nameOf = (item: MarketBoardInstrument) => item.ticker ?? item.label
 
-function useElementWidth<T extends HTMLElement>() {
+export function useElementWidth<T extends HTMLElement>() {
   const ref = useRef<T | null>(null)
   const [width, setWidth] = useState(0)
   useEffect(() => {
@@ -35,7 +35,7 @@ function useElementWidth<T extends HTMLElement>() {
   return [ref, width] as const
 }
 
-function Segmented<T extends string>({ label, value, options, onChange }: {
+export function Segmented<T extends string>({ label, value, options, onChange }: {
   label: string; value: T; options: ReadonlyArray<{ value: T; label: string; title?: string; disabled?: boolean }>; onChange: (value: T) => void
 }) {
   return (
@@ -51,7 +51,7 @@ function Segmented<T extends string>({ label, value, options, onChange }: {
   )
 }
 
-function Section({ icon, title, detail, aside, children }: { icon: ReactNode; title: string; detail: string; aside?: ReactNode; children: ReactNode }) {
+export function Section({ icon, title, detail, aside, children }: { icon: ReactNode; title: string; detail: string; aside?: ReactNode; children: ReactNode }) {
   return (
     <section className="flow-section ov-section mb-section">
       <header className="flow-section__header"><div>{icon}<div><h2>{title}</h2><p>{detail}</p></div></div>{aside}</header>
@@ -60,7 +60,7 @@ function Section({ icon, title, detail, aside, children }: { icon: ReactNode; ti
   )
 }
 
-const Swatch = ({ color, line = true }: { color: string; line?: boolean }) =>
+export const Swatch = ({ color, line = true }: { color: string; line?: boolean }) =>
   <i className={line ? 'mb-swatch mb-swatch--line' : 'mb-swatch'} style={{ background: color }} aria-hidden="true" />
 
 type Line = { key: string; name: string; color: string; values: Array<number | null> }
@@ -70,7 +70,7 @@ type Panel = {
 }
 
 /** Stacked panels on one time axis: lines with a label at their last point, or bars from zero. One hover for all. */
-function TimeChart({ labels, panels, tick, describe, ariaLabel }: {
+export function TimeChart({ labels, panels, tick, describe, ariaLabel }: {
   labels: string[]; panels: Panel[]; tick: (label: string) => string; describe: (label: string) => string; ariaLabel: string
 }) {
   const [ref, width] = useElementWidth<HTMLDivElement>()
@@ -167,7 +167,7 @@ function TimeChart({ labels, panels, tick, describe, ariaLabel }: {
 }
 
 /** A value as a bar from a centre zero line, with the number beside it. */
-function Diverging({ value, end, points = false }: { value: number | null | undefined; end: number; points?: boolean }) {
+export function Diverging({ value, end, points = false }: { value: number | null | undefined; end: number; points?: boolean }) {
   const share = isNumber(value) && end > 0 ? Math.min(1, Math.abs(value) / end) * 50 : 0
   return (
     <span className="mb-diverging">
@@ -313,7 +313,7 @@ function SeasonHeatmap({ rows, seasonality, metric, focusTicker, onFocus }: {
   )
 }
 
-function SeasonProfile({ ticker, season }: { ticker: string; season: MarketBoardSeasonality }) {
+export function SeasonProfile({ ticker, season }: { ticker: string; season: MarketBoardSeasonality }) {
   const [ref, width] = useElementWidth<HTMLDivElement>()
   const [hover, setHover] = useState<number | null>(null)
   const values = season.months.flatMap(month => [month.average, ...month.years.map(year => year[1])]).filter(isNumber)
@@ -391,6 +391,12 @@ export default function MarketConditionsPage() {
   const [stockScope, setStockScope] = useState<'all' | 'sector'>('all')
 
   const query = useQuery({ queryKey: ['market-board'], queryFn: getMarketBoard, staleTime: 60_000, refetchInterval: 60_000, placeholderData: keepPreviousData })
+  // Nov 26 (user): trend mix, volatility and strategy setups for the tiles, from the Stocks Research board (built once per
+  // session and kept in the API's memory; the same query All Tickers and Stocks Research use). A failed read leaves the
+  // three tiles saying so; nothing else on the page depends on it.
+  const researchQuery = useQuery({ queryKey: ['stock-research-board'], queryFn: getStockResearchBoard, staleTime: 300_000, retry: false, placeholderData: keepPreviousData })
+  const research = researchQuery.data
+  const researchStocks = useMemo(() => (research?.rows ?? []).filter(row => row.kind === 'STOCK'), [research])
   const board = query.data
   const instruments = useMemo(() => board?.instruments ?? [], [board])
   const byKey = useMemo(() => new Map(instruments.map(item => [item.key, item])), [instruments])
@@ -537,11 +543,19 @@ export default function MarketConditionsPage() {
       {query.isError && <div className="flow-state flow-state--warning" role="status"><AlertTriangle size={20} /><div><strong>Latest read failed</strong><span>Showing the last board that loaded ({formatSession(board.session)}).</span></div></div>}
 
       <section className="flow-summary ov-summary" aria-label="Market summary tiles">
-        {['SPY', 'QQQ', 'IWM'].map(ticker => {
-          const item = byKey.get(ticker)
-          return <div key={ticker}><span>{ticker}{item ? ` · ${item.label}` : ''}</span><strong>{formatPrice(item?.close)}</strong>
-            <small>{item ? <><i className={polarity(item.return1)}>{formatPercent(item.return1)} today</i> · 20 sessions {formatPercent(item.returns?.['20'])}</> : 'Not in the tracked universe'}</small></div>
-        })}
+        {/* Nov 26 (user): the SPY, QQQ and IWM tiles repeated the Market Board (the summary above still names the
+            yardstick's move); in their place, three reads of the tracked stocks no other page totals. Each links to
+            All Tickers with that filter on. */}
+        <div><span>Trend mix · tracked stocks</span>
+          <strong>{research ? <><Link className="mb-up mb-tile-link" to="/overview?chips=uptrend">▲ {researchStocks.filter(row => (row.trend ?? 0) > 0).length}</Link>{' '}
+            <Link className="mb-down mb-tile-link" to="/overview?chips=downtrend">▼ {researchStocks.filter(row => (row.trend ?? 0) < 0).length}</Link></> : '—'}</strong>
+          <small>{research ? `uptrend · downtrend · ${researchStocks.filter(row => row.trend === 0).length} with no trend` : 'Trend read unavailable'}</small></div>
+        <div><span>Volatility · tracked stocks</span>
+          <strong>{research ? <Link className="mb-tile-link" to="/overview?chips=compressed">{researchStocks.filter(row => row.volatility_state === 'Compressed').length} compressed</Link> : '—'}</strong>
+          <small>{research ? <Link className="mb-tile-link" to="/overview?chips=expanded">{researchStocks.filter(row => row.volatility_state === 'Expanded').length} expanded</Link> : 'Volatility read unavailable'}</small></div>
+        <div><span>Strategy setups</span>
+          <strong>{research ? <Link className="mb-tile-link" to="/overview?chips=setup">{researchStocks.filter(row => row.active_long + row.active_short > 0).length} stocks</Link> : '—'}</strong>
+          <small>{research ? <><Link className="mb-tile-link" to="/overview?chips=longsetup">{researchStocks.filter(row => row.active_long > 0).length} long</Link> · <Link className="mb-tile-link" to="/overview?chips=shortsetup">{researchStocks.filter(row => row.active_short > 0).length} short</Link> · <Link className="mb-tile-link" to="/overview?chips=newsetup">{researchStocks.filter(row => row.new_today.length > 0).length} new</Link>{research.facts.available ? '' : ' (no history recorded yet)'}</> : 'Strategy read unavailable'}</small></div>
         <div><span>Breadth · tracked stocks</span><strong>{breadth ? `${breadth.advancing} up / ${breadth.declining} down` : '—'}</strong>
           <small>{breadth ? `${breadth.near_high} within ${formatShare(breadth.near_extreme_fraction)} of a 52-week high, ${breadth.near_low} of a low` : 'No tracked stocks'}</small></div>
         <div><span>Above moving average</span><strong>{breadth?.sma50.evaluated ? formatShare(breadth.sma50.above / breadth.sma50.evaluated) : '—'}</strong>

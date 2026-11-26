@@ -916,6 +916,34 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                         result[interval][members[instrument_id]] = chart_points(bars)
         return result
 
+    def strategy_session_facts(self, *, available_by, sessions=380):
+        """Nov 26 (user, Stocks Research): every ticker's recorded strategy states over about `sessions` calendar
+        days up to the cutoff's date (`rt.strategy_session_facts`, three bounded reads). A database without the table
+        (migration 059 not applied) or without rows answers with no history and the reason, never an error."""
+        from .strategy_session_facts import load_facts_cursor
+
+        last = _utc(available_by, "available_by").date()
+        try:
+            with self._cursor() as cursor:
+                self._begin(cursor)
+                return load_facts_cursor(cursor, first=last - timedelta(days=sessions), last=last)
+        except Exception as error:  # the page still has its price-based reads
+            logging.getLogger(__name__).warning("Strategy session facts are unavailable: %s", error)
+            return {"latest": None, "lanes": {}, "details": {}, "reconstructed": False, "reason": type(error).__name__}
+
+    def strategy_session_facts_latest(self, *, available_by):
+        """The newest recorded strategy session at the cutoff's date, or None (one index probe)."""
+        from .strategy_session_facts import INTERVAL, LATEST_SQL, RULE_VERSION
+
+        try:
+            with self._cursor() as cursor:
+                self._begin(cursor)
+                cursor.execute(LATEST_SQL, (INTERVAL, RULE_VERSION, _utc(available_by, "available_by").date()))
+                row = cursor.fetchone()
+                return None if row is None else (row["session_date"] if hasattr(row, "keys") else row[0])
+        except Exception:
+            return None
+
     def _current_workspaces(self, cursor, cohort_id, cutoff):
         release = self._release(cursor, cohort_id)
         entries = release.entries_of(TICKER_WORKSPACE_VERSION) if release is not None else ()

@@ -351,6 +351,9 @@ RELATIONS: dict[str, Relation] = {
     "rt.option_breadth_captures": _r("options", "BOUNDED", append=True, api=True),
     # G106 H1: each session's final chain, copied once after the close (history: IV rank, OI change, skew, research).
     "rt.option_breadth_daily": _r("options", "BOUNDED", append=True, api=True),
+    # Stocks Research (migration 059_stock_research_strategy_session_facts): each session's strategy states per ticker,
+    # reduced from the daily strategies release (about 900 small rows a day).
+    "rt.strategy_session_facts": _r("equity", "BOUNDED", append=True, api=True),
     # G106 RB (migration 057): versioned chain observations, targeted REST trade batches, the raw executions and the
     # per-batch contract activity rows (the REST detector input).
     # Kept 14 calendar days in daily session partitions (PARTITION_POLICY_SEEDS); the ordinary retention worker drops

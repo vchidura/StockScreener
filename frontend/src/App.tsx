@@ -13,10 +13,10 @@ const BearishBounce = lazy(() => import('./pages/BearishBounce'))
 const FibonacciScreener = lazy(() => import('./pages/FibonacciScreener'))
 const DailyStrategyTicker = lazy(() => import('./pages/DailyStrategyTicker'))
 const StrategyOverviewPage = lazy(() => import('./pages/StrategyOverviewPage'))
-const TickersOverview = lazy(() => import('./pages/TickersOverview'))
 const SectorIntelligence = lazy(() => import('./pages/SectorIntelligence'))
 const MarketConditionsPage = lazy(() => import('./pages/MarketConditionsPage'))
-const PersistencePage = lazy(() => import('./pages/PersistencePage'))
+const StockResearchPage = lazy(() => import('./pages/StockResearchPage'))
+const AllTickers = lazy(() => import('./pages/AllTickersBoard'))
 const PatternWatch = lazy(() => import('./pages/PatternWatch'))
 const TickerWorkspace = lazy(() => import('./pages/ticker/TickerWorkspace'))
 const OptionsActivityPage = lazy(() => import('./pages/OptionsActivityPage'))
@@ -42,7 +42,7 @@ function RouteFallback() {
 
 function PersistenceRedirect() {
   const location = useLocation()
-  return <Navigate to={`/stocks/persistence${location.search}`} replace />
+  return <Navigate to={`/stocks/research${location.search}`} replace />
 }
 
 function PortalRoutes({ realtimeOnly }: { realtimeOnly: boolean }) {
@@ -51,7 +51,8 @@ function PortalRoutes({ realtimeOnly }: { realtimeOnly: boolean }) {
       <Routes>
         <Route path="/" element={<DashboardNext />} />
         <Route path="/dashboard-next" element={<Navigate to="/" replace />} />
-        <Route path="/overview" element={<TickersOverview />} />
+        <Route path="/overview" element={<AllTickers />} />
+        <Route path="/overview-next" element={<Navigate to="/overview" replace />} />
         <Route path="/sector-intelligence" element={<SectorIntelligence />} />
         <Route path="/market-conditions" element={<MarketConditionsPage />} />
         <Route path="/pattern-watch" element={<PatternWatch />} />
@@ -66,7 +67,8 @@ function PortalRoutes({ realtimeOnly }: { realtimeOnly: boolean }) {
         <Route path="/ticker/:symbol/:view" element={<TickerWorkspace />} />
         <Route path="/stocks/screener" element={<StockScreenerPage />} />
         <Route path="/stocks/alerts" element={<StockAlertsPage />} />
-        <Route path="/stocks/persistence" element={<PersistencePage />} />
+        <Route path="/stocks/persistence" element={<PersistenceRedirect />} />
+        <Route path="/stocks/research" element={<StockResearchPage />} />
         <Route path="/stock-research/*" element={<PersistenceRedirect />} />
         <Route path="/options/activity" element={<OptionsActivityPage />} />
         <Route path="/options/overview" element={<OptionsOverviewPage />} />
@@ -95,11 +97,13 @@ function PortalRoutes({ realtimeOnly }: { realtimeOnly: boolean }) {
         <Route path="/fibonacci" element={<FibonacciScreener />} />
         <Route path="/strategies/overview" element={<StrategyOverviewPage />} />
         <Route path="/strategy-research/:symbol" element={<DailyStrategyTicker />} />
-        <Route path="/overview" element={<TickersOverview />} />
+        <Route path="/overview" element={<AllTickers />} />
+        <Route path="/overview-next" element={<Navigate to="/overview" replace />} />
         <Route path="/sector-intelligence" element={<SectorIntelligence />} />
         <Route path="/market-conditions" element={<MarketConditionsPage />} />
         <Route path="/pattern-watch" element={<PatternWatch />} />
-        <Route path="/stocks/persistence" element={<PersistencePage />} />
+        <Route path="/stocks/persistence" element={<PersistenceRedirect />} />
+        <Route path="/stocks/research" element={<StockResearchPage />} />
         <Route path="/stock-research/*" element={<PersistenceRedirect />} />
         <Route path="/options/activity" element={<OptionsActivityPage />} />
         <Route path="/options/overview" element={<OptionsOverviewPage />} />

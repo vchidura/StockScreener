@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Callable, Literal
 from uuid import UUID
@@ -37,6 +37,7 @@ from .database_access import RealtimeDatabaseRole
 from .migrations import EXPECTED_DATABASE_NAME
 from .portal_identity import PortalIdentity, PortalIdentityRepository
 from .market_board import SERIES_LOOKBACKS, MarketBoardReader
+from .stock_research import SERIES_LOOKBACKS_DAYS, StockResearchReader
 from .retained_market_context import (
     retained_market_conditions,
     retained_market_regime,
@@ -1212,6 +1213,46 @@ def create_realtime_portal_app(
         except Exception as error:
             logging.getLogger(__name__).exception("Realtime market board read failed")
             raise unavailable(error) from error
+
+    stock_research_reader = StockResearchReader()
+
+    def stock_research_read(cohort_id, ticker=None):
+        """Nov 26 (user): Stocks Research - computed at read time from the members' stored daily and monthly bars and
+        the recorded strategy states; the universe is built once per cohort session and strategy-history date."""
+        summary = retained_workspace_summary(cohort_id)
+        available_by = cutoff()
+
+        def load():
+            series = repositories.ticker_workspace.cohort_chart_series(
+                available_by=available_by, cohort_id=cohort_id or summary["publication"]["cohort_id"],
+                snapshot_ids=[item["snapshot_id"] for item in summary["workspaces"]],
+                lookbacks={interval: timedelta(days=days) for interval, days in SERIES_LOOKBACKS_DAYS.items()},
+            )
+            return {"series": series, "facts": repositories.ticker_workspace.strategy_session_facts(available_by=available_by)}
+
+        def latest():
+            return repositories.ticker_workspace.strategy_session_facts_latest(available_by=available_by)
+
+        try:
+            if ticker is None:
+                return stock_research_reader.board(summary, load, latest)
+            found = stock_research_reader.stock(summary, load, latest, ticker.strip().upper())
+        except PortalReadCapacityTimeout as error:
+            raise unavailable(error) from error
+        except Exception as error:
+            logging.getLogger(__name__).exception("Realtime stock research read failed")
+            raise unavailable(error) from error
+        if found is None:
+            raise HTTPException(404, "Ticker is not in the tracked universe or has no stored daily bars")
+        return found
+
+    @app.get("/api/stocks/research/board")
+    def stock_research_board(cohort_id: UUID | None = None):
+        return stock_research_read(cohort_id)
+
+    @app.get("/api/stocks/research")
+    def stock_research(ticker: str = Query(..., min_length=1, max_length=16), cohort_id: UUID | None = None):
+        return stock_research_read(cohort_id, ticker)
 
     @app.get("/api/sector-intelligence")
     def sector_intelligence(
