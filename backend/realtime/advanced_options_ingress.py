@@ -1,6 +1,7 @@
 """Provider-free P3A contracts for Advanced Options ingress and journals."""
 from __future__ import annotations
 
+from decimal import Decimal
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -293,6 +294,10 @@ class AdvancedOptionsJournalPump(AdvancedJournalPump):
         )
 
 
+# The journal's own event-time parser, so the router view's times equal the full read's.
+from .journal import _parse_stamp as _router_view_stamp  # noqa: E402
+
+
 class AdvancedOptionsJournalSource:
     def __init__(
         self,
@@ -359,6 +364,133 @@ class AdvancedOptionsJournalSource:
         if value is None or getattr(self._reader, "fast_read", False) is not True:
             return {}
         return {name: value}
+
+    def read_normalized_shard_after(
+        self,
+        event_offset: int,
+        *,
+        shard_id: int,
+        limit: int = 1000,
+    ) -> tuple[Sequence[NormalizedJournalRecord], int]:
+        """Nov 24 (REALTIME_V3_MARKET_STATE_SHARD_PROCESSES): `read_normalized_after` for ONE shard's records, with
+        the offset scanned through (see `RawJournalReader.read_normalized_shard_after`). The hold limit bounds both.
+        Every record passes the same identity checks; a scanned-through offset past the durable offset of a draining
+        journal is refused as a record past it is."""
+        records, scanned_through = self._reader.read_normalized_shard_after(
+            event_offset,
+            shard_id=shard_id,
+            limit=limit,
+            maximum_event_offset=self._maximum_event_offset,
+        )
+        previous = event_offset
+        session_ids = _journal_session_ids(self.source_flow.stream_session_ids)
+        for record in records:
+            if (
+                record.event_offset <= previous
+                or record.event_offset > scanned_through
+                or record.shard_id != shard_id
+                or record.journal_generation != self.generation
+                or record.stream_session_id not in session_ids
+                or record.normalizer_version
+                != self.registration.normalizer_version
+                or record.asset_class is not AssetClass.OPTION
+                or record.event_kind
+                not in ADVANCED_OPTIONS_JOURNAL_CHANNELS
+            ):
+                raise ValueError(
+                    "Advanced Options normalized source identity mismatch"
+                )
+            previous = record.event_offset
+        if scanned_through < previous or (
+            self._maximum_event_offset is not None
+            and scanned_through > max(self._maximum_event_offset, event_offset)
+        ):
+            raise ValueError(
+                "Advanced Options shard read scanned past its bound"
+            )
+        if (
+            self.registration.status in {"DRAINING", "DRAINED"}
+            and scanned_through > event_offset
+            and scanned_through
+            > self.registration.normalized_committed_offset
+        ):
+            raise ValueError(
+                "Advanced Options normalized source exceeds durable offset"
+            )
+        return tuple(
+            replace(
+                record,
+                stream_session_id=self.registration.stream_session_id,
+            )
+            for record in records
+        ), scanned_through
+
+    def read_normalized_router_view_after(
+        self,
+        event_offset: int,
+        *,
+        limit: int = 1000,
+    ) -> Sequence[NormalizedJournalRecord]:
+        """Nov 24 (REALTIME_V3_MARKET_STATE_ROUTER_READ=LEAN): the events `read_normalized_after` returns, for the
+        detector router ONLY: each record carries the six fields the router reads (event_offset, provider_symbol,
+        event_kind, event_at, size, details_json) and the normalizer version; every other field is None. The same
+        events, order, hold limit and identity checks (generation, stream session, normalizer, asset class, channel,
+        durable offset) as the full read; the generation and session are compared as stored text, without building
+        a UUID per row. Never hand these records to anything but the router."""
+        rows = self._reader.read_normalized_router_rows_after(
+            event_offset,
+            limit=limit,
+            maximum_event_offset=self._maximum_event_offset,
+        )
+        generation = str(self.generation)
+        sessions = {
+            str(value)
+            for value in _journal_session_ids(self.source_flow.stream_session_ids)
+        }
+        version = self.registration.normalizer_version
+        option = AssetClass.OPTION.value
+        channels = {
+            channel.value: channel
+            for channel in ADVANCED_OPTIONS_JOURNAL_CHANNELS
+        }
+        draining = self.registration.status in {"DRAINING", "DRAINED"}
+        durable = self.registration.normalized_committed_offset
+        record = NormalizedJournalRecord
+        records = []
+        append = records.append
+        previous = event_offset
+        last_text = None
+        event_at = None
+        for (
+            offset, provider_symbol, kind_text, event_text, size_text, details_json, normalizer_version,
+            asset_class_text, generation_text, session_text,
+        ) in rows:
+            kind = channels.get(kind_text)
+            if (
+                offset <= previous
+                or generation_text != generation
+                or session_text not in sessions
+                or normalizer_version != version
+                or asset_class_text != option
+                or kind is None
+            ):
+                raise ValueError(
+                    "Advanced Options normalized source identity mismatch"
+                )
+            if draining and offset > durable:
+                raise ValueError(
+                    "Advanced Options normalized source exceeds durable offset"
+                )
+            previous = offset
+            if event_text != last_text:
+                event_at, last_text = _router_view_stamp(event_text), event_text
+            append(record(
+                offset, None, None, normalizer_version, None, None, None, provider_symbol, None, None, None, kind,
+                None, None, None, None, event_at, None,
+                Decimal(size_text) if size_text else None,
+                None, None, None, None, None, None, None, None, details_json, None, None, None,
+            ))
+        return tuple(records)
 
     def registered_session_id(self, stream_session_id: UUID) -> UUID:
         """rt.stream_sessions holds the one bound session; the journal names each attempt."""

@@ -651,6 +651,43 @@ def materialize_shard_batch(
     )
 
 
+def materialize_shard_filtered(
+    state: MaterializerShardState,
+    shard_map: MaterializerShardMap,
+    records: tuple[NormalizedJournalRecord, ...],
+    *,
+    scanned_offset: int,
+    maximum_quote_history_per_instrument: int = MAX_QUOTE_HISTORY_PER_INSTRUMENT,
+) -> MaterializerShardState:
+    """Nov 24 (REALTIME_V3_MARKET_STATE_SHARD_PROCESSES): `materialize_shard_batch` for a stream already filtered to
+    this shard. `records` are every event of the shard after the state's offset up to `scanned_offset`, in offset
+    order (the journal's `(shard_id, event_offset)` read); the events of other shards in between are not passed, so
+    the offsets are increasing instead of contiguous. The partition is what `materialize_shard_batch` builds from the
+    unfiltered stream, so the state is the same; only where a pass ends differs."""
+    _validate_materializer_state(state, shard_map)
+    if type(scanned_offset) is not int or scanned_offset < state.scanned_offset:
+        raise ValueError("filtered materializer replay cannot move the scanned offset back")
+    if not 1 <= maximum_quote_history_per_instrument <= 4_096:
+        raise ValueError("quote history limit must be in [1, 4096]")
+    previous = state.scanned_offset
+    for record in records:
+        if record.event_offset <= previous or record.event_offset > scanned_offset:
+            raise ValueError("filtered materializer replay must scan increasing event offsets up to its bound")
+        previous = record.event_offset
+        if record.shard_id != state.shard_id:
+            raise ValueError("filtered materializer replay received another shard's event")
+        if shard_map.shard_for(record.instrument_id) != record.shard_id:
+            raise ValueError("normalized event shard does not match the active shard map")
+    if scanned_offset == state.scanned_offset:
+        return state
+    return _materialize_partitioned_shard_batch(
+        state,
+        tuple(records),
+        scanned_offset=scanned_offset,
+        maximum_quote_history_per_instrument=maximum_quote_history_per_instrument,
+    )
+
+
 def dirty_materializer_instruments(
     previous: MaterializerShardState,
     current: MaterializerShardState,

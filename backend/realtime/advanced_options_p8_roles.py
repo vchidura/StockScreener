@@ -1801,6 +1801,758 @@ def _run_ingress(
     return evidence
 
 
+MARKET_STATE_SHARD_PROCESSES_ENVIRONMENT = "REALTIME_V3_MARKET_STATE_SHARD_PROCESSES"
+V3_MARKET_STATE_CHILD_RESTART_SECONDS = (1.0, 30.0)
+V3_MARKET_STATE_CHILD_STOP_SECONDS = 20.0
+
+
+def market_state_shard_processes_mode(environment) -> str:
+    """Nov 24 (DESIGN pipeline-concurrency 2.8, build step 10). OFF (unset, the default): the market-state role's one
+    loop, as before. ON (needs REALTIME_V3_MARKET_STATE_LOOP=V3): one child process per shard, each reading only its
+    own shard's journal records and writing its own shard's state under the same lease key and checkpoint row as the
+    one-loop role; this process keeps the detector router and is the only writer of the window completion, from the
+    shard checkpoints in rt.consumer_checkpoints. Any other value fails at first use."""
+    raw = (environment or {}).get(MARKET_STATE_SHARD_PROCESSES_ENVIRONMENT)
+    value = "" if raw is None else str(raw).strip().upper()
+    if value in ("", "OFF"):
+        return "OFF"
+    if value == "ON":
+        return "ON"
+    raise ValueError(
+        f"{MARKET_STATE_SHARD_PROCESSES_ENVIRONMENT} must be OFF or ON, not {str(raw)[:40]!r}"
+    )
+
+
+MARKET_STATE_ROUTER_READ_ENVIRONMENT = "REALTIME_V3_MARKET_STATE_ROUTER_READ"
+
+
+def market_state_router_read_mode(environment) -> str:
+    """Nov 24 (r172). Only with REALTIME_V3_MARKET_STATE_SHARD_PROCESSES=ON, where the parent reads the stream a
+    second time for the detector router (61 % of the one loop's CPU in the Nov 20 replay, most of it building full
+    records). FULL (unset, the default): that read as in r171. LEAN: the router is fed from
+    `read_normalized_router_view_after`, the same events with only the fields the router uses. The router's state is
+    the same either way. Any other value fails at first use; the one-loop role never reads this."""
+    raw = (environment or {}).get(MARKET_STATE_ROUTER_READ_ENVIRONMENT)
+    value = "" if raw is None else str(raw).strip().upper()
+    if value in ("", "FULL"):
+        return "FULL"
+    if value == "LEAN":
+        return "LEAN"
+    raise ValueError(
+        f"{MARKET_STATE_ROUTER_READ_ENVIRONMENT} must be FULL or LEAN, not {str(raw)[:40]!r}"
+    )
+
+
+def _market_state_shard_resource(control, journal_generation, shard_map, shard_id) -> str:
+    """The shard lease key of the one-loop role (same text), so OFF and ON exclude each other per shard."""
+    return (
+        f"{CANONICAL_MARKET_STATE_OWNER}:{control.cohort_id}:"
+        f"{journal_generation}:"
+        f"{shard_map.sha256}:{shard_id}"
+    )
+
+
+def _market_state_shard_child_payload(
+    *, bundle, binding, environment, selection_plan, layout, owner_id, journal_generation, late_point,
+):
+    """What a shard child needs, as one picklable mapping (children are spawned, not forked: this process holds
+    database connections and threads). The binding and the selection plan do not pickle (measured on a real session:
+    recursion depth, read-only mappings), and a child uses little of them: the cohort, the source-flow identity, the
+    shard map and the stored shard / selection ids. Those go in as plain values and the child checks the shard map's
+    hash. None when the payload does not survive a pickle round trip: the caller then runs the one-loop role."""
+    import pickle
+
+    from .journal import journal_fast_read_in_process
+
+    control = binding.enrollment.control_plane
+    payload = {
+        "bundle": bundle,
+        "environment": dict(environment),
+        # Nov 26 (port onto main): since r189 the journal fast read is a process flag the role sets at start, not an
+        # environment switch; a spawned child starts with fresh module state, so it takes the parent's setting here.
+        "journal_fast_read": journal_fast_read_in_process(),
+        "owner_id": owner_id,
+        "journal_generation": journal_generation,
+        "late_point": late_point,
+        "cohort_id": control.cohort_id,
+        "source_flow": control.source_flow,
+        "shard_map": (layout.shard_map.version, layout.shard_map.shard_count, tuple(layout.shard_map.assignments)),
+        "shard_map_sha256": layout.shard_map.sha256,
+        "persistent_shard_ids": tuple(shard.shard_id for shard in layout.persistent_shards),
+        "selection_generation_id": None if selection_plan is None else selection_plan.generation_id,
+    }
+    try:
+        restored = pickle.loads(pickle.dumps(payload))
+        if restored != payload or _market_state_shard_child_layout(restored).shard_map.sha256 != layout.shard_map.sha256:
+            raise ValueError("the payload changed in a pickle round trip")
+    except Exception as error:  # noqa: BLE001 - the one-loop role is the fallback
+        _LOGGER.error(
+            "advanced_options_market_state_shard_processes mode=ON inactive=PAYLOAD_NOT_PICKLABLE error=%s",
+            f"{type(error).__name__}: {str(error)[:200]}",
+        )
+        return None
+    return payload
+
+
+def _market_state_shard_child_layout(payload) -> _C6ShardLayout:
+    """The parent's shard layout rebuilt from the payload: the same shard map (hash checked) and, per shard, the
+    stored shard id (all a child uses of a persistent shard)."""
+    from types import SimpleNamespace
+
+    version, shard_count, assignments = payload["shard_map"]
+    shard_map = MaterializerShardMap(version, shard_count, tuple(tuple(row) for row in assignments))
+    if shard_map.sha256 != payload["shard_map_sha256"]:
+        raise RuntimeError("P8 market-state shard child received another shard map")
+    return _C6ShardLayout(
+        shard_map,
+        tuple(SimpleNamespace(shard_id=shard_id) for shard_id in payload["persistent_shard_ids"]),
+    )
+
+
+def _market_state_checkpoint_offsets(provider, control, journal_generation, shard_ids) -> dict[int, int]:
+    """Each shard's committed offset as stored (0 without a checkpoint): what the completion writer reads."""
+    with provider.transaction(APP_ROLE, read_only=True) as unit:
+        unit.cursor.execute(
+            "SELECT shard_id,committed_offset FROM rt.consumer_checkpoints "
+            "WHERE consumer_name=%s AND cohort_id=%s AND journal_generation=%s AND shard_id=ANY(%s)",
+            (CANONICAL_MARKET_STATE_OWNER, str(control.cohort_id), str(journal_generation), list(shard_ids)),
+        )
+        rows = unit.cursor.fetchall()
+    offsets = {shard_id: 0 for shard_id in shard_ids}
+    for row in rows:
+        offsets[int(row[0])] = int(row[1])
+    return offsets
+
+
+def _market_state_shard_child_read_mode(payload) -> bool:
+    """The parent role's journal read mode in this child (before any reader is built): the fast read when the parent
+    had it (r189: the market-state role always does, `scripts/run_advanced_options_v3_production.py`)."""
+    if payload.get("journal_fast_read"):
+        from .journal import use_journal_fast_read
+
+        use_journal_fast_read()
+        return True
+    return False
+
+
+def _market_state_shard_child_main(payload, shard_id, stop, finish) -> None:
+    """Entry point of one shard child (a spawned process). `stop`: leave now (pause or shutdown). `finish`: the
+    journal is drained and every shard has caught up; mark this shard's progress READY and leave."""
+    import logging as _logging
+    import os as _os
+
+    if not _logging.getLogger().handlers:
+        _logging.basicConfig(level=_logging.WARNING, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    _market_state_shard_child_read_mode(payload)
+    environment = payload["environment"]
+    parent = _os.getppid()
+    provider, pool = _provider(environment)
+    try:
+        _run_market_state_shard_child(
+            provider=provider, payload=payload, shard_id=shard_id, stop=stop, finish=finish,
+            orphaned=lambda: _os.getppid() != parent,
+        )
+    finally:
+        pool.closeall()
+
+
+def _run_market_state_shard_child(*, provider, payload, shard_id, stop, finish, orphaned=lambda: False) -> int:
+    """One shard of the market-state role: the per-shard half of `_run_market_state`'s V3 loop with the journal read
+    filtered to this shard. Claims the shard lease, restores the shard checkpoint, then plans, persists and commits
+    slices exactly as the one-loop role does (same transaction, same writers). Returns the committed offset."""
+    from types import SimpleNamespace
+
+    bundle, environment, owner_id = payload["bundle"], payload["environment"], payload["owner_id"]
+    journal_generation, late_point = payload["journal_generation"], payload["late_point"]
+    # Stand-ins carrying exactly what this loop reads of the control plane and the selection plan.
+    control = SimpleNamespace(cohort_id=payload["cohort_id"], source_flow=payload["source_flow"])
+    selection_plan = (
+        None if payload["selection_generation_id"] is None
+        else SimpleNamespace(generation_id=payload["selection_generation_id"])
+    )
+    registration = None
+    while registration is None:
+        registration = _registration(provider, journal_generation)
+        if registration is None:
+            if stop.is_set() or orphaned():
+                return 0
+            time.sleep(0.1)
+    source = AdvancedOptionsJournalSource(
+        root=_journal_root(environment),
+        registration=registration,
+        source_flow=control.source_flow,
+        reader_factory=PersistentRawJournalReader,
+    )
+    hold_controller = (
+        _ResidentConsumerHoldController(provider, bundle, source)
+        if bundle.get("orchestration", {}).get("catalog_version") == STAGE_CATALOG_VERSION_V5
+        else None
+    )
+    layout = _market_state_shard_child_layout(payload)
+    leases = AdvancedOptionsPostgresLeasePort(provider)
+    resource = _market_state_shard_resource(control, journal_generation, layout.shard_map, shard_id)
+    consumer = None
+    shard_epoch = None
+    last_planned = None
+    first_checkpoint_logged = False
+    retry_not_before = 0.0
+    next_registration_at = 0.0
+    lease_renewed_at = 0.0
+    idle_wait = V3_MARKET_STATE_IDLE_WAIT_SECONDS[0]
+    current = registration
+    _LOGGER.warning("advanced_options_market_state_shard_child shard=%s started", shard_id)
+    try:
+        while True:
+            if stop.is_set() or orphaned():
+                break
+            if time.monotonic() >= next_registration_at:
+                current = _registration(provider, journal_generation)
+                next_registration_at = time.monotonic() + V3_MARKET_STATE_HOUSEKEEPING_SECONDS
+            if current is not None:
+                source.registration = current
+            if hold_controller is not None:
+                hold_controller.apply(source)
+            made_progress = False
+            if consumer is None and time.monotonic() >= retry_not_before:
+                shard_epoch = leases.acquire(resource, owner_id, lease_seconds=30, now=datetime.now(UTC))
+                if shard_epoch is None:
+                    retry_not_before = time.monotonic() + 1.0
+                else:
+                    try:
+                        with provider.transaction(APP_ROLE, read_only=True) as unit:
+                            restored = load_advanced_options_market_state_cursor(
+                                unit.cursor,
+                                consumer_name=CANONICAL_MARKET_STATE_OWNER,
+                                cohort_id=control.cohort_id,
+                                journal_generation=journal_generation,
+                                shard_map=layout.shard_map,
+                                shard_ids=(shard_id,),
+                            )
+                        start_source = "CHECKPOINT" if restored else "FIRST_FRAME"
+                        if not restored and late_point is not None:
+                            restored = (dataclass_replace(
+                                initial_materializer_state(layout.shard_map, shard_id),
+                                scanned_offset=late_point[2],
+                            ),)
+                            start_source = "LATE_POINT"
+                        consumer = AdvancedOptionsMarketStateConsumer(
+                            source=source,
+                            cohort_id=control.cohort_id,
+                            shard_map=layout.shard_map,
+                            owner_epoch=shard_epoch,
+                            states=restored,
+                            owned_shard_ids=(shard_id,),
+                        )
+                        lease_renewed_at = time.monotonic()
+                        first_checkpoint_logged = False
+                        _LOGGER.warning(
+                            "advanced_options_market_state_shard_child shard=%s claimed lease_epoch=%s start=%s "
+                            "start_offset=%s",
+                            shard_id, shard_epoch, start_source, consumer.committed_offset,
+                        )
+                    except Exception:
+                        leases.release(resource, owner_id, shard_epoch)
+                        shard_epoch = None
+                        raise
+            if consumer is not None:
+                observed_at = datetime.now(UTC)
+                try:
+                    records, scanned_through = source.read_normalized_shard_after(
+                        consumer.committed_offset,
+                        shard_id=shard_id,
+                        limit=10_000,
+                    )
+                    if scanned_through > consumer.committed_offset:
+                        planned = consumer.plan_slice(
+                            maximum_records=10_000,
+                            records=records,
+                            filtered_through=scanned_through,
+                        )
+                        with provider.transaction(APP_ROLE) as unit:
+                            persist_advanced_options_market_state_slice_cursor(
+                                unit.cursor,
+                                cohort_id=control.cohort_id,
+                                journal_generation=journal_generation,
+                                planned=planned,
+                                owner_id=owner_id,
+                                batch_executor=execute_batch,
+                                lease_resource_key=resource,
+                            )
+                            _persist_c6_market_progress_cursor(
+                                unit.cursor,
+                                selection_plan=selection_plan,
+                                layout=layout,
+                                planned=planned,
+                                state=C6ShardState.WARMING,
+                                observed_at=observed_at,
+                            )
+                        consumer.commit_slice(planned)
+                        last_planned = planned
+                        made_progress = True
+                        if not first_checkpoint_logged:
+                            first_checkpoint_logged = True
+                            _LOGGER.warning(
+                                "advanced_options_market_state_shard_child shard=%s first_checkpoint offset=%s "
+                                "records=%s",
+                                shard_id, consumer.committed_offset, planned.record_count,
+                            )
+                    if time.monotonic() - lease_renewed_at >= V3_MARKET_STATE_LEASE_RENEW_SECONDS:
+                        if not leases.renew(
+                            resource, owner_id, shard_epoch, lease_seconds=30, now=datetime.now(UTC),
+                        ):
+                            raise RuntimeError("P8 market-state logical shard lease was lost")
+                        lease_renewed_at = time.monotonic()
+                except Exception as error:
+                    _LOGGER.error(
+                        "advanced_options_market_state_shard_child shard=%s failure=%s",
+                        shard_id, f"{type(error).__name__}: {str(error)[:200]}",
+                    )
+                    _market_state_record_shard_failure(
+                        provider, selection_plan, layout, shard_id, consumer, error, observed_at,
+                    )
+                    leases.release(resource, owner_id, shard_epoch)
+                    consumer, shard_epoch = None, None
+                    retry_not_before = time.monotonic() + 1.0
+            if finish.is_set() and not made_progress:
+                break
+            if not made_progress:
+                stop.wait(idle_wait)
+                idle_wait = min(V3_MARKET_STATE_IDLE_WAIT_SECONDS[1], idle_wait * 1.5)
+            else:
+                idle_wait = V3_MARKET_STATE_IDLE_WAIT_SECONDS[0]
+        if finish.is_set() and not stop.is_set() and last_planned is not None:
+            with provider.transaction(APP_ROLE) as unit:
+                _persist_c6_market_progress_cursor(
+                    unit.cursor,
+                    selection_plan=selection_plan,
+                    layout=layout,
+                    planned=last_planned,
+                    state=C6ShardState.READY,
+                    observed_at=datetime.now(UTC),
+                )
+        return 0 if consumer is None else consumer.committed_offset
+    finally:
+        if shard_epoch is not None:
+            leases.release(resource, owner_id, shard_epoch)
+        reader = getattr(source, "_reader", None)
+        if isinstance(reader, PersistentRawJournalReader):
+            reader.close()
+        _LOGGER.warning("advanced_options_market_state_shard_child shard=%s stopped", shard_id)
+
+
+def _market_state_record_shard_failure(provider, selection_plan, layout, shard_id, consumer, error, observed_at):
+    """`_run_market_state`'s record_shard_failure, for a shard child (same rows)."""
+    if selection_plan is None:
+        raise error
+    reason = ("MARKET_STATE_" + type(error).__name__.upper())[:160]
+    shard = layout.persistent_shards[shard_id]
+    with provider.transaction(APP_ROLE) as unit:
+        persist_c6_shard_state_cursor(
+            unit.cursor,
+            selection_generation_id=selection_plan.generation_id,
+            shard_id=shard.shard_id,
+            state=C6ShardState.FAILED,
+            message_count=consumer.committed_offset,
+            byte_count=0,
+            reason_codes=(reason,),
+            observed_at=observed_at,
+        )
+        persist_c6_consumer_state_cursor(
+            unit.cursor,
+            selection_generation_id=selection_plan.generation_id,
+            shard_id=shard.shard_id,
+            state=C6ConsumerState(
+                consumer_name=CANONICAL_MARKET_STATE_OWNER,
+                state_version=layout.shard_map.sha256,
+                committed_offset=consumer.committed_offset,
+                event_watermark_ns=None,
+                history_start=None,
+                history_end=None,
+                missing_feed_states=(reason,),
+                updated_at=observed_at,
+            ),
+        )
+
+
+class _SharedFlag:
+    """A one-way flag the parent sets and the shard children read: one byte of shared memory, no lock.
+
+    Not `multiprocessing.Event`: its `set()` notifies through a condition and waits for every process sleeping in
+    `wait()` to answer, so a child killed while it waited (out of memory, a crash) left the parent blocked in `set()`
+    for ever - found in the Nov 24 stage-2 replay, where the role could not end after two children had been killed.
+    Here nothing is shared but the byte: a dead reader cannot hold anything, and `wait` is a bounded sleep."""
+
+    def __init__(self) -> None:
+        from multiprocessing.sharedctypes import RawValue
+
+        self._value = RawValue("b", 0)
+
+    def set(self) -> None:
+        self._value.value = 1
+
+    def is_set(self) -> bool:
+        return self._value.value != 0
+
+    def wait(self, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not self.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+        return self.is_set()
+
+
+class _MarketStateShardChildren:
+    """Starts, watches and stops the shard children. A child that exits is started again after 1 s, doubling to 30 s
+    while it keeps failing, and every restart is logged with its shard and count: no silent crash loop."""
+
+    def __init__(self, payload, shard_ids, *, target=None, context=None):
+        import multiprocessing
+
+        self._context = context or multiprocessing.get_context("spawn")
+        self._target = target or _market_state_shard_child_main
+        self._payload = payload
+        self.shard_ids = tuple(shard_ids)
+        self.stop = _SharedFlag()
+        self.finish = _SharedFlag()
+        self._processes = {}
+        self._started_at = {}
+        self._not_before = {shard_id: 0.0 for shard_id in self.shard_ids}
+        self._delay = {shard_id: V3_MARKET_STATE_CHILD_RESTART_SECONDS[0] for shard_id in self.shard_ids}
+        self.restarts = {shard_id: 0 for shard_id in self.shard_ids}
+
+    def supervise(self) -> None:
+        now = time.monotonic()
+        for shard_id in self.shard_ids:
+            process = self._processes.get(shard_id)
+            if process is not None and process.is_alive():
+                if now - self._started_at[shard_id] >= 60.0:
+                    self._delay[shard_id] = V3_MARKET_STATE_CHILD_RESTART_SECONDS[0]
+                continue
+            if process is not None:
+                self.restarts[shard_id] += 1
+                _LOGGER.error(
+                    "advanced_options_market_state_shard_child_exit shard=%s exitcode=%s restart=%s next_in=%.0fs",
+                    shard_id, process.exitcode, self.restarts[shard_id], self._delay[shard_id],
+                )
+                process.join(timeout=0)
+                self._processes[shard_id] = None
+                self._not_before[shard_id] = now + self._delay[shard_id]
+                self._delay[shard_id] = min(
+                    V3_MARKET_STATE_CHILD_RESTART_SECONDS[1], self._delay[shard_id] * 2,
+                )
+            if now < self._not_before[shard_id]:
+                continue
+            process = self._context.Process(
+                target=self._target,
+                args=(self._payload, shard_id, self.stop, self.finish),
+                name=f"market-state-shard-{shard_id}",
+                daemon=True,
+            )
+            process.start()
+            self._processes[shard_id] = process
+            self._started_at[shard_id] = now
+            _LOGGER.warning(
+                "advanced_options_market_state_shard_child_start shard=%s pid=%s restart=%s",
+                shard_id, process.pid, self.restarts[shard_id],
+            )
+
+    def close(self, *, finished: bool) -> dict[int, object]:
+        """Ask every child to leave (after marking READY when `finished`), wait, then terminate what is left."""
+        (self.finish if finished else self.stop).set()
+        deadline = time.monotonic() + V3_MARKET_STATE_CHILD_STOP_SECONDS
+        codes = {}
+        for shard_id, process in self._processes.items():
+            if process is None:
+                continue
+            process.join(timeout=max(0.0, deadline - time.monotonic()))
+            if process.is_alive():
+                _LOGGER.error("advanced_options_market_state_shard_child_terminate shard=%s", shard_id)
+                self.stop.set()
+                process.join(timeout=2.0)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=5.0)
+            codes[shard_id] = process.exitcode
+        self.stop.set()
+        return codes
+
+
+def _run_market_state_shard_parent(
+    *,
+    payload,
+    bundle,
+    binding,
+    provider,
+    stop_event,
+    owner_epoch,
+    registration,
+    source,
+    hold_controller,
+    hold_recorder,
+    selection_plan,
+    layout,
+    detector_router,
+    late_point,
+    late_cutoff,
+    single_pass,
+    children_factory=None,
+    router_read="FULL",
+):
+    """The market-state role with REALTIME_V3_MARKET_STATE_SHARD_PROCESSES=ON: no shard work here. This process
+    supervises the shard children, runs the detector router (its own journal read, as the one-loop role does when
+    there is no shared read) and is the one writer of the window completion: the barrier snapshot at the lowest shard
+    checkpoint stored in rt.consumer_checkpoints, so a window completes only when every shard has reached it."""
+    control = binding.enrollment.control_plane
+    journal_generation = registration.journal_generation
+    shard_ids = tuple(range(layout.shard_map.shard_count))
+    committed_offsets = _market_state_checkpoint_offsets(provider, control, journal_generation, shard_ids)
+    late_started = {"cutoff": late_cutoff}
+    if late_point is not None and any(offset == 0 for offset in committed_offsets.values()):
+        late_started["cutoff"] = late_point[0]  # a shard without a checkpoint starts at the late point
+    _LOGGER.warning(
+        "advanced_options_market_state_shard_processes mode=ON shards=%s start=%s stored_offsets=%s%s",
+        len(shard_ids),
+        "FIRST_FRAME offset=0" if late_point is None else (
+            f"LATE_POINT offset={late_point[2]} cutoff={late_point[0].isoformat()}"
+        ),
+        ",".join(f"{shard_id}:{committed_offsets[shard_id]}" for shard_id in shard_ids),
+        " single_pass=IGNORED" if single_pass else "",
+    )
+    if detector_router is not None and router_read != "FULL":
+        _LOGGER.warning("advanced_options_market_state_router_read mode=%s", router_read)
+    children = (children_factory or _MarketStateShardChildren)(payload, shard_ids)
+    routing_retry_not_before = 0.0
+    routing_failure = None
+    completed_offset = 0
+    snapshot_reader = PersistentRawJournalReader(source.path)
+    next_registration_at = 0.0
+    next_snapshot_at = 0.0
+    last_snapshot_offset = -1
+    idle_wait = V3_MARKET_STATE_IDLE_WAIT_SECONDS[0]
+    current = None
+    resident_hold = None
+    finished = False
+
+    def record_routing_failure(error, observed_at):
+        if selection_plan is None:
+            raise error
+        reason = ("DETECTOR_ROUTING_" + type(error).__name__.upper())[:160]
+        with provider.transaction(APP_ROLE) as unit:
+            for shard_id, shard in enumerate(layout.persistent_shards):
+                persist_c6_consumer_state_cursor(
+                    unit.cursor,
+                    selection_generation_id=selection_plan.generation_id,
+                    shard_id=shard.shard_id,
+                    state=C6ConsumerState(
+                        consumer_name="advanced-options-detector-routing-v1",
+                        state_version=layout.shard_map.sha256,
+                        committed_offset=committed_offsets[shard_id],
+                        event_watermark_ns=None,
+                        history_start=None,
+                        history_end=None,
+                        missing_feed_states=(reason,),
+                        updated_at=observed_at,
+                    ),
+                )
+        return reason
+
+    try:
+        while True:
+            if time.monotonic() >= next_registration_at:
+                current = _registration(provider, journal_generation)
+                next_registration_at = time.monotonic() + V3_MARKET_STATE_HOUSEKEEPING_SECONDS
+            if current is not None:
+                source.registration = current
+            if hold_controller is not None:
+                resident_hold = hold_controller.apply(source)
+                if hold_recorder is not None:
+                    hold_recorder.observe(resident_hold)
+            now = datetime.now(UTC)
+            monotonic_now = time.monotonic()
+            made_progress = False
+            children.supervise()
+            if detector_router is not None and monotonic_now >= routing_retry_not_before:
+                try:
+                    routing_records = tuple((
+                        source.read_normalized_router_view_after
+                        if router_read == "LEAN"
+                        else source.read_normalized_after
+                    )(
+                        detector_router.state.committed_event_offset,
+                        limit=10_000,
+                    ))
+                    if routing_records:
+                        routed = detector_router.process(routing_records)
+                        with provider.transaction(APP_ROLE) as unit:
+                            persist_advanced_options_detector_routing_state_cursor(
+                                unit.cursor,
+                                selection_generation_id=selection_plan.generation_id,
+                                state=routed.state,
+                                updated_at=now,
+                            )
+                        detector_router = AdvancedOptionsBoundedDetectorRouter(
+                            allocation=detector_router.allocation,
+                            state=routed.state,
+                        )
+                        made_progress = True
+                    routing_failure = None
+                except Exception as error:
+                    routing_failure = record_routing_failure(error, now)
+                    routing_retry_not_before = time.monotonic() + 1.0
+            committed_offsets = _market_state_checkpoint_offsets(provider, control, journal_generation, shard_ids)
+            completed_offset = min(committed_offsets.values())
+            if hold_recorder is not None:
+                hold_recorder.check_consumer(resident_hold, normalized_offset=max(committed_offsets.values()))
+            if completed_offset != last_snapshot_offset or time.monotonic() >= next_snapshot_at:
+                if completed_offset != last_snapshot_offset:
+                    made_progress = True
+                _snapshot_v3_resident_windows(
+                    provider,
+                    binding,
+                    bundle=bundle,
+                    member=ResidentCompletionMember.MARKET_STATE,
+                    owner_epoch=owner_epoch,
+                    reader=snapshot_reader,
+                    raw_offset=0,
+                    normalized_offset=completed_offset,
+                    shard_map_sha256_value=layout.shard_map.sha256,
+                    shard_ids_value=shard_ids,
+                    minimum_cutoff=late_started["cutoff"],
+                )
+                last_snapshot_offset = completed_offset
+                next_snapshot_at = time.monotonic() + V3_MARKET_STATE_HOUSEKEEPING_SECONDS
+            if _stop_pauses_session(bundle, stop_event, current):
+                return _paused_role_evidence(
+                    AdvancedOptionsProcessKind.MARKET_STATE,
+                    normalized_end_offset=completed_offset,
+                )
+            if (
+                current is not None
+                and current.status in {"DRAINING", "DRAINED"}
+                and all(
+                    offset >= current.normalized_committed_offset
+                    for offset in committed_offsets.values()
+                )
+                and (
+                    detector_router is None
+                    or (
+                        routing_failure is None
+                        and detector_router.state.committed_event_offset
+                        >= current.normalized_committed_offset
+                    )
+                )
+            ):
+                finished = True
+                break
+            if not made_progress:
+                if stop_event.is_set():
+                    time.sleep(0.05)
+                else:
+                    stop_event.wait(idle_wait)
+                    idle_wait = min(V3_MARKET_STATE_IDLE_WAIT_SECONDS[1], idle_wait * 1.5)
+            else:
+                idle_wait = V3_MARKET_STATE_IDLE_WAIT_SECONDS[0]
+    finally:
+        exit_codes = children.close(finished=finished)
+        for reader in (snapshot_reader, getattr(source, "_reader", None)):
+            if isinstance(reader, PersistentRawJournalReader):
+                reader.close()
+    committed_offsets = _market_state_checkpoint_offsets(provider, control, journal_generation, shard_ids)
+    completed_offset = min(committed_offsets.values())
+    if completed_offset <= 0:
+        raise RuntimeError("P8 market-state consumed no normalized data")
+    with provider.transaction(APP_ROLE, read_only=True) as unit:
+        final_states = load_advanced_options_market_state_cursor(
+            unit.cursor,
+            consumer_name=CANONICAL_MARKET_STATE_OWNER,
+            cohort_id=control.cohort_id,
+            journal_generation=journal_generation,
+            shard_map=layout.shard_map,
+            shard_ids=shard_ids,
+        )
+    routing_state = None if detector_router is None else detector_router.state
+    routing_duration_seconds = (
+        None
+        if routing_state is None
+        or routing_state.first_event_ns is None
+        or routing_state.last_event_ns is None
+        or routing_state.last_event_ns <= routing_state.first_event_ns
+        else (routing_state.last_event_ns - routing_state.first_event_ns) / 1_000_000_000
+    )
+    evidence = {
+        "status": "COMPLETE",
+        "kind": AdvancedOptionsProcessKind.MARKET_STATE.value,
+        "normalized_end_offset": completed_offset,
+        "state_sha256": canonical_sha256(tuple(final_states)),
+        "shard_map_sha256": layout.shard_map.sha256,
+        "shard_ids": list(shard_ids),
+        "shard_processes": {
+            "restarts": {str(shard_id): count for shard_id, count in children.restarts.items()},
+            "exit_codes": {str(shard_id): code for shard_id, code in exit_codes.items()},
+        },
+        "detector_routing": (
+            None
+            if routing_state is None
+            else {
+                "allocation_sha256": routing_state.allocation_sha256,
+                "route_entry_count": detector_router.route_entry_count,
+                "scanned_event_count": routing_state.scanned_event_count,
+                "processed_detail_bytes": routing_state.processed_detail_bytes,
+                "detector_invocation_counts": dict(routing_state.detector_invocation_counts),
+                "irrelevant_event_count": routing_state.irrelevant_event_count,
+                "cadence_skip_count": routing_state.cadence_skip_count,
+                "readiness_skip_count": routing_state.readiness_skip_count,
+                "quote_cache_size": len(routing_state.quote_contract_tickers),
+                "factual_volume_cache_size": len(routing_state.factual_volume),
+                "observed_duration_seconds": routing_duration_seconds,
+                "observed_events_per_second": (
+                    None
+                    if routing_duration_seconds is None
+                    else routing_state.scanned_event_count / routing_duration_seconds
+                ),
+                "observed_detail_bytes_per_second": (
+                    None
+                    if routing_duration_seconds is None
+                    else routing_state.processed_detail_bytes / routing_duration_seconds
+                ),
+                "checkpoint_lag_events": max(
+                    0,
+                    source.registration.normalized_committed_offset - routing_state.committed_event_offset,
+                ),
+                "safe_capacity_claimed": False,
+            }
+        ),
+        "effects": dict(_EFFECTS),
+    }
+    if bundle.get("orchestration", {}).get("catalog_version") == STAGE_CATALOG_VERSION_V5:
+        _snapshot_v3_resident_windows(
+            provider,
+            binding,
+            bundle=bundle,
+            member=ResidentCompletionMember.MARKET_STATE,
+            owner_epoch=owner_epoch,
+            reader=RawJournalReader(source.path),
+            raw_offset=0,
+            normalized_offset=completed_offset,
+            shard_map_sha256_value=layout.shard_map.sha256,
+            shard_ids_value=shard_ids,
+        )
+    else:
+        _record_v3_resident_completion(
+            provider,
+            binding,
+            bundle=bundle,
+            member=ResidentCompletionMember.MARKET_STATE,
+            journal_generation=journal_generation,
+            owner_epoch=owner_epoch,
+            ending_offset=completed_offset,
+            evidence=evidence,
+        )
+    return evidence
+
+
 def _run_market_state(
     *,
     package,
@@ -1928,6 +2680,28 @@ def _run_market_state(
             allocation=routing_allocation,
             state=detector_routing_state,
         )
+    # Nov 24 (DESIGN pipeline-concurrency 2.8): REALTIME_V3_MARKET_STATE_SHARD_PROCESSES=ON runs one child process per
+    # shard and keeps the router and the window completion here. Unset / OFF, or without the V3 loop, nothing below
+    # this block differs from before. An invalid value fails here.
+    if market_state_shard_processes_mode(environment) == "ON":
+        payload = None
+        if not v3_loop:
+            _LOGGER.warning("advanced_options_market_state_shard_processes mode=ON inactive=NEEDS_V3_LOOP")
+        else:
+            payload = _market_state_shard_child_payload(
+                bundle=bundle, binding=binding, environment=environment, selection_plan=selection_plan,
+                layout=layout, owner_id=owner_id, journal_generation=registration.journal_generation,
+                late_point=late_point,
+            )
+        if payload is not None:
+            return _run_market_state_shard_parent(
+                payload=payload, bundle=bundle, binding=binding, provider=provider, stop_event=stop_event,
+                owner_epoch=owner_epoch, registration=registration, source=source,
+                hold_controller=hold_controller, hold_recorder=hold_recorder, selection_plan=selection_plan,
+                layout=layout, detector_router=detector_router, late_point=late_point,
+                late_cutoff=late_started["cutoff"], single_pass=single_pass,
+                router_read=market_state_router_read_mode(environment),
+            )
     shard_ids = tuple(range(layout.shard_map.shard_count))
     resources = {
         shard_id: (

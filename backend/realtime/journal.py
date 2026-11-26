@@ -120,6 +120,14 @@ _FAST_NORMALIZED_SQL = (
     "n.quality, n.reason_codes_json, n.details_json, n.payload_sha256, r.received_at, n.committed_at "
     "FROM normalized_events AS n JOIN raw_messages AS r ON r.raw_offset = n.raw_offset "
 )
+# Nov 24 (REALTIME_V3_MARKET_STATE_ROUTER_READ=LEAN): what the detector router reads of an event (offset, symbol,
+# kind, event time, size, the details text) and what the source checks of it (normalizer, asset class, generation,
+# stream session), instead of all 31 columns.
+_ROUTER_VIEW_SQL = (
+    "SELECT n.event_offset, n.provider_symbol, n.event_kind, n.event_at, n.size_text, n.details_json, "
+    "n.normalizer_version, n.asset_class, r.journal_generation, r.stream_session_id "
+    "FROM normalized_events AS n JOIN raw_messages AS r ON r.raw_offset = n.raw_offset "
+)
 _FAST_CACHE_LIMIT = 4096
 _ASSET_CLASS_BY_VALUE = {member.value: member for member in AssetClass}
 _CHANNEL_BY_VALUE = {member.value: member for member in MarketChannel}
@@ -1112,6 +1120,88 @@ class RawJournalReader:
                     ).fetchall()
             finally:
                 cursor.close()
+        return self._fast_normalized_records(rows)
+
+    def read_normalized_shard_after(
+        self,
+        event_offset: int,
+        *,
+        shard_id: int,
+        limit: int = 1000,
+        maximum_event_offset: int | None = None,
+    ) -> tuple[tuple[NormalizedJournalRecord, ...], int]:
+        """Nov 24 (REALTIME_V3_MARKET_STATE_SHARD_PROCESSES): one shard's normalized events after `event_offset`, in
+        offset order, through the `(shard_id, event_offset)` index, and the offset the caller has now scanned through.
+
+        The scanned-through offset is the journal's newest event offset (capped by `maximum_event_offset`) when fewer
+        than `limit` records came back: every event of this shard up to it is in the result, so a shard with no events
+        of its own still advances to the head. With `limit` records it is the last record's offset (more may follow).
+        The head is read before the records and the records are bounded by it; offsets are assigned in commit order,
+        so every event at or below the head was already durable when the head was read."""
+        if type(event_offset) is not int or event_offset < 0:
+            raise ValueError("event_offset must be a nonnegative integer")
+        if type(shard_id) is not int or shard_id < 0:
+            raise ValueError("shard_id must be a nonnegative integer")
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("limit must be in [1, 10000]")
+        _check_read_bound(maximum_event_offset, "maximum_event_offset")
+        with self._reader_connection() as connection:
+            cursor = connection.cursor()
+            cursor.row_factory = None
+            try:
+                head = int(cursor.execute(
+                    "SELECT COALESCE(MAX(event_offset),0) FROM normalized_events"
+                ).fetchone()[0])
+                if maximum_event_offset is not None:
+                    head = min(head, maximum_event_offset)
+                if head <= event_offset:
+                    return (), event_offset
+                rows = cursor.execute(
+                    _FAST_NORMALIZED_SQL
+                    + "WHERE n.shard_id = ? AND n.event_offset > ? AND n.event_offset <= ? "
+                    "ORDER BY n.event_offset LIMIT ?",
+                    (shard_id, event_offset, head, limit),
+                ).fetchall()
+            finally:
+                cursor.close()
+        records = self._fast_normalized_records(rows)
+        return records, (records[-1].event_offset if len(records) == limit else head)
+
+    def read_normalized_router_rows_after(
+        self,
+        event_offset: int,
+        *,
+        limit: int = 1000,
+        maximum_event_offset: int | None = None,
+    ) -> list[tuple]:
+        """Nov 24 (REALTIME_V3_MARKET_STATE_ROUTER_READ=LEAN): the rows of `_ROUTER_VIEW_SQL` after `event_offset`, in
+        offset order, as plain tuples: the same events `read_normalized_after` returns, with only the ten columns the
+        detector router and the source's identity checks use. The caller builds its records from them."""
+        if type(event_offset) is not int or event_offset < 0:
+            raise ValueError("event_offset must be a nonnegative integer")
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("limit must be in [1, 10000]")
+        _check_read_bound(maximum_event_offset, "maximum_event_offset")
+        if maximum_event_offset is not None and maximum_event_offset <= event_offset:
+            return []
+        with self._reader_connection() as connection:
+            cursor = connection.cursor()
+            cursor.row_factory = None
+            try:
+                if maximum_event_offset is None:
+                    return cursor.execute(
+                        _ROUTER_VIEW_SQL + "WHERE n.event_offset > ? ORDER BY n.event_offset LIMIT ?",
+                        (event_offset, limit),
+                    ).fetchall()
+                return cursor.execute(
+                    _ROUTER_VIEW_SQL
+                    + "WHERE n.event_offset > ? AND n.event_offset <= ? ORDER BY n.event_offset LIMIT ?",
+                    (event_offset, maximum_event_offset, limit),
+                ).fetchall()
+            finally:
+                cursor.close()
+
+    def _fast_normalized_records(self, rows) -> tuple[NormalizedJournalRecord, ...]:
         caches = self._fast_cache
         for cache in caches.values():
             if len(cache) > _FAST_CACHE_LIMIT:

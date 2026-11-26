@@ -31,6 +31,7 @@ from .materialization import (
     initial_materializer_state,
     materialize_shard_batch,
     materialize_shard_fanout,
+    materialize_shard_filtered,
 )
 from .materialization_repository import (
     persist_quote_materialization_cursor,
@@ -771,6 +772,7 @@ class AdvancedOptionsMarketStateConsumer:
         maximum_records: int = 1000,
         records=None,
         next_states=None,
+        filtered_through: int | None = None,
     ) -> AdvancedOptionsMarketStateSlice:
         """`records`: V3-1 (Nov 11) shared read: the records after this consumer's committed offset that the role
         already read once for every consumer and the detector router (same validation, same order). None reads them
@@ -781,7 +783,30 @@ class AdvancedOptionsMarketStateConsumer:
         after the materialize step (dirty set, checkpoints, identity) is unchanged."""
         if type(maximum_records) is not int or not 1 <= maximum_records <= 10_000:
             raise ValueError("market-state record bound must be in [1, 10000]")
-        if records is None:
+        if filtered_through is not None:
+            # Nov 24 (REALTIME_V3_MARKET_STATE_SHARD_PROCESSES): `records` are this consumer's ONE shard's events
+            # after the committed offset up to `filtered_through` (the shard-filtered journal read); the slice ends
+            # at `filtered_through` even when the shard had no event of its own. Everything after the materialize
+            # step is the unfiltered path's.
+            if (
+                records is None
+                or next_states is not None
+                or len(self._states) != 1
+                or self._detector_router is not None
+            ):
+                raise ValueError("a filtered market-state slice needs one owned shard, its records and no router")
+            records = tuple(records)
+            if len(records) > maximum_records:
+                raise ValueError("a filtered market-state slice exceeds its record bound")
+            next_states = (
+                materialize_shard_filtered(
+                    self._states[0],
+                    self.shard_map,
+                    records,
+                    scanned_offset=filtered_through,
+                ),
+            )
+        elif records is None:
             if next_states is not None:
                 raise ValueError("precomputed market-state states need the shared records")
             records = tuple(self.source.read_normalized_after(
@@ -792,7 +817,9 @@ class AdvancedOptionsMarketStateConsumer:
             records = tuple(records)[:maximum_records]
             if records and records[0].event_offset != self.committed_offset + 1:
                 raise ValueError("shared market-state records do not follow the committed offset")
-        if next_states is not None:
+        if filtered_through is not None:
+            pass
+        elif next_states is not None:
             next_states = tuple(sorted(next_states, key=lambda state: state.shard_id))
             scanned_offset = records[-1].event_offset if records else self.committed_offset
             if (
