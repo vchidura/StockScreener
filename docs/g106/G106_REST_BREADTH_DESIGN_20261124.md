@@ -312,6 +312,41 @@ before any growth of the bound set.
 Not in those figures: the opening hour (unmeasured), first fetches on heavily traded 0DTE contracts that need several
 pages, quote history, preparation and the scheduler's own snapshots. All are charged to the same account ceiling.
 
+### 5.1 Nov 25 measured, and what changed Nov 26
+
+**Measured on the first live day:**
+- 76 passes, 340 first pages each (the cap bound every pass), 25,934 requests;
+- pass time p50 12 s / p90 31 s / max 32 s, never over its 40 s fetch or 60 s pass limit;
+- the account used 42,735 requests in all.
+
+**The afternoon slowdown was ours, not the provider's.** Median pass 7 s at 14:00-16:00 UTC, 31 s at 20:00, nearly
+all of it ledger time: every reservation counted the whole session ledger twice under the account-wide advisory lock
+(one count ~185 ms on 43,000 rows). A rehearsal on the Nov 25 copy (rolled back, six workers) took 12.9 s for 340
+reservations with that code and 0.47 s with running counts.
+- 67 of 75 windows still read their own cycle's batch; 8 afternoon windows missed it by up to 21 s.
+
+**Nov 26 changes** (user: the data package sets no API request limit; in the r190 package):
+- Account ceiling 64,000 -> 1,000,000 requests (512 GiB -> 4 TiB accounted bytes): a runaway guard, not a budget.
+- This lane's session ceiling 30,000 -> 100,000 (max 500,000).
+- Running ledger counts (`REALTIME_V2_PROVIDER_BUDGET_COUNT_MODE`, EXACT restores the old counting).
+- The per-window first-page cap as a setting (`REALTIME_V3_OPTIONS_REST_TRADES_FIRST_PAGE_CAP`, unset = 340). It is
+  raised only after a VM rehearsal shows passes inside the time limits.
+
+An adaptive cap (back off on 429 / slow passes, recover on clean ones) is planned for the next package (matrix RB11).
+
+**Provider-side limits** (Nov 26 research): no request limit is documented for paid asset classes, but the Terms of
+Service allow limits "at any time". A 429 comes without Retry-After or rate-limit headers. Pages are at most 50,000
+rows. The pass therefore keeps stopping at the first 429, and the combined REST rate is self-capped at about 100 requests
+per second. Sources: `G106_COMBINED_RELEASE_GATE_20261126.md` section B.
+
+### 5.2 Where the REST data reaches the portal (Nov 26)
+
+| REST source | Feeds | Not shown on |
+|---|---|---|
+| Chain snapshot (every window; ~27,000 contracts) | Options Research gamma / delta (`rt.option_breadth_current`); the Flow and Activity pages' per-strike / expiry volume and open interest (`rt.option_breadth_daily`) | - |
+| Targeted trade pass (RB3 / RB4; 3.47 M trades on 2,192 contracts on Nov 25) | the OS detector input (RB5, ON) and the RECORD shadows (RB5b, RB9, RB3c) | every page: no portal API reads the RB tables |
+| Options tide (Market Conditions, Market Board) | stream prints only (`rt.option_flow_events`, ~300 trade-subscribed contracts) | REST trades carry no side, and the tide nets bought at the ask minus sold at the bid. Classifying them is RB12; a REST activity column is RB13 |
+
 ## 6. Not built
 
 ### 6.1 The limit to expect in live (recorded every window)
