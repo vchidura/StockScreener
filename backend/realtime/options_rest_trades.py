@@ -339,13 +339,74 @@ def first_page_cap(environ: Mapping[str, str] | None = None) -> int | None:
     return int(text)
 
 
+# Nov 26 2026 (r191; user: keep the pass under the ~100 requests / second self-cap from the provider research). With
+# the running ledger counts (r190) the pass is bounded by the provider only: the VM probe of Nov 26 measured 200-230
+# requests / second with six workers. Unset / blank = unpaced (r190 exactly: the policy, its sha256 and every line as
+# before). A whole number N in [MINIMUM, MAXIMUM] = at most N request starts per second across the pass's workers
+# (evenly spaced, no burst; retries and following pages count), and `max_requests_per_second: N` joins the effective
+# policy and its sha256. Anything else stops the scheduler at start.
+MAX_REQUESTS_PER_SECOND_ENV = "REALTIME_V3_OPTIONS_REST_TRADES_MAX_REQUESTS_PER_SECOND"
+MINIMUM_REQUESTS_PER_SECOND = 5
+MAXIMUM_REQUESTS_PER_SECOND = 1_000
+
+
+def max_requests_per_second(environ: Mapping[str, str] | None = None) -> int | None:
+    """The `REALTIME_V3_OPTIONS_REST_TRADES_MAX_REQUESTS_PER_SECOND` setting, or None (unpaced)."""
+    raw = (os.environ if environ is None else environ).get(MAX_REQUESTS_PER_SECOND_ENV)
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if not (text.isascii() and text.isdigit()) or not (
+        MINIMUM_REQUESTS_PER_SECOND <= int(text) <= MAXIMUM_REQUESTS_PER_SECOND
+    ):
+        raise ValueError(
+            f"{MAX_REQUESTS_PER_SECOND_ENV} must be a whole number of requests per second in "
+            f"[{MINIMUM_REQUESTS_PER_SECOND}, {MAXIMUM_REQUESTS_PER_SECOND}], not {raw!r}"
+        )
+    return int(text)
+
+
+class RequestPacer:
+    """At most `rate` request starts per second across threads, evenly spaced: each caller takes the next slot (one
+    every 1 / rate seconds) and sleeps until it. Never more than one slot per interval, so no burst. Counts the waits."""
+
+    def __init__(self, rate: int, *, clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
+        if rate <= 0:
+            raise ValueError("pacing rate must be positive")
+        self.interval = 1.0 / rate
+        self._clock, self._sleep = clock, sleep
+        self._lock = threading.Lock()
+        self._next = None
+        self.waits = 0
+        self.wait_seconds = 0.0
+
+    def wait(self) -> None:
+        with self._lock:
+            now = self._clock()
+            slot = now if self._next is None or self._next <= now else self._next
+            self._next = slot + self.interval
+            delay = slot - now
+            if delay > 0:
+                self.waits += 1
+                self.wait_seconds += delay
+        if delay > 0:
+            self._sleep(delay)
+
+
 def pass_policy(environ: Mapping[str, str] | None = None) -> tuple[Mapping[str, object], str]:
-    """(the pass's effective policy, its sha256): the pinned POLICY unless the first-page cap is overridden."""
+    """(the pass's effective policy, its sha256): the pinned POLICY unless the first-page cap or the request rate is
+    set (each then joins the policy and its sha256)."""
     cap = first_page_cap(environ)
-    if cap is None:
+    rate = max_requests_per_second(environ)
+    if cap is None and rate is None:
         return POLICY, POLICY_SHA256
-    reserve = int(POLICY["max_requests_per_window"]) - int(POLICY["max_first_page_requests"])
-    effective = {**POLICY, "max_first_page_requests": cap, "max_requests_per_window": cap + reserve}
+    effective = dict(POLICY)
+    if cap is not None:
+        reserve = int(POLICY["max_requests_per_window"]) - int(POLICY["max_first_page_requests"])
+        effective.update(max_first_page_requests=cap, max_requests_per_window=cap + reserve)
+    if rate is not None:
+        effective["max_requests_per_second"] = rate
     return effective, canonical_sha256(effective)
 
 
@@ -1725,9 +1786,14 @@ class RestTradesRecorder:
                 flush()
 
         sessions = SessionPool()
+        # r191: pacing (REALTIME_V3_OPTIONS_REST_TRADES_MAX_REQUESTS_PER_SECOND; unset = unpaced, as r190).
+        rate = self._policy.get("max_requests_per_second")
+        pacer = RequestPacer(int(rate)) if rate else None
 
         def http(url, params):
             transport = None
+            if pacer is not None:
+                pacer.wait()
             try:
                 transport = transport_factory(api_key, maximum_response_bytes=RESPONSE_BYTE_CEILING,
                                               deadline=deadline, clock=clock, session_factory=sessions.session)
@@ -1851,6 +1917,9 @@ class RestTradesRecorder:
             "closing_seconds": round(time.monotonic() - closing_started, 3),
             "over_pass_seconds": seconds > POLICY["pass_seconds"], "seconds": seconds,
         }
+        if pacer is not None:  # r191: only when paced, so an unpaced line is byte for byte r190's
+            document["pacing"] = {"max_requests_per_second": int(rate), "waits": pacer.waits,
+                                  "wait_seconds": round(pacer.wait_seconds, 3)}
         self._emit(REST_TRADES_RECORD_EVENT, document)
         return {"status": "RECORDED", "mode": self.mode.value, "applied": False, "batch_sequence": sequence,
                 "state": document["state"], "requests": outcome.requests, "trades_new": store["new"],

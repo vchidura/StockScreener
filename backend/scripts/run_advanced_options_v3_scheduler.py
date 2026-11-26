@@ -147,8 +147,11 @@ def parse_args(argv=None):
     # Nov 26 2026: REALTIME_V3_OPTIONS_REST_TRADES_FIRST_PAGE_CAP (unset = the policy's 340): an invalid value stops the
     # scheduler here, not in a window.
     from realtime.options_rest_trades import first_page_cap as rest_trades_first_page_cap
+    from realtime.options_rest_trades import max_requests_per_second as rest_trades_max_requests_per_second
 
     rest_trades_first_page_cap()
+    # r191: REALTIME_V3_OPTIONS_REST_TRADES_MAX_REQUESTS_PER_SECOND (unset = unpaced): an invalid value stops here too.
+    rest_trades_max_requests_per_second()
     # REALTIME_V3_OPTIONS_BROAD_SELECTOR (V1 default / V2): an invalid value, a broken selector policy file or a
     # baseline file that is not the one the policy pins stops the scheduler here, not in a window.
     if broad_scan_mode().value != "OFF":

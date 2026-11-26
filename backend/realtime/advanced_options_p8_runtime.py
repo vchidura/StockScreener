@@ -1861,6 +1861,23 @@ def build_advanced_options_p8_runtime(
     return _ClosingLifecyclePort(port, components.close)
 
 
+def _window_may_hold_provider_key(
+    kind: AdvancedOptionsProcessKind,
+    environment: Mapping[str, str],
+) -> bool:
+    """G106 X5 (Nov 26 2026, the user's yes): the Options window may hold the provider key only while
+    REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES is RECORD, for its bounded as-of-cutoff quote fetch. Every other P8
+    downstream service, and the window in any other mode (unset, OFF, an invalid value, ON), stays keyless."""
+    if kind is not AdvancedOptionsProcessKind.WINDOW:
+        return False
+    try:
+        from .options_rest_cutoff_quotes import RestCutoffQuotesMode, rest_cutoff_quotes_mode
+
+        return rest_cutoff_quotes_mode(environment) is RestCutoffQuotesMode.RECORD
+    except ValueError:
+        return False
+
+
 def validate_p8_docker_service_environment(
     kind: AdvancedOptionsProcessKind,
     environment: Mapping[str, str],
@@ -1876,7 +1893,7 @@ def validate_p8_docker_service_environment(
     if kind is AdvancedOptionsProcessKind.INGRESS and not split_acquisition:
         if not provider:
             raise RuntimeError("P8 ingress provider credential is unavailable")
-    elif provider:
+    elif provider and not _window_may_hold_provider_key(kind, environment):
         raise RuntimeError(
             "P8 downstream service received a provider credential"
         )
