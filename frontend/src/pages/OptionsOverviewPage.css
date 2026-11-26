@@ -105,10 +105,16 @@
 .ov-expiry__bar--neg { background: var(--ov-neg); }
 
 /* Nov 18 short list: summary line, level definitions, legend rows, Overlay net line, 0 DTE parts. */
-.ov-brief { padding: 8px 11px; background: var(--tm-surface); border: 1px solid var(--tm-line); border-left: 3px solid var(--tm-accent); }
-.ov-brief.is-stale { border-left-color: var(--tm-warn); }
+/* Nov 26 (user): the summary under the page header is the page's blue banner (Market Conditions, Options Research).
+   It replaced the separate data-stamp strip, whose first line repeated the header; the facts only that strip carried
+   are the banner's second line (`.ov-brief__facts`). Amber when the data is not current. */
+.ov-brief { display: flex; align-items: flex-start; gap: 8px; padding: 7px 10px; color: var(--tm-accent); background: var(--tm-accent-soft); border: 1px solid var(--tm-accent); }
+.ov-brief > svg { flex: 0 0 auto; margin-top: 2px; }
+.ov-brief__text { display: grid; gap: 2px; min-width: 0; }
+.ov-brief.is-stale { color: var(--tm-warn); background: var(--tm-warn-soft); border-color: var(--tm-warn); }
 .ov-brief p { margin: 0; color: var(--tm-ink); font-size: 11px; line-height: 1.55; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .ov-brief p > span:last-child { color: var(--tm-muted); font-weight: 700; }
+.ov-brief__facts { color: var(--tm-muted); font-size: 10px; line-height: 1.45; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .ov-brief__stale { color: var(--tm-warn); font-weight: 800; }
 
 .ov-term { display: inline; margin: 0; padding: 0; color: inherit; background: none; border: 0; font: inherit; letter-spacing: inherit; line-height: inherit; text-align: inherit; text-transform: inherit; cursor: help; text-decoration: underline dotted; text-decoration-thickness: 1px; text-underline-offset: 2px; }

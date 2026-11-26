@@ -127,9 +127,14 @@ test('Dashboard (new) shows the latest alert runs, movers, setups and option lev
     'dashboard-exposure': key => ({ available: true, underlyer: key[1], spot: '700', levels: { regime_at_spot: 'NEGATIVE_GAMMA', flip_spot: '705', flip_distance_to_spot_fraction: 0.0071, call_wall: { strike: '710', distance_to_spot_fraction: 0.014 }, put_wall: null } }),
     'options-tide': key => tide(key[1]),
   }, '', identity)
-  for (const text of ['Stock alerts · latest run', 'Option alerts · latest run', '▲ Long', '▼ Short', 'Directional', 'Movers', 'Setups at an edge', 'Bull flag', 'Negative gamma', 'Calls +$3K', 'no publication']) {
+  for (const text of ['Stock alerts · latest run', 'Option alerts · latest run', '▲ Long', '▼ Short', 'Directional', 'Movers', 'Setups at an edge', 'Bull flag', 'Negative gamma', 'Calls +$3K']) {
     assert.ok(html.includes(text), text)
   }
+  // Nov 26 (user): the status strip stays, without its session / "prices as of" line (the page header shows both).
+  assert.match(html, /aria-label="Session status"/)
+  for (const text of ['no publication', 'Tickers', 'index and other ETFs']) assert.ok(html.includes(text), text)
+  assert.ok(!html.includes('prices as of'), 'no session / time line in the strip')
+  assert.ok(!html.includes('Not current'), 'no warning line while the board is current')
   assert.ok(!html.includes('Bear flag'), 'a pattern that is only forming is not listed')
   assert.match(html, /href="\/market-conditions\?focus=XLF"/)
   assert.doesNotMatch(html, /NaN|undefined|Infinity/)
@@ -143,9 +148,12 @@ test('Dashboard (new) before the first window: empty runs and unavailable option
     'dashboard-exposure': () => ({ available: false, reason: 'NO_CHAIN_CAPTURE' }),
     'options-tide': () => ({ available: false, reason: 'NO_STORED_PRINTS', underlyers: [], buckets: [], totals: null }),
   })
-  for (const text of ['not current', 'No stock alerts in the latest run.', 'Option alerts could not be read.', 'No daily pattern is at or near its boundary.', 'no chain capture', 'No stored prints yet']) {
+  for (const text of ['Not current · expected', 'No stock alerts in the latest run.', 'Option alerts could not be read.', 'No daily pattern is at or near its boundary.', 'no chain capture', 'No stored prints yet']) {
     assert.ok(html.includes(text), text)
   }
+  // Nov 26 (user): a stale board turns the status strip amber with a "Not current" line above the facts.
+  assert.match(html, /db-strip is-stale" aria-label="Session status" role="status"/)
+  assert.ok(html.includes('Publication status is shown in the realtime portal.'))
   assert.doesNotMatch(html, /NaN|undefined|Infinity/)
   assert.ok(render(Dashboard, { 'market-board': new Error('busy') }).includes('Market Board unavailable'))
 })

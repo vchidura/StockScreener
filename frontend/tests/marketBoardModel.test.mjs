@@ -83,3 +83,30 @@ test('the tide keeps only the latest session and falls back to the open without 
   assert.deepEqual(tide.volume, [50, -30])
   assert.deepEqual(model.buildTide({ SPY: undefined }, {}, 'SPY').times, [])
 })
+
+test('Nov 26: the status strip says what the tracked tickers are', () => {
+  const rows = [
+    ...Array.from({ length: 132 }, (_, index) => ({ kind: 'STOCK', ticker: `S${index}` })),
+    ...Array.from({ length: 11 }, (_, index) => ({ kind: 'SECTOR_ETF', ticker: `X${index}` })),
+    { kind: 'BENCHMARK', ticker: 'SPY' }, { kind: 'BENCHMARK', ticker: 'QQQ' }, { kind: 'BENCHMARK', ticker: 'IWM' },
+    { kind: 'ETF', ticker: 'SMH' }, { kind: 'SECTOR', ticker: null },
+  ]
+  assert.deepEqual(model.tickerBreakdown(rows), { total: 147, text: '132 stocks · 11 sector ETFs · 4 index and other ETFs' })
+  assert.deepEqual(model.tickerBreakdown([{ kind: 'STOCK', ticker: 'A' }, { kind: 'ETF', ticker: 'B' }]), { total: 2, text: '1 stock · 1 index or other ETF' })
+  assert.deepEqual(model.tickerBreakdown([]), { total: 0, text: '' })
+})
+
+test('Nov 26: the status strip says where the market day stands, early closes included', () => {
+  const format = iso => `${new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }).format(new Date(iso))} ET`
+  const regular = { is_trading_session: true, session_open: '2026-11-25T14:30:00Z', session_close: '2026-11-25T21:00:00Z' }
+  assert.equal(model.marketHoursText(regular, Date.parse('2026-11-25T13:00:00Z'), format), 'Opens 9:30 AM ET')
+  assert.equal(model.marketHoursText(regular, Date.parse('2026-11-25T18:00:00Z'), format), 'Open · closes 4:00 PM ET')
+  assert.equal(model.marketHoursText(regular, Date.parse('2026-11-25T21:00:00Z'), format), 'Closed at 4:00 PM ET')
+  const early = { is_trading_session: true, session_open: '2026-11-27T14:30:00Z', session_close: '2026-11-27T18:00:00Z' }
+  assert.equal(model.marketHoursText(early, Date.parse('2026-11-27T12:00:00Z'), format), 'Opens 9:30 AM ET · early close 1:00 PM ET')
+  assert.equal(model.marketHoursText(early, Date.parse('2026-11-27T16:00:00Z'), format), 'Open · closes 1:00 PM ET (early close)')
+  assert.equal(model.marketHoursText(early, Date.parse('2026-11-27T19:00:00Z'), format), 'Closed at 1:00 PM ET (early close)')
+  assert.equal(model.marketHoursText({ is_trading_session: false, session_open: null, session_close: null }, 0, format), 'No trading session today')
+  assert.equal(model.marketHoursText(null, 0, format), null)
+  assert.equal(model.marketHoursText({ is_trading_session: true, session_open: null, session_close: null }, 0, format), null)
+})

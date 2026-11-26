@@ -513,13 +513,25 @@ function SummaryLine({ data }: { data: OptionExposureRead }) {
     nowMs: now, marketOpen: marketSessionOpen({ session_date: data.session_date }, new Date(now), sessionClose),
     expiryCloseLabel: expiryCloseLabel(sessionClose, data.session_date),
   })
+  // Nov 26 (user): the summary is the page's banner. The coverage facts below it came from the old data-stamp strip,
+  // removed because its first line (underlyer, spot, chain captured) repeated this sentence and the page header.
+  const coverage = data.available ? data.coverage : undefined
+  const totals = data.available ? data.totals : undefined
   return (
     <section className={`ov-brief${summary.stale ? ' is-stale' : ''}`} aria-label={`${data.underlyer} summary`}>
-      <p>{summary.tokens.map((token, index) => token.term
-        ? <LevelTerm key={index} kind={token.term}>{token.text}</LevelTerm>
-        : token.stale
-          ? <strong key={index} className="ov-brief__stale">{token.text}</strong>
-          : <span key={index}>{token.text}</span>)}</p>
+      <Radio size={15} aria-hidden="true" />
+      <div className="ov-brief__text">
+        <p>{summary.tokens.map((token, index) => token.term
+          ? <LevelTerm key={index} kind={token.term}>{token.text}</LevelTerm>
+          : token.stale
+            ? <strong key={index} className="ov-brief__stale">{token.text}</strong>
+            : <span key={index}>{token.text}</span>)}</p>
+        {coverage && totals && (
+          <small className="ov-brief__facts">
+            {formatCount(totals.contracts)} of {formatCount(coverage.capture_contracts)} captured contracts carry weight and a Greek in {SCOPE_LABELS[data.scope].toLowerCase()} · strikes {formatStrike(coverage.strike_low ?? 0)}–{formatStrike(coverage.strike_high ?? 0)} ({coverage.strike_band_fraction ? `${formatSignedPercent(coverage.strike_band_fraction[0], 0)} / ${formatSignedPercent(coverage.strike_band_fraction[1], 0)}` : '—'} of spot) · {coverage.expiry_count} expiries {formatDay(coverage.expiry_first)} – {formatDay(coverage.expiry_last)}
+          </small>
+        )}
+      </div>
     </section>
   )
 }
@@ -636,12 +648,6 @@ export default function OptionsOverviewPage() {
       <SummaryLine data={data} />
       {controls}
       <SinceOpenLabel read={data} />
-      <section className="flow-command__context ov-stamp" aria-label="Data stamp">
-        <Radio size={15} />
-        <span><strong>{data.underlyer} · spot {formatStrike(spot)} · chain captured {formatTime(data.observed_at)}{exposure.isFetching && exposure.isPlaceholderData ? ' · updating…' : ''}</strong>
-          {formatCount(totals.contracts)} of {formatCount(coverage.capture_contracts)} captured contracts carry weight and a Greek in {SCOPE_LABELS[data.scope].toLowerCase()} · strikes {formatStrike(coverage.strike_low ?? 0)}–{formatStrike(coverage.strike_high ?? 0)} ({coverage.strike_band_fraction ? `${formatSignedPercent(coverage.strike_band_fraction[0], 0)} / ${formatSignedPercent(coverage.strike_band_fraction[1], 0)}` : '—'} of spot) · {coverage.expiry_count} expiries {formatDay(coverage.expiry_first)} – {formatDay(coverage.expiry_last)}
-        </span>
-      </section>
       {exposure.isError && <div className="flow-state flow-state--warning" role="status"><AlertTriangle size={20} /><div><strong>Latest read failed</strong><span>{readError(exposure.error)} Showing the last view that loaded: {data.underlyer} {greekName(data.greek).toLowerCase()}, {SCOPE_LABELS[data.scope]}.</span></div></div>}
       {warnings.map(note => <div key={note.text} className="flow-state flow-state--warning" role="status"><AlertTriangle size={20} /><div><strong>Check before reading</strong><span>{note.text}</span></div></div>)}
 

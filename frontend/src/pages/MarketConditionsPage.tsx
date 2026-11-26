@@ -445,9 +445,10 @@ export default function MarketConditionsPage() {
   if (optionsTide.data?.underlyers.length) knownUnderlyers.current = optionsTide.data.underlyers
 
   usePublishPageContext({
-    eyebrow: 'Market · equity context',
+    // Nov 26 (user review): the page's lens (strength against SPY / QQQ) and its sections, in order.
+    eyebrow: 'Market · relative strength',
     title: 'Market Conditions',
-    detail: 'Where the market, each sector and each tracked ticker stand against SPY and QQQ: today, across sessions and by season.',
+    detail: 'Each sector and tracked stock against SPY or QQQ: today’s tide, the trend over 1M to 1Y, sector rotation, breadth, and seasonality by month and weekday.',
     status: [{ label: 'Session', value: board?.session ?? 'Unavailable' }],
   })
 
@@ -503,14 +504,24 @@ export default function MarketConditionsPage() {
 
   return (
     <div className="options-flow-page ov-page mb-page">
+      {/* Nov 26 (user): the summary is the page's banner; the data facts below it came from the old data-stamp strip,
+          which was removed because its "Session ... prices as of" line repeated the page header. */}
       <section className={`ov-brief${board.stale ? ' is-stale' : ''}`} aria-label="Market summary">
-        <p>
-          {board.stale && <span className="ov-brief__stale">Not current (expected {formatSession(board.expected_session)}). </span>}
-          {read.market && <><strong>{benchmark} {formatPercent(read.market.return1)}</strong> on {formatSession(board.session)}, {formatPercent(read.market.returns?.['20'])} over 20 sessions. </>}
-          {breadth && breadth.sma50.evaluated > 0 && <>{breadth.advancing} of {breadth.stocks} tracked stocks are up; {formatShare(breadth.sma50.above / breadth.sma50.evaluated)} sit above their 50-day average. </>}
-          {read.strongest && <>Strongest against {benchmark} over 20 sessions: <strong>{nameOf(read.strongest)}</strong> ({formatPoints(read.strongest.relative?.[benchmark]?.['20'], 1)}){read.weakest && <>; weakest: <strong>{nameOf(read.weakest)}</strong> ({formatPoints(read.weakest.relative?.[benchmark]?.['20'], 1)})</>}. </>}
-          <span>Observation, not a trade signal.</span>
-        </p>
+        <Radio size={15} aria-hidden="true" />
+        <div className="ov-brief__text">
+          <p>
+            {board.stale && <span className="ov-brief__stale">Not current (expected {formatSession(board.expected_session)}). </span>}
+            {read.market && <><strong>{benchmark} {formatPercent(read.market.return1)}</strong> on {formatSession(board.session)}, {formatPercent(read.market.returns?.['20'])} over 20 sessions. </>}
+            {breadth && breadth.sma50.evaluated > 0 && <>{breadth.advancing} of {breadth.stocks} tracked stocks are up; {formatShare(breadth.sma50.above / breadth.sma50.evaluated)} sit above their 50-day average. </>}
+            {read.strongest && <>Strongest against {benchmark} over 20 sessions: <strong>{nameOf(read.strongest)}</strong> ({formatPoints(read.strongest.relative?.[benchmark]?.['20'], 1)}){read.weakest && <>; weakest: <strong>{nameOf(read.weakest)}</strong> ({formatPoints(read.weakest.relative?.[benchmark]?.['20'], 1)})</>}. </>}
+            <span>Observation, not a trade signal.</span>
+          </p>
+          <small className="ov-brief__facts">
+            {instruments.filter(item => item.ticker).length} tracked tickers · {board.daily_sessions} stored daily sessions{board.bar_date ? ` through ${formatSession(board.bar_date)}, plus today's live price` : ''} · seasonality from stored monthly bars{season?.first_month ? ` since ${season.first_month}` : ''}
+            {missing.length > 0 && ` · no daily history: ${missing.join(', ')}`}
+            {board.unclassified.length > 0 && ` · not in a sector (other ETFs, or stocks with no sector mapping): ${board.unclassified.join(', ')}`}
+          </small>
+        </div>
       </section>
 
       <section className="ov-command" aria-label="Market Conditions controls">
@@ -532,14 +543,6 @@ export default function MarketConditionsPage() {
           options={RANGES.map(item => ({ ...item, disabled: board.calendar.length <= Number(item.value), title: board.calendar.length <= Number(item.value) ? 'Not enough stored daily sessions' : undefined }))} />
       </section>
 
-      <section className="flow-command__context ov-stamp" aria-label="Data stamp">
-        <Radio size={15} />
-        <span><strong>Session {formatSession(board.session, true)} · prices as of {new Date(board.as_of).toLocaleString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' })} ET{query.isFetching ? ' · updating…' : ''}</strong>
-          {instruments.filter(item => item.ticker).length} tracked tickers · {board.daily_sessions} stored daily sessions{board.bar_date ? ` through ${formatSession(board.bar_date)}, plus today's live price` : ''} · seasonality from stored monthly bars{season?.first_month ? ` since ${season.first_month}` : ''}
-          {missing.length > 0 && ` · no daily history: ${missing.join(', ')}`}
-          {board.unclassified.length > 0 && ` · not in a sector (other ETFs, or stocks with no sector mapping): ${board.unclassified.join(', ')}`}
-        </span>
-      </section>
       {query.isError && <div className="flow-state flow-state--warning" role="status"><AlertTriangle size={20} /><div><strong>Latest read failed</strong><span>Showing the last board that loaded ({formatSession(board.session)}).</span></div></div>}
 
       <section className="flow-summary ov-summary" aria-label="Market summary tiles">

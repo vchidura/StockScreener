@@ -35,6 +35,46 @@ export const formatSession = (session: string, long = false) =>
 
 const clock = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' })
 export const formatClock = (seconds: number) => clock.format(new Date(seconds * 1000))
+
+// Nov 26 (user, Market Board status strip): what the tracked tickers are and where the market's day stands.
+
+const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`
+
+/** "132 stocks · 11 sector ETFs · 4 index and other ETFs" for the instruments that have a ticker. */
+export function tickerBreakdown(instruments: ReadonlyArray<Pick<MarketBoardInstrument, 'kind' | 'ticker'>>): { total: number; text: string } {
+  let stocks = 0, sectors = 0, other = 0
+  for (const item of instruments) {
+    if (!item.ticker) continue                     // synthetic sector rows have no ticker
+    if (item.kind === 'STOCK') stocks += 1
+    else if (item.kind === 'SECTOR_ETF') sectors += 1
+    else other += 1                                // benchmarks (SPY, QQQ, IWM) and other ETFs (SMH)
+  }
+  const parts = [
+    stocks ? plural(stocks, 'stock', 'stocks') : null,
+    sectors ? plural(sectors, 'sector ETF', 'sector ETFs') : null,
+    other ? plural(other, 'index or other ETF', 'index and other ETFs') : null,
+  ].filter(Boolean)
+  return { total: stocks + sectors + other, text: parts.join(' · ') }
+}
+
+export type MarketHoursWindow = { is_trading_session: boolean; session_open: string | null; session_close: string | null }
+
+const closeClock = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+
+/** Where today's session stands on the exchange calendar (`/equity/notification-window`), e.g. "Open · closes 4:00 PM
+ * ET", "Closed at 1:00 PM ET (early close)"; null when the calendar is not loaded. `format` writes a time ("4:00 PM ET"). */
+export function marketHoursText(window: MarketHoursWindow | null | undefined, now: number, format: (iso: string) => string): string | null {
+  if (!window) return null
+  if (!window.is_trading_session) return 'No trading session today'
+  const open = window.session_open ? Date.parse(window.session_open) : NaN
+  const close = window.session_close ? Date.parse(window.session_close) : NaN
+  if (!Number.isFinite(open) || !Number.isFinite(close)) return null
+  const early = closeClock.format(new Date(close)) !== '16:00'
+  const closeText = format(window.session_close!)
+  if (now < open) return `Opens ${format(window.session_open!)}${early ? ` · early close ${closeText}` : ''}`
+  if (now < close) return `Open · closes ${closeText}${early ? ' (early close)' : ''}`
+  return `Closed at ${closeText}${early ? ' (early close)' : ''}`
+}
 const newYorkDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' })
 export const sessionOf = (seconds: number) => newYorkDate.format(new Date(seconds * 1000))
 

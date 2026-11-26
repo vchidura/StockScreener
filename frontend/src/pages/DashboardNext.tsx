@@ -3,14 +3,15 @@ import { keepPreviousData, useQueries, useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import { Activity, AlertTriangle, BellRing, Database, Layers, ListOrdered, Radar, Radio, Target } from 'lucide-react'
 import {
-  getMarketBoard, getOptionDetectorAlerts, getOptionDetectorDatasets, getOptionExposureLevels, getOptionsTide, scanChartPatterns,
+  fetchMarketNotificationWindow, getMarketBoard, getOptionDetectorAlerts, getOptionDetectorDatasets, getOptionExposureLevels, getOptionsTide, scanChartPatterns,
   type MarketBoardInstrument, type OptionExposureLevels, type OptionsTideRead,
 } from '../services/api'
 import { getAlertView } from '../services/stockDiscovery'
 import { usePortalIdentity } from '../services/portalIdentity'
 import { usePublishPageContext } from '../layout/pageContext'
 import {
-  formatDollars, formatPercent, formatPoints, formatPrice, formatSession, formatShare, isNumber, polarity, scaleEnd,
+  formatDollars, formatPercent, formatPoints, formatPrice, formatSession, formatShare, isNumber, marketHoursText, polarity, scaleEnd,
+  tickerBreakdown,
 } from './marketBoardModel'
 import './OptionsFlowPage.css'
 import './OptionsOverviewPage.css'
@@ -128,14 +129,20 @@ export default function DashboardNext() {
   const tides = useQueries({ queries: POSITIONING.map(underlyer => ({
     queryKey: ['options-tide', underlyer], queryFn: () => getOptionsTide(underlyer), staleTime: 60_000, refetchInterval: 60_000, retry: false,
   })) })
+  // Nov 26 (user): today's exchange hours for the status strip; the same query (key, reader, timing) as the header's
+  // `useMarketSessionClose`, so it adds no request.
+  const marketHours = useQuery({
+    queryKey: ['market-session-close'], queryFn: fetchMarketNotificationWindow, staleTime: 5 * 60_000, refetchInterval: 10 * 60_000, retry: false,
+  })
 
   const instruments = useMemo(() => board?.instruments ?? [], [board])
   const byKey = useMemo(() => new Map(instruments.map(item => [item.key, item])), [instruments])
 
   usePublishPageContext({
-    eyebrow: 'What needs attention',
+    // Nov 26 (user review): the page's sections in order; data currency is the status strip's job.
+    eyebrow: 'Start here · today’s session',
     title: 'Market Board',
-    detail: 'The session at a glance: is the data current, where the market and sectors stand, what was alerted, what is moving and what is setting up.',
+    detail: 'Today at a glance: indexes, sectors and breadth, the latest stock and option alerts, the day’s movers, setups at an edge, and dealer positioning for SPY and QQQ.',
     status: [{ label: 'Session', value: board?.session ?? 'Unavailable' }],
   })
 
@@ -160,17 +167,32 @@ export default function DashboardNext() {
   const setups = [...(patterns.data?.results ?? [])].filter(row => row.pattern.readiness !== 'FORMING')
     .sort((left, right) => readiness[left.pattern.readiness] - readiness[right.pattern.readiness] || (left.pattern.edge_distance_atr ?? Infinity) - (right.pattern.edge_distance_atr ?? Infinity))
     .slice(0, LIST_ROWS)
-  const part = (label: string, value: typeof identity extends null ? never : NonNullable<typeof identity>['equity']) => value
-    ? <span><strong>{label}</strong> {words(value.status)}{value.cutoff ? ` · window ${formatTime(value.cutoff)}` : ''}{value.session_date !== board.session ? ` · session ${formatSession(value.session_date)}` : ''}</span>
+  const part = (label: string, value: typeof identity extends null ? never : NonNullable<typeof identity>['equity'], extra?: string | null) => value
+    ? <span><strong>{label}</strong> {words(value.status)}{value.cutoff ? ` · window ${formatTime(value.cutoff)}` : ''}{value.session_date !== board.session ? ` · session ${formatSession(value.session_date)}` : ''}{extra ? ` · ${extra}` : ''}</span>
     : <span><strong>{label}</strong> no publication</span>
+  // Nov 26 (user): the strip's facts beside Equity / Options - the Options names (from the tide read the page already
+  // makes), what the tracked tickers are, today's exchange hours, and any ticker without data.
+  const optionNames = tides.map(result => result.data?.underlyers?.length ?? 0).find(count => count > 0)
+  const tickers = tickerBreakdown(instruments)
+  const hours = marketHoursText(marketHours.data, Date.now(), formatTime)
+  const gaps = Object.keys(board.unavailable ?? {})
 
   return (
     <div className="options-flow-page ov-page mb-page db-page">
-      <section className={`flow-command__context ov-stamp db-strip${board.stale ? ' is-stale' : ''}`} aria-label="Session status">
+      {/* Nov 26 (user): the status strip without its old first line (session and "prices as of": the page header shows
+          both); amber with a "Not current" line when the board is not the expected session's. */}
+      <section className={`flow-command__context ov-stamp db-strip${board.stale ? ' is-stale' : ''}`} aria-label="Session status" role="status">
         <Radio size={15} />
-        <span><strong>Session {formatSession(board.session, true)} · prices as of {formatTime(board.as_of)}{board.stale ? ` · not current (expected ${formatSession(board.expected_session)})` : ''}</strong>
-          <span className="db-strip__parts">{identity ? <>{part('Equity', identity.equity)}{part('Options', identity.options)}</> : <span>Publication status is shown in the realtime portal.</span>}
-            <span>{instruments.filter(item => item.ticker).length} tracked tickers</span></span>
+        <span>
+          {board.stale && <strong>Not current · expected {formatSession(board.expected_session, true)}</strong>}
+          <span className="db-strip__parts">
+            {identity
+              ? <>{part('Equity', identity.equity)}{part('Options', identity.options, optionNames ? `${optionNames} names` : null)}</>
+              : <span>Publication status is shown in the realtime portal.</span>}
+            <span><strong>Tickers</strong> {tickers.total}{tickers.text ? `: ${tickers.text}` : ''}</span>
+            {hours && <span><strong>Market</strong> {hours}</span>}
+            {gaps.length > 0 && <span className="db-strip__gap"><strong>No data</strong> {gaps.join(', ')}</span>}
+          </span>
         </span>
       </section>
 

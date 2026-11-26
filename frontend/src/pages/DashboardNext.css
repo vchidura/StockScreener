@@ -1,7 +1,11 @@
 /* Dashboard preview (Nov 24). Panels and tables reuse the Options Flow / Overview and Market Conditions classes. */
 .db-strip.is-stale { color: var(--tm-warn); border-color: var(--tm-warn); background: var(--tm-warn-soft); }
-.db-strip__parts { display: flex; flex-wrap: wrap; gap: 2px 16px; }
-.db-strip__parts strong { font-size: 9px; }
+.db-strip.is-stale > span > strong { color: var(--tm-warn); }
+/* Nov 26 (user): one line of facts (Equity, Options, Tickers, Market, any gaps); the page header carries the session
+   and the data time, so the old bold first line is gone and the facts read a size larger. */
+.db-strip__parts { display: flex; flex-wrap: wrap; gap: 2px 18px; font-size: 10px; }
+.db-strip__parts strong { font-size: 10px; margin-right: 2px; }
+.db-strip__gap, .db-strip__gap strong { color: var(--tm-warn); }
 
 .db-pulse { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); background: var(--tm-surface); border: 1px solid var(--tm-line); }
 .db-pulse__card { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 12px; border-right: 1px solid var(--tm-line); }
