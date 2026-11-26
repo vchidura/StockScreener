@@ -91,7 +91,9 @@ export default function DailyStrategyTicker() {
     {data?.interpretation === 'RECONSTRUCTED_RESEARCH_NOT_ORIGINAL_ON_TIME_DECISIONS' && <p>Reconstructed research | Not original on-time decisions</p>}
     {pin && cohort && <nav className="daily-research__navigation" aria-label="Daily strategy pages">
       <Link to={publicationPath('/strategies/overview', pin, cohort, interval, evaluationSession)}>Strategy Overview</Link>
-      <Link to={publicationPath('/stocks/persistence', pin, cohort, interval, evaluationSession)}>Persistence</Link>
+      {/* Nov 26: Persistence became Stocks Research, which reads the latest session and takes the stock as `ticker`
+          (the old link's publication pins were dropped by the redirect and the page opened the first stock). */}
+      <Link to={`/stocks/research?ticker=${encodeURIComponent(ticker)}`}>Stocks Research</Link>
       {PAGES.map(([path, label]) => <Link key={path} to={publicationPath(path, pin, cohort, interval, evaluationSession)}>{label}</Link>)}
       <Link to={navigationPublicationPath(`/ticker/${ticker}`, `/strategy-research/${ticker}`, pin, cohort, interval)}>Full ticker workspace</Link>
     </nav>}

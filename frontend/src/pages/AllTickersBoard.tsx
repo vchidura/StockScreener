@@ -171,11 +171,14 @@ export default function AllTickers() {
 
 function AllTickersBoard() {
   const [params, setParams] = useSearchParams()
-  const setParam = (name: string, value: string) => setParams(current => {
+  // Every change of one control goes through ONE update: react-router hands the function form the parameters of the
+  // current render, not an update queued just before, so two calls in a row keep only the second (Nov 26 review).
+  const setParamsTo = (changes: Record<string, string>) => setParams(current => {
     const next = new URLSearchParams(current)
-    if (value) next.set(name, value); else next.delete(name)
+    for (const [name, value] of Object.entries(changes)) { if (value) next.set(name, value); else next.delete(name) }
     return next
   }, { replace: true })
+  const setParam = (name: string, value: string) => setParamsTo({ [name]: value })
   // Read again every minute: during a session the API recomputes the price-based columns for each new window (in memory).
   const query = useQuery({ queryKey: ['stock-research-board'], queryFn: getStockResearchBoard, staleTime: 60_000, refetchInterval: 60_000, placeholderData: keepPreviousData })
   const board = query.data
@@ -280,8 +283,9 @@ function AllTickersBoard() {
   const keys = [...new Set([...base.filter(key => !hidden.has(key)), ...fromFilters, ...added.filter(key => !hidden.has(key))])]
   const visible = [TICKER, ...keys.map(key => registry.get(key) as Column)]
   const toggleColumn = (key: string) => {
-    const flip = (name: string, on: boolean) => { const next = new Set(list(name)); if (on) next.add(key); else next.delete(key); setParam(name, [...next].join(',')) }
-    if (keys.includes(key)) { if (base.includes(key)) flip('hide', true); else flip('cols', false) } else { flip('hide', false); if (!base.includes(key)) flip('cols', true) }
+    const flip = (name: string, on: boolean) => { const next = new Set(list(name)); if (on) next.add(key); else next.delete(key); return { [name]: [...next].join(',') } }
+    if (keys.includes(key)) setParamsTo(base.includes(key) ? flip('hide', true) : flip('cols', false))
+    else setParamsTo({ ...flip('hide', false), ...(base.includes(key) ? {} : flip('cols', true)) })
   }
   const sorter = visible.find(column => column.key === sortKey) ?? visible.find(column => column.key === 'net') ?? visible[1]
   const order = (first: Row, second: Row) => {
@@ -301,7 +305,7 @@ function AllTickersBoard() {
   return (
     <div className="options-flow-page ov-page mb-page sr-page at-page">
       <section className="ov-command" aria-label="All Tickers controls">
-        <Segmented label="View" value={view} onChange={value => { setParam('view', value === 'overview' ? '' : value); if (!columns[value].some(column => column.key === sortKey)) setParam('sort', '') }} options={VIEWS.map(item => ({ ...item }))} />
+        <Segmented label="View" value={view} onChange={value => setParamsTo({ view: value === 'overview' ? '' : value, ...(columns[value].some(column => column.key === sortKey) ? {} : { sort: '' }) })} options={VIEWS.map(item => ({ ...item }))} />
         <Segmented label="Show" value={kind} onChange={value => setParam('kind', value === 'stocks' ? '' : value)} options={[{ value: 'stocks', label: 'Stocks' }, { value: 'etfs', label: 'ETFs' }, { value: 'all', label: 'All' }]} />
         <label className="ov-control ov-control--select"><span>Sector</span>
           <select aria-label="Sector" value={sector} onChange={event => setParam('sector', event.target.value)}><option value="">All sectors</option>{sectors.map(name => <option key={name} value={name}>{sectorName(name)}</option>)}</select></label>
@@ -359,7 +363,7 @@ function AllTickersBoard() {
           <thead><tr>{visible.map(column => (
             <th key={column.key} scope="col" title={fromFilters.includes(column.key) ? `${column.title ?? column.label} · shown because a filter that tests it is on` : column.title} className={`${column.left ? 'at-left' : ''}${fromFilters.includes(column.key) ? ' at-fromfilter' : ''}`} aria-sort={sorter.key === column.key ? (descending ? 'descending' : 'ascending') : undefined}>
               <button type="button" className={`flow-sort${sorter.key === column.key ? ' is-active' : ''}`}
-                onClick={() => { if (sorter.key === column.key) setParam('dir', descending ? 'asc' : ''); else { setParam('sort', column.key); setParam('dir', column.key === 'ticker' ? 'asc' : '') } }}>
+                onClick={() => { if (sorter.key === column.key) setParam('dir', descending ? 'asc' : ''); else setParamsTo({ sort: column.key, dir: column.key === 'ticker' ? 'asc' : '' }) }}>
                 {column.live && board.live && <i className="at-live" title="Uses today’s price so far" aria-label="today so far">● </i>}{column.label}{sorter.key === column.key ? (descending ? ' ↓' : ' ↑') : ''}</button>
             </th>
           ))}</tr></thead>

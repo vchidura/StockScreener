@@ -40,7 +40,11 @@ function StockPicker({ rows, value, onPick }: { rows: StockResearchBoardRow[]; v
         onChange={event => {
           const symbol = event.target.value.trim().toUpperCase()
           setText(symbol)
-          const picked = (event.nativeEvent as InputEvent).inputType !== 'insertText'
+          // Editing back (backspace, delete, cut) never switches the stock: "MSF" -> "MS" must not open MS (Nov 26
+          // review). A pick from the list or a paste switches; typing switches once the prefix names one ticker.
+          const kind = (event.nativeEvent as InputEvent).inputType
+          if (kind?.startsWith('delete')) return
+          const picked = kind !== 'insertText'
           if (known(symbol) && (picked || rows.filter(row => row.ticker.startsWith(symbol)).length === 1)) take(symbol)
         }}
         onKeyDown={event => {
