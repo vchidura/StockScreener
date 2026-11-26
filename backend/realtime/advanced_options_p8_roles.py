@@ -98,6 +98,7 @@ from .advanced_options_excluded_at_barrier import (  # G102 R104 / R105
     excluded_at_barrier_line,
 )
 from .advanced_options_one_name_block import record_one_name_block  # G102 R106
+from .advanced_options_underlying_alignment import record_underlying_alignment  # Nov 25 NOT_ALIGNED record
 from .advanced_options_underlying_degrade import record_underlying_degrade  # G102 R106 degrade (Nov 22)
 from .fault_journal import emit_fault  # G102 R102
 from .advanced_options_hold_record import ResidentHoldRecorder  # G102 R102 follow-up (Nov 19 night)
@@ -3487,6 +3488,9 @@ def _run_window(
                     # G102 R106 (REALTIME_V3_ONE_NAME_BLOCK_RECORD=RECORD only): one line naming each stock that blocks
                     # this window on its own. OFF: nothing. Never raises.
                     record_one_name_block(window_key, error)
+                    # Nov 25 (REALTIME_V3_UNDERLYING_ALIGNMENT_RECORD=RECORD only): one line naming each stock whose
+                    # price the check refused as not aligned, with the limit it broke. OFF: nothing. Never raises.
+                    record_underlying_alignment(window_key, error)
                     # G102 R106 degrade (REALTIME_V3_UNDERLYING_DEGRADE), before R102 and R105. ON sets a name above
                     # the limit aside inside the checks themselves, so a block that reaches here is above the cap (or
                     # another reason) and is handled as today. RECORD: one line saying what ON would have done with

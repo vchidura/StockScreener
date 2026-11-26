@@ -251,8 +251,11 @@ def test_record_attaches_reads_once_per_window_and_logs_one_line(monkeypatch, ca
     summary = cv.record_os_chain_verticals(cutoff=CUTOFF, window_id="w-1", emit=lambda e, d: lines.append((e, d)))
     ((event, document),) = lines
     assert event == cv.OS_CHAIN_VERTICAL_RECORD_EVENT and summary == {"built": 2}
-    assert document["lanes"]["OS1"]["signals"][0]["structure"] == "CALL_DEBIT_VERTICAL"
-    assert document["lanes"]["OS2"]["signals"][0]["structure"] == "PUT_DEBIT_VERTICAL"
+    # Nov 25: the lanes' signals sit in one top-level list in numbered parts (one part here); lane summaries stay.
+    assert (document["part"], document["parts"]) == (1, 1)
+    assert [(entry["lane"], entry["structure"]) for entry in document["signals"]] == [
+        ("OS1", "CALL_DEBIT_VERTICAL"), ("OS2", "PUT_DEBIT_VERTICAL")]
+    assert "signals" not in document["lanes"]["OS1"] and document["lanes"]["OS1"]["built"] == 1
     assert document["applied"] is False and document["detector_id"] == "DIRECTIONAL_DEBIT_SPREAD"
     assert len(json.dumps(document, default=str)) < 15_000
     assert cv._MEMO["key"] is None  # cleared after the line

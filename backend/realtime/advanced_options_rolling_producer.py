@@ -50,6 +50,7 @@ from .advanced_options_rolling_state import (
 from .advanced_options_underlying_snapshot import (
     UnderlyingSnapshotBinding,
     UnderlyingSnapshotTick,
+    alignment_failures,
     underlying_snapshot_binding_from_payload,
     underlying_snapshot_binding_payload,
 )
@@ -1524,6 +1525,7 @@ def _excluded_by_underlying(
     *,
     ticks_judged: bool,
     degrade_preview: bool | None = None,
+    not_aligned: tuple = (),
 ) -> ExcludedByUnderlying:
     """G102 R104 / R106: the left-out contracts per underlying, named by the underlying's ticker (its security id when
     the scope has no ticker for it). Reads nothing; the same limit as `_market_state`."""
@@ -1552,7 +1554,28 @@ def _excluded_by_underlying(
         ticks_judged=ticks_judged,
         underlyings=len(contracts_by_underlying),
         degrade_preview=degrade_preview,
+        not_aligned=tuple(sorted(not_aligned)),
     )
+
+
+def _not_aligned_detail(ticker, snapshot, known_at, option_market_time, binding):
+    """Nov 25: (ticker, sorted items) naming what `require_usable` refused for one snapshot tick, with the binding's
+    review time: the binding requires every price fresh when it is reviewed, so a price over the limit at `known_at`
+    aged past it between the review and the cutoff. Diagnostics only; never raises (the decision is already taken)."""
+    try:
+        detail = dict(alignment_failures(
+            snapshot.market_time, known_at, option_market_time, binding.maximum_price_age_seconds,
+        ))
+        detail["reviewed_at"] = binding.reviewed_at.isoformat()
+        detail["review_to_known_seconds"] = round((known_at - binding.reviewed_at).total_seconds(), 3)
+        detail["price_age_at_review_seconds"] = round(
+            (binding.reviewed_at - snapshot.market_time).total_seconds(), 3,
+        )
+    except Exception as error:  # noqa: BLE001 - a diagnostic never fails the check
+        detail = {"conditions": ("UNNAMED",), "error": type(error).__name__}
+    detail["conditions"] = tuple(detail.get("conditions", ()))
+    detail["price_contract"] = str(getattr(snapshot, "selected_contract_ticker", "") or "")
+    return ticker, tuple(sorted(detail.items()))
 
 
 def _market_state(
@@ -1778,9 +1801,10 @@ def _market_state(
         )
     )
 
-    def judge_ticks(reasons, set_aside_ids):
+    def judge_ticks(reasons, set_aside_ids, not_aligned_out=None):
         """The underlying ticks (appends what blocks to `reasons`). `set_aside_ids` (G102 R106 degrade; () = today):
-        a name set aside with no contract left to date its options takes its price's own clock."""
+        a name set aside with no contract left to date its options takes its price's own clock. `not_aligned_out`
+        (Nov 25, diagnostics only): receives (ticker, detail) for each snapshot tick refused as not aligned."""
         ticks: list[
             AdvancedOptionsUnderlyingTick | UnderlyingSnapshotTick
         ] = []
@@ -1832,6 +1856,14 @@ def _market_state(
                     if "are not aligned" not in str(error):
                         raise
                     reasons.append(OPTION_EVENT_UNDERLYING_NOT_ALIGNED)
+                    if not_aligned_out is not None:
+                        not_aligned_out.append(_not_aligned_detail(
+                            str(equity["ticker"]),
+                            snapshot,
+                            plan.known_at,
+                            option_time_by_security[str(equity["security_id"])],
+                            equity_binding,
+                        ))
                 continue
             quote_row = by_key[("Q", instrument_id)]
             trade_row = by_key[("T", instrument_id)]
@@ -1915,8 +1947,9 @@ def _market_state(
     ticks: list[
         AdvancedOptionsUnderlyingTick | UnderlyingSnapshotTick
     ] = []
+    not_aligned: list = []  # Nov 25: diagnostics only (the window's RECORD line), never hashed
     if not reasons:
-        ticks = judge_ticks(reasons, degraded_ids)
+        ticks = judge_ticks(reasons, degraded_ids, not_aligned)
         if reasons and degraded_ids:
             # A tick blocks the window anyway: it blocks as today, with today's limit codes beside the tick's.
             reasons.extend(limit_reasons)
@@ -1938,6 +1971,7 @@ def _market_state(
             heads_reasons,
             ticks_judged=ticks_judged,
             degrade_preview=degrade_preview,
+            not_aligned=tuple(not_aligned),
         ))
     if degraded_ids:
         ticker_by_security = {

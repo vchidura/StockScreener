@@ -2152,6 +2152,13 @@ def assemble_advanced_options_native_inputs_cursor(
     from .advanced_options_os_chain_vertical import attach_os_chain_verticals
 
     attach_os_chain_verticals(cursor, plan, {DetectorFamily.OS1: os1, DetectorFamily.OS2: os2})
+    # G106 A2 (Nov 25): REALTIME_V3_OS_HORIZON_EXPRESSION (OFF = returns at once: nothing read, nothing kept). RECORD:
+    # each new OS signal's debit vertical at NEAR / 1-3 week / MATCHED expiries, kept for the window's
+    # OS_HORIZON_EXPRESSION_RECORD line; the lanes and every identity are untouched; the DQ2 rows above are shared (no
+    # read when the catalog / chain lanes ran); never raises.
+    from .advanced_options_os_horizon_expression import attach_os_horizon_expressions
+
+    attach_os_horizon_expressions(cursor, plan, {DetectorFamily.OS1: os1, DetectorFamily.OS2: os2})
     o3, o3_identity, o3_accepted_unavailable = _load_o3(
         cursor,
         plan,

@@ -57,7 +57,7 @@ OS_CHAIN_VERTICAL_RECORD_FAILED_EVENT = "OS_CHAIN_VERTICAL_RECORD_FAILED"
 VERSION = "os-chain-vertical-record-v1"
 DETECTOR_ID = "DIRECTIONAL_DEBIT_SPREAD"
 LINE_BYTE_LIMIT = 15_000
-_LIST_LIMIT = 24
+_LIST_LIMIT = 60  # per lane and window; the line is split into parts (Nov 25), so the cap is no longer the size bound
 
 
 class OSChainVerticalMode(str, Enum):
@@ -548,10 +548,27 @@ def window_document(cutoff: datetime, window_id: str | None, lanes: Mapping[str,
             "status": "OK", "policy_sha256": sha, "built": built, "lanes": dict(lanes)}
 
 
+def window_parts(document: Mapping[str, object]) -> list[dict]:
+    """Nov 25 (log-line bounds): the window document as numbered parts under LINE_BYTE_LIMIT, nothing cut. The lanes'
+    `signals` lists move to one top-level `signals` list (each entry names its `lane`, built ones first as before); part
+    1 keeps every lane summary. Before, the limiter could shorten top-level lists only, so a window with builds was
+    cut to its summary (19 of 21 lines on Nov 24, 39 of 42 on Nov 23)."""
+    from .advanced_options_levels import record_parts
+
+    lanes, signals = {}, []
+    for name, lane in (document.get("lanes") or {}).items():
+        lane = dict(lane) if isinstance(lane, Mapping) else lane
+        if isinstance(lane, dict):
+            signals.extend({"lane": name, **entry} for entry in lane.pop("signals", None) or ())
+        lanes[name] = lane
+    return record_parts({**document, "lanes": lanes, "signals": signals}, "signals", LINE_BYTE_LIMIT,
+                        event=OS_CHAIN_VERTICAL_RECORD_EVENT)
+
+
 def record_os_chain_verticals(*, cutoff: datetime, window_id: str | None = None,
                               environ: Mapping[str, str] | None = None, emit: Callable = _emit) -> dict | None:
-    """After the window's run: OFF -> None at once. RECORD -> one OS_CHAIN_VERTICAL_RECORD line with this cutoff's lane
-    documents (none kept: status NO_ASSEMBLY). Never raises."""
+    """After the window's run: OFF -> None at once. RECORD -> this cutoff's lane documents (none kept: status
+    NO_ASSEMBLY) as OS_CHAIN_VERTICAL_RECORD line(s) in numbered parts (`window_parts`). Never raises."""
     try:
         if os_chain_vertical_mode(environ) is OSChainVerticalMode.OFF:
             return None
@@ -565,7 +582,8 @@ def record_os_chain_verticals(*, cutoff: datetime, window_id: str | None = None,
         document = window_document(cutoff, window_id, lanes)
         if not lanes:
             document["status"] = "NO_ASSEMBLY"
-        emit(OS_CHAIN_VERTICAL_RECORD_EVENT, document)
+        for part in window_parts(document):
+            emit(OS_CHAIN_VERTICAL_RECORD_EVENT, part)
         return {"built": document["built"]}
     except Exception as error:  # noqa: BLE001
         try:
@@ -582,5 +600,5 @@ __all__ = [
     "POLICY_REASONS", "attach_os_chain_verticals", "choose_short", "evaluate_signal", "lane_document",
     "log_os_chain_vertical_setting", "os_chain_vertical_mode", "parse_os_chain_vertical_mode", "policy",
     "prepare_os_chain_vertical", "price_vertical", "record_os_chain_verticals", "vertical_scenarios", "wall_for",
-    "window_document",
+    "window_document", "window_parts",
 ]

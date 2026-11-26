@@ -141,6 +141,55 @@ def render_line(event: str, document: Mapping[str, object], limit: int = LINE_BY
     return f"{event} {text}"
 
 
+# Fields that identify a record in every part after the first (those the document has).
+PART_KEEP = ("contract", "version", "detector_id", "mode", "session", "equity_cutoff", "cutoff", "window_id",
+             "policy_sha256")
+
+
+def record_parts(document: Mapping[str, object], list_key: str, limit: int = LINE_BYTE_LIMIT, *, event: str = "",
+                 keep: tuple[str, ...] = PART_KEEP) -> list[dict]:
+    """Nov 25 (log-line bounds): one record as numbered parts, so nothing is cut. Each part printed as `EVENT {json}` in
+    the widest form any record printer here uses (json.dumps(sort_keys=True, default=str)) stays within `limit` bytes.
+    Part 1 carries every field of `document`; later parts carry the fields in `keep` it has. Every part has `part`,
+    `parts` and its slice of `document[list_key]`, items in order. An item too large for a part of its own is replaced by
+    its short scalar fields plus `item_truncated` (not reached at today's sizes). The fields outside `list_key` are
+    assumed to fit in one line."""
+    items = list(document.get(list_key) or [])
+    head = {key: value for key, value in document.items() if key != list_key}
+    ident = {key: head[key] for key in keep if key in head}
+
+    def width(value) -> int:
+        return len(json.dumps(value, sort_keys=True, default=str).encode("utf-8"))
+
+    def base_width(base: Mapping[str, object]) -> int:  # the line with an empty list and the widest part numbers
+        return len(event) + 1 + width({**base, "part": 99_999, "parts": 99_999, list_key: []})
+
+    room = limit - base_width(ident)
+
+    def fitted(item):
+        if width(item) <= room:
+            return item
+        short = {key: value for key, value in item.items()
+                 if isinstance(value, (int, float, bool)) or value is None
+                 or (isinstance(value, str) and len(value) < 200)} if isinstance(item, Mapping) else {}
+        short["item_truncated"] = True
+        return short if width(short) <= room else {"item_truncated": True}
+
+    bases, chunks = [head], [[]]
+    used = base_width(head)
+    for item in items:
+        item = fitted(item)
+        extra = width(item) + (2 if chunks[-1] else 0)  # ", " between items
+        if used + extra > limit and (chunks[-1] or bases[-1] is head):
+            bases.append(ident)
+            chunks.append([])
+            used, extra = base_width(ident), width(item)
+        chunks[-1].append(item)
+        used += extra
+    return [{**base, "part": index + 1, "parts": len(chunks), list_key: chunk}
+            for index, (base, chunk) in enumerate(zip(bases, chunks))]
+
+
 def _print_line(event: str, document: Mapping[str, object]) -> None:
     print(render_line(event, document), file=sys.stderr, flush=True)
 

@@ -63,6 +63,11 @@ class ExcludedByUnderlying:
     # above the limit set aside (None = not previewed).
     underlyings: int = 0
     degrade_preview: bool | None = None
+    # Nov 25, diagnostics as the rest: each underlying whose snapshot tick the rolling check refused as
+    # OPTION_EVENT_UNDERLYING_NOT_ALIGNED, as (ticker, ((key, value), ...)) with the sorted items of
+    # `alignment_failures` plus the price's contract (hashable, like the rest); () when none (or the check did not
+    # reach the ticks). Read only by the RECORD line of `advanced_options_underlying_alignment`.
+    not_aligned: tuple[tuple[str, tuple[tuple[str, object], ...]], ...] = ()
 
     def over_limit_counts(self) -> dict[str, str]:
         """{"AMZN": "24/24"}: each underlying above the limit, contracts left out / contracts."""

@@ -67,6 +67,10 @@ from realtime.advanced_options_same_day_admission import (  # noqa: E402
     log_same_day_admission_setting,
     same_day_admission_mode,
 )
+from realtime.advanced_options_product_recognition import (  # noqa: E402
+    log_product_recognition_setting,
+    product_recognition_mode,
+)
 from realtime.fault_journal import emit_fault  # noqa: E402
 from realtime.database_access_v2 import (  # noqa: E402
     APP_ROLE,
@@ -360,6 +364,9 @@ def main(argv=None) -> int:
     # G106 0DTE admission: REALTIME_V3_OPTIONS_SAME_DAY_ADMISSION (OFF / RECORD / ON, unset = OFF); an invalid value
     # raises here and the service does not start.
     same_day_admission = same_day_admission_mode(environment)
+    # G106 A3: REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION (OFF / RECORD / ON, unset = OFF); an invalid value raises here
+    # and the service does not start.
+    product_recognition = product_recognition_mode(environment)
     api_key = str(environment.get("POLYGON_API_KEY") or "").strip()
     if not api_key:
         raise RuntimeError(
@@ -441,11 +448,13 @@ def main(argv=None) -> int:
         slot_selection_policy=selection_policy,
         stock_same_day=stock_same_day,
         same_day_admission=same_day_admission,
+        product_recognition=product_recognition,
     )
     log_slot_side_balance_setting(slot_side_balance)
     log_slot_selection_setting(slot_selection, selection_policy)
     log_stock_same_day_setting(stock_same_day)
     log_same_day_admission_setting(same_day_admission)
+    log_product_recognition_setting(product_recognition)
     log_fast_preparation_setting(fast_preparation)
     owner_id = uuid4()
     treasury = TreasuryRefreshOwner(provider, owner_id=owner_id)

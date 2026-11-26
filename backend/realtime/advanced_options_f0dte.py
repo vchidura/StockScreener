@@ -1416,7 +1416,12 @@ def _run(mode, policy, state, *, provider, binding, rolling, marks, flow_environ
         window_document["package_failures"] = dict(sorted(package_failures.items()))
     with state.lock:
         outcomes = outcome_documents(state, cutoff=cutoff, mids=mids, policy=policy)
-    _print_line(F0DTE_RECORD_EVENT, window_document)
+    # Nov 25 (log-line bounds): `rows` in numbered parts under 15,000 bytes (the line had no bound and reached 14,706 at
+    # 16 underlyings; Docker splits a line over 16 KiB).
+    from .advanced_options_levels import record_parts
+
+    for part in record_parts(window_document, "rows", event=F0DTE_RECORD_EVENT):
+        _print_line(F0DTE_RECORD_EVENT, part)
     for document in alert_documents:
         _print_line(F0DTE_ALERT_EVENT, document)
     for document in outcomes:

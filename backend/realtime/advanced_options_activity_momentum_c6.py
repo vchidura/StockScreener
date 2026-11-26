@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -130,6 +130,10 @@ _NON_LEGACY_PROFILE_VERSIONS = frozenset({
     V4_ACTIVITY_MOMENTUM_PROFILE_VERSION,
 })
 V4_PRODUCT_KINDS = ("DAILY_EXPIRY", "WEEKLY_EXPIRY")
+# V4.1 product recognition (policy `product_buckets.recognition`): DAILY_EXPIRY when at least 4 listed expiries fall in
+# DTE 0..6. G106 A3 (Nov 25): the window `v4_product_kind` counts; `ShortExpiryEvidence.candidate_expiries` stops at 5.
+PRODUCT_RECOGNITION_WINDOW_DAYS = 6
+PRODUCT_RECOGNITION_MINIMUM_LISTED_EXPIRIES = 4
 _EXPECTED_ROLES = (
     "PARTICIPATION_CONTEXT",
     "SHORT_DATED_SWEEP_LIKE",
@@ -2127,8 +2131,25 @@ class ActivityMomentumShortExpiryEvidence:
     ranking_anchor_contract_count: int = 0
     fallback_contract_count: int = 0
     displaced_coverage_contract_count: int = 0
+    # G106 A3 (Nov 25, REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION ON only; else empty): the catalog's listed expiries in
+    # DTE 0..6 (the recognition window of `v4_product_kind`). `candidate_expiries` stops at DTE 5, so in a week with a
+    # holiday inside it a daily-listing product showed 3 expiries and lost its DAILY_EXPIRY buckets (Nov 24-25: SPY /
+    # QQQ / IWM had no SAME_DAY bucket, Nov 25 no 0DTE contract at all). In memory only: never in the payload, not
+    # compared, so the sealed payload and its hashes are the same in every mode.
+    recognition_expiries: tuple[date, ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
+        recognition_expiries = tuple(sorted(set(self.recognition_expiries)))
+        if any(
+            not isinstance(expiry, date)
+            or isinstance(expiry, datetime)
+            or not isinstance(self.target_session_date, date)
+            or (expiry - self.target_session_date).days
+            not in range(0, PRODUCT_RECOGNITION_WINDOW_DAYS + 1)
+            for expiry in recognition_expiries
+        ):
+            raise ValueError("short-expiry recognition expiries are invalid")
+        object.__setattr__(self, "recognition_expiries", recognition_expiries)
         candidate_expiries = tuple(sorted(set(
             self.candidate_expiries
         )))
@@ -2653,6 +2674,7 @@ def _resolve_short_expiry_evidence(
         ActivityMomentumExpiryCalendarEvidence,
     ],
     same_day_enabled: bool,
+    product_recognition_window: bool = False,
 ) -> tuple[ActivityMomentumShortExpiryEvidence, ...]:
     underlyings = tuple(sorted({
         row.underlying for row in selected
@@ -2666,6 +2688,12 @@ def _resolve_short_expiry_evidence(
             if row.underlying == underlying
             and 0 <= row.dte_for(session_date) <= 5
         }))
+        # G106 A3 (product_recognition_window, ON only): the listed expiries `v4_product_kind` needs, to DTE 6.
+        recognition_expiries = (
+            listed_recognition_expiries(selected, session_date=session_date).get(underlying, ())
+            if product_recognition_window
+            else ()
+        )
         eligible_expiries = tuple(sorted({
             row.expiration
             for row, criterion in eligible
@@ -2768,8 +2796,23 @@ def _resolve_short_expiry_evidence(
             last_trading_evidence=last_trading_evidence,
             evidence_references=evidence_references,
             shortfall_reasons=tuple(shortfalls),
+            recognition_expiries=recognition_expiries,
         ))
     return tuple(values)
+
+
+def listed_recognition_expiries(
+    candidates: Iterable[ActivityMomentumCandidate],
+    *,
+    session_date: date,
+) -> dict[str, tuple[date, ...]]:
+    """G106 A3: each underlying's listed expiries in DTE 0..PRODUCT_RECOGNITION_WINDOW_DAYS among the catalog's
+    candidates (the listing `v4_product_kind` was written for; the short-expiry evidence keeps DTE 0..5 only)."""
+    listed: dict[str, set[date]] = {}
+    for row in candidates:
+        if 0 <= row.dte_for(session_date) <= PRODUCT_RECOGNITION_WINDOW_DAYS:
+            listed.setdefault(row.underlying, set()).add(row.expiration)
+    return {underlying: tuple(sorted(values)) for underlying, values in listed.items()}
 
 
 def _expiry_preference_protected_tickers(
@@ -2876,6 +2919,7 @@ def _shortlist_activity_momentum_candidates(
     same_day_enabled: bool | None = None,
     short_delta_override: Decimal | None = None,
     same_day_admission_limits: bool = False,
+    product_recognition_window: bool = False,
 ) -> tuple[
     tuple[ActivityMomentumCandidate, ...],
     int,
@@ -2886,6 +2930,8 @@ def _shortlist_activity_momentum_candidates(
 ]:
     if type(same_day_admission_limits) is not bool:
         raise TypeError("same_day_admission_limits must be boolean")
+    if type(product_recognition_window) is not bool:
+        raise TypeError("product_recognition_window must be boolean")
     selected = tuple(sorted(
         candidates,
         key=lambda row: row.contract_ticker,
@@ -2943,6 +2989,7 @@ def _shortlist_activity_momentum_candidates(
             or expiry_calendars
             or same_day_enabled is not None
             or short_delta_override is not None
+            or product_recognition_window
         ):
             raise ValueError(
                 "v1/v2 expiry selection inputs changed"
@@ -3109,6 +3156,7 @@ def _shortlist_activity_momentum_candidates(
             eligible=tuple(eligible),
             calendars=calendars,
             same_day_enabled=resolved_same_day_enabled,
+            product_recognition_window=product_recognition_window,
         )
         if profile.version
         in _V3_FAMILY_PROFILE_VERSIONS
@@ -3873,7 +3921,11 @@ def resolve_activity_momentum_selection(
     same_day_enabled: bool | None = None,
     short_delta_override: Decimal | None = None,
     same_day_admission_limits: bool = False,
+    product_recognition_window: bool = False,
 ) -> ActivityMomentumResolution:
+    """`product_recognition_window` (G106 A3, REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION ON; v3-family profiles only):
+    the short-expiry evidence also carries the listed expiries to DTE 6 that `v4_product_kind` counts. False = as
+    before (the evidence and every payload are identical either way; only the product of a name can differ)."""
     selected = tuple(sorted(
         candidates,
         key=lambda row: row.contract_ticker,
@@ -3916,6 +3968,7 @@ def resolve_activity_momentum_selection(
             or same_day_enabled is not None
             or short_delta_override is not None
             or same_day_admission_limits is not False
+            or product_recognition_window is not False
         ):
             raise ValueError(
                 "legacy activity/momentum selection inputs changed"
@@ -3953,6 +4006,7 @@ def resolve_activity_momentum_selection(
             same_day_enabled=same_day_enabled,
             short_delta_override=short_delta_override,
             same_day_admission_limits=same_day_admission_limits,
+            product_recognition_window=product_recognition_window,
         )
         coverage_groups = (
             ()
@@ -5091,10 +5145,21 @@ def v4_product_kind(
     session_date: date,
 ) -> str:
     """V4.1: DAILY_EXPIRY when at least 4 listed expiries fall in the next 6 calendar days (index ETFs list one per
-    session; holiday weeks keep 4), else WEEKLY_EXPIRY (single stocks' Friday weeklies)."""
-    expiries = () if expiry_evidence is None else expiry_evidence.candidate_expiries
-    upcoming = {value for value in expiries if 0 <= (value - session_date).days <= 6}
-    return "DAILY_EXPIRY" if len(upcoming) >= 4 else "WEEKLY_EXPIRY"
+    session; holiday weeks keep 4), else WEEKLY_EXPIRY (single stocks' Friday weeklies; Mon / Wed / Fri listings show 3).
+
+    G106 A3: `candidate_expiries` holds DTE 0..5 only, so with a holiday inside the week (Tue / Wed before Thanksgiving,
+    the Christmas and New Year weeks, ...) a daily product showed 3 and was taken for a weekly one. The evidence's
+    `recognition_expiries` (REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION ON; empty otherwise) adds the listing to DTE 6."""
+    expiries = set(() if expiry_evidence is None else expiry_evidence.candidate_expiries)
+    expiries.update(getattr(expiry_evidence, "recognition_expiries", ()) or ())
+    upcoming = {
+        value for value in expiries if 0 <= (value - session_date).days <= PRODUCT_RECOGNITION_WINDOW_DAYS
+    }
+    return (
+        "DAILY_EXPIRY"
+        if len(upcoming) >= PRODUCT_RECOGNITION_MINIMUM_LISTED_EXPIRIES
+        else "WEEKLY_EXPIRY"
+    )
 
 
 def v4_weekly_ladder(

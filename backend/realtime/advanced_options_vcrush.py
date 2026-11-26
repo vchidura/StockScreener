@@ -63,6 +63,7 @@ from .advanced_options_levels import (
     _failure_reason,
     _moment,
     _print_line,
+    record_parts,
 )
 from .advanced_options_slot_rotation import CAPTURES_SQL
 from .contracts import canonical_sha256
@@ -823,7 +824,9 @@ class VcrushRecorder:
             "compute_seconds": round(time.monotonic() - compute_started, 3),
             "seconds": round(time.monotonic() - started, 3),
         }
-        self._emit(VCRUSH_RECORD_EVENT, document)
+        # Nov 25 (log-line bounds): `names` in numbered parts, nothing cut (at 25 names every line was `truncated`).
+        for part in record_parts(document, "names", event=VCRUSH_RECORD_EVENT):
+            self._emit(VCRUSH_RECORD_EVENT, part)
         if self._observer is not None:
             try:
                 self._observer(equity_cutoff, document["names"])

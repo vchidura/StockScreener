@@ -299,6 +299,48 @@ class UnderlyingSnapshotTick:
             )
 
 
+# Nov 25 (OPTION_EVENT_UNDERLYING_NOT_ALIGNED cost Options E:19:55 Nov 24 and E:17:40 Nov 25, and no log said which
+# name or which limit): the conditions `require_usable` refuses, named. Diagnostics only; `require_usable` decides.
+ALIGNMENT_PRICE_AFTER_DECISION = "PRICE_AFTER_DECISION"
+ALIGNMENT_OPTION_AFTER_DECISION = "OPTION_AFTER_DECISION"
+ALIGNMENT_PRICE_AGE_ABOVE_LIMIT = "PRICE_AGE_ABOVE_LIMIT"
+ALIGNMENT_OPTION_PRICE_SKEW_ABOVE_LIMIT = "OPTION_PRICE_SKEW_ABOVE_LIMIT"
+
+
+def alignment_failures(
+    price_market_time: datetime,
+    checked_at: datetime,
+    option_market_time: datetime,
+    maximum_price_age_seconds: int,
+) -> dict[str, object]:
+    """What `UnderlyingSnapshotTick.require_usable` refuses for these times, by name, with the numbers. Pure.
+    `conditions` is empty when the tick is usable (the same four tests as `require_usable`)."""
+    price = _utc(price_market_time, "underlying price market time")
+    checked = _utc(checked_at, "underlying decision time")
+    option_time = _utc(option_market_time, "option market time")
+    price_age = (checked - price).total_seconds()
+    option_minus_price = (option_time - price).total_seconds()
+    conditions = []
+    if price > checked:
+        conditions.append(ALIGNMENT_PRICE_AFTER_DECISION)
+    if option_time > checked:
+        conditions.append(ALIGNMENT_OPTION_AFTER_DECISION)
+    if price_age > maximum_price_age_seconds:
+        conditions.append(ALIGNMENT_PRICE_AGE_ABOVE_LIMIT)
+    if abs(option_minus_price) > maximum_price_age_seconds:
+        conditions.append(ALIGNMENT_OPTION_PRICE_SKEW_ABOVE_LIMIT)
+    return {
+        "conditions": tuple(conditions),
+        "price_market_time": price.isoformat(),
+        "option_market_time": option_time.isoformat(),
+        "known_at": checked.isoformat(),
+        "price_age_seconds": round(price_age, 3),
+        # positive: the name's newest option event of the session is newer than its price
+        "option_minus_price_seconds": round(option_minus_price, 3),
+        "maximum_seconds": int(maximum_price_age_seconds),
+    }
+
+
 def binding_from_selection_capture(
     capture,
 ) -> UnderlyingSnapshotBinding:

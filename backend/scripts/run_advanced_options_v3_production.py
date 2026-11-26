@@ -607,6 +607,17 @@ def _docker_service_main(argv) -> int | None:
         if service_mode:
             log_os_chain_vertical_setting(os_chain_vertical)
         # --- end G106 DIRECTIONAL_DEBIT_SPREAD
+        # --- G106 A2 (Nov 25): REALTIME_V3_OS_HORIZON_EXPRESSION (OFF / RECORD; ON is refused): an invalid value stops
+        # the window service here; RECORD logs one OS_HORIZON_EXPRESSION_SETTING line (service mode).
+        from realtime.advanced_options_os_horizon_expression import (
+            log_os_horizon_expression_setting,
+            prepare_os_horizon_expression,
+        )
+
+        os_horizon_expression = prepare_os_horizon_expression()
+        if service_mode:
+            log_os_horizon_expression_setting(os_horizon_expression)
+        # --- end G106 A2
         # --- G106 RB5 (Nov 25): REALTIME_V3_OS_ACTIVITY_INPUT (OFF / RECORD / ON): an invalid value stops the window
         # service here; RECORD / ON log one OS_ACTIVITY_INPUT_SETTING line (service mode).
         from realtime.advanced_options_activity_input import (
@@ -669,6 +680,12 @@ def _docker_service_main(argv) -> int | None:
 
         underlying_degrade_mode()
         # --- end G102 R106 degrade
+        # --- Nov 25: REALTIME_V3_UNDERLYING_ALIGNMENT_RECORD (OFF / RECORD): an invalid value stops the window service
+        # here (never silently OFF).
+        from realtime.advanced_options_underlying_alignment import underlying_alignment_record_mode
+
+        underlying_alignment_record_mode()
+        # --- end Nov 25 alignment record
     if kind in (AdvancedOptionsProcessKind.MARKET_STATE, AdvancedOptionsProcessKind.FLOW):
         # G102 R102 follow-up (Nov 19 night): REALTIME_V3_RESIDENT_HOLD_RECORD (OFF / RECORD) on the market-state and
         # flow roles: an invalid value stops the role service here (never silently OFF).
