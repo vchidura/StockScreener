@@ -59,6 +59,7 @@ from .ticker_references import (
 from .ticker_reconstruction import publication_source_cutoff
 from .worker_database import RealtimeProcessDatabase
 from research.forming_patterns import summarize_cross_frame_patterns
+from research.gics_sectors import effective_sector
 
 
 PERIOD_DAYS = {
@@ -1498,7 +1499,13 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
         setup = deepcopy(payload["setup"])
         setup.update(is_fresh=state["status"] == "READY",
                      staleness_sessions=state["staleness_sessions"], publication=publication)
-        return dict(overview=deepcopy(payload["overview"]), setup=setup, publication=publication,
+        overview = deepcopy(payload["overview"])
+        for row in overview:
+            # Nov 26: a stored summary keeps the sector it was built with; read it with the hand-checked overrides
+            # (research/gics_sectors.py) so a corrected name is right on every page before the next publication.
+            if "sector" in row:
+                row["sector"] = effective_sector(row.get("ticker"), row["sector"])
+        return dict(overview=overview, setup=setup, publication=publication,
                     workspaces=deepcopy(payload["workspaces"]), setup_evidence_refs=setup_evidence_refs)
 
     def scan_patterns(self, *, interval, limit, available_by, cohort_id=None, snapshot_id=None, read_mode="current", session_date=None):
@@ -1997,6 +2004,9 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
         if contract == "profile":
             result = deepcopy(payload["profile"])
             result["fundamental_reports"] = result["fundamental_reports"][:report_limit]
+            security = result.get("security")
+            if isinstance(security, dict) and "sector" in security:  # Nov 26: read with the sector overrides
+                security["sector"] = effective_sector(security.get("ticker") or ticker, security["sector"])
             return result
         if contract == "calendar":
             result = deepcopy(payload["calendar"])
