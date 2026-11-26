@@ -207,6 +207,11 @@ the test.
   - RB and X5 DB end-to-end: 2 passed.
   - 18 neighbour suites (P8 runtime, X5, RB3/RB3c/RB5b/RB9, budget, v3 production CLI, scheduler, slot rotation, levels):
     545 passed, 0 failed.
+  - Full suite (same file set as r190's, plus the new unit test file): 35 failed. 34 are r190's known set, all inside
+    r189's. The extra one is `test_stream_attempt_ids_r100c_runtime.py::test_nov18_on_only_the_attempt_numbers_that_hold_messages_change_id`
+    (journal sessions in a temp directory), which r191 does not touch. Its file passes 10 of 10 three times when run alone,
+    so the failure depends on test order and is not a regression. The output was cut before pytest's count line, as on
+    r190's first run.
 - **Deployed 05:53-06:12 UTC Nov 26 (user's yes), VM deallocated 06:11:41.**
   - The Options scheduler and the window run r191; the other 17 backend services stay on r190, with f57.
   - Compose is 38a2b8d0 and switch drift is [].
