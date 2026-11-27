@@ -13,6 +13,10 @@ A row's `strength`:
   0  evaluated, nothing to show.
 A ticker the scanner could not evaluate that session (too little history, a corporate action under review) has no row.
 
+v2 (Nov 27): the scanners behind the rows changed (a fair value gap is filled only by a close through it, a close
+below a gap-up zone is not support, Fibonacci "near" scales with the swing), so rows recorded as v1 are a different
+definition and are not read.
+
 `RULE_VERSION` names the reduction below. Changing a rule means a new version, written beside the old rows (the table
 is append-only), so a history never mixes two definitions.
 """
@@ -21,7 +25,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime
 
-RULE_VERSION = "strategy-facts-v1"
+RULE_VERSION = "strategy-facts-v2"
 INTERVAL = "1d"
 STORED, RECONSTRUCTED = "STORED", "RECONSTRUCTED"
 # key, label, daily scanner contract

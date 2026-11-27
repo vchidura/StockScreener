@@ -82,7 +82,8 @@ export const NAV_GROUPS: NavGroup[] = [
     label: 'Market',
     icon: Layers,
     items: [
-      { to: '/overview', label: 'All Tickers', icon: Table2 },
+      // Nov 27 (user): named Market Universe (was All Tickers); the address is unchanged.
+      { to: '/overview', label: 'Market Universe', icon: Table2 },
       { to: '/market-conditions', label: 'Market Conditions', icon: Activity },
       { to: '/sector-intelligence', label: 'Sector Intelligence', icon: Layers },
       { to: '/pattern-watch', label: 'Pattern Watch', icon: Radar },
@@ -105,7 +106,7 @@ export const NAV_GROUPS: NavGroup[] = [
     label: 'Strategies',
     icon: Sigma,
     items: [
-      { to: '/strategies/overview', label: 'Overview', icon: Table2 },
+      // Nov 26 (user): no Overview here; All Tickers' Strategies view lists every ticker against the six strategies.
       { to: '/gaps', label: 'Gap & Imbalance', icon: ArrowLeftRight },
       { to: '/ma-crossover', label: 'MA Crossover', icon: TrendingUp },
       { to: '/momentum-pullback', label: 'Momentum Pullback', icon: Activity },

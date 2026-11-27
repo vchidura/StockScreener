@@ -4013,3 +4013,31 @@ export const getAccountSession = async (): Promise<AccountEnvelope> => {
 
 
 export default api
+
+// ---- Strategy pages (Nov 26): one strategy's rows from the API's in-memory strategy reader (no release pin).
+export interface StrategyBoardCoverage {
+  status: string | null; evaluated: number | null; unavailable: number | null
+  not_evaluated: Array<{ ticker: string; status: string | null; reason: string | null; available_bars: number | null; required_bars: number | null }>
+}
+export interface StrategyBoardContext {
+  sector: string | null; kind: string | null; close: number | null; change: number | null; trend: number | null; trend_label: string | null
+  net: number | null; direction: string | null; rank_60: number | null; volatility_state: string | null; relative_volume: number | null
+  live?: boolean | null; session: string | null; relative_spy: number | null
+  lanes?: Record<string, StockResearchCell[]>; run?: Record<string, number>
+}
+export interface StrategyBoardScanner<Row> { interval: string; scan_datetime: string; total_scanned: number; total_signals: number; results: Row[] }
+export type StrategyBoardPage = 'gaps' | 'ma-crossover' | 'momentum-pullback' | 'bearish-bounce' | 'fibonacci'
+export interface StrategyBoard<Scanners = Record<string, StrategyBoardScanner<Record<string, unknown>>>> {
+  contract: string; strategy: StrategyBoardPage; interval: '1d' | '1h'; session: string | null; market_time: string | null
+  generated_at: string | null; status: string | null; snapshot_id: string | null; cohort_id: string | null; members: number
+  staleness_sessions?: number | null
+  scanners: Scanners; coverage: Record<string, StrategyBoardCoverage>; context: Record<string, StrategyBoardContext>
+  sessions: string[]; outcomes: Record<string, Record<string, StockResearchStats>>
+  facts: StockResearchBoard['facts'] | null; live: StockResearchBoard['live'] | null
+}
+
+export async function getStrategyBoard<Scanners>(strategy: StrategyBoardPage, interval: '1d' | '1h' = '1d'): Promise<StrategyBoard<Scanners>> {
+  const response = await api.get('/strategies/board', { params: tickerParams({ strategy, ...(interval === '1h' ? { interval } : {}) }) })
+    .catch(error => { throw storedReadError(error) })
+  return response.data
+}

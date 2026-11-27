@@ -463,6 +463,8 @@ class Universe:
             "contract": BOARD_CONTRACT, "session": self.session, "sessions": calendar["dates"][-BOARD_SESSIONS:],
             "cohort_id": self.publication.get("cohort_id"), "strategies": [{"key": key, "label": label} for key, label, _contract in STRATEGIES],
             "rows": rows, "unavailable": self.unavailable,
+            # Strategy pages (Nov 26): what followed each strategy's setups across the universe.
+            "outcomes": self.pooled,
             "facts": {"available": self.facts["latest"] is not None, "latest": None if self.facts["latest"] is None else str(self.facts["latest"]),
                       "reconstructed": bool(self.facts["reconstructed"]), "rule_version": RULE_VERSION, "reason": self.facts.get("reason")},
             "provider_fetch_performed": False,

@@ -327,7 +327,7 @@ function TickersOverview() {
     { key: 'atr_pct', label: 'ATR%', group: 'setup' },
     { key: 'historical_volatility_pct', label: 'Hist. volatility', group: 'setup' },
     { key: 'range_position_pct', label: 'Range position', group: 'setup' },
-    { key: 'price_vs_vwap', label: 'vs VWAP', group: 'setup' },
+    { key: 'price_vs_vwap', label: 'vs 20-bar VWAP', group: 'setup' },
     { key: 'golden_cross', label: '50/200 state', group: 'setup' },
     { key: 'sma_20', label: 'MA 20', group: 'daily_ma' },
     { key: 'sma_50', label: 'MA 50', group: 'daily_ma' },
@@ -350,7 +350,7 @@ function TickersOverview() {
 
   usePublishPageContext({
     eyebrow: realtimeOnly ? 'Market · selected realtime cohort' : 'Market · full universe',
-    title: 'All Tickers',
+    title: 'Market Universe',
     detail: realtimeOnly
       ? live.asOf
         ? 'Price and volume from today\'s latest window. Moving averages, momentum and setups from the last close.'

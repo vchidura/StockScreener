@@ -8,6 +8,7 @@ import { useSessionDate } from '../layout/sessionDate'
 import { formatCompact, formatPercent, formatPoints, formatPrice, formatSession, formatShare, isNumber, polarity, scaleEnd } from './marketBoardModel'
 import { Diverging, Section, Segmented } from './MarketConditionsPage'
 import { LaneStrip } from './StockResearchPage'
+import { useTypedFilter } from './typedFilter'
 import './OptionsFlowPage.css'
 import './OptionsOverviewPage.css'
 import './MarketConditionsPage.css'
@@ -196,7 +197,9 @@ function AllTickersBoard() {
   const view = (VIEWS.find(item => item.value === params.get('view'))?.value ?? 'overview') as View
   const kind = params.get('kind') === 'etfs' ? 'etfs' : params.get('kind') === 'all' ? 'all' : 'stocks'
   const sector = params.get('sector') ?? ''
-  const search = (params.get('q') ?? '').toUpperCase()
+  // Typed text is not written to the URL: the shell remounts the page on every query change (see typedFilter).
+  const [typed, setTyped] = useTypedFilter('all-tickers', params.get('q') ?? '')
+  const search = typed.toUpperCase()
   const grouped = params.get('group') === '1'
   const active = new Set((params.get('chips') ?? '').split(',').filter(key => CHIPS.some(chip => chip.key === key)))
   const toggle = (key: string) => { const next = new Set(active); if (next.has(key)) next.delete(key); else next.add(key); setParam('chips', [...next].join(',')) }
@@ -206,7 +209,7 @@ function AllTickersBoard() {
 
   usePublishPageContext({
     eyebrow: 'Market · every tracked ticker',
-    title: 'All Tickers',
+    title: 'Market Universe',
     detail: 'Scan and compare every tracked ticker: today’s move, trend, momentum, volatility, strength against SPY, QQQ and the sector ETF, and which strategies are active.',
     status: board?.live
       ? [{ label: 'Prices', value: board.live.as_of ? `${new Date(board.live.as_of).toLocaleString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' })} ET` : formatSession(board.live.session) }, { label: 'Daily results', value: board.session ? formatSession(board.session) : '—' }]
@@ -317,13 +320,13 @@ function AllTickersBoard() {
 
   return (
     <div className="options-flow-page ov-page mb-page sr-page at-page">
-      <section className="ov-command" aria-label="All Tickers controls">
+      <section className="ov-command" aria-label="Market Universe controls">
         <Segmented label="View" value={view} onChange={value => setParamsTo({ view: value === 'overview' ? '' : value, ...(columns[value].some(column => column.key === sortKey) ? {} : { sort: '' }) })} options={VIEWS.map(item => ({ ...item }))} />
         <Segmented label="Show" value={kind} onChange={value => setParam('kind', value === 'stocks' ? '' : value)} options={[{ value: 'stocks', label: 'Stocks' }, { value: 'etfs', label: 'ETFs' }, { value: 'all', label: 'All' }]} />
         <label className="ov-control ov-control--select"><span>Sector</span>
           <select aria-label="Sector" value={sector} onChange={event => setParam('sector', event.target.value)}><option value="">All sectors</option>{sectors.map(name => <option key={name} value={name}>{sectorName(name)}</option>)}</select></label>
         <label className="ov-control ov-control--select sr-pick"><span>Ticker</span>
-          <input aria-label="Filter by ticker" placeholder="Filter" value={params.get('q') ?? ''} spellCheck={false} autoComplete="off" onChange={event => setParam('q', event.target.value.trim().toUpperCase())} /></label>
+          <input aria-label="Filter by ticker" placeholder="Filter" value={typed} spellCheck={false} autoComplete="off" onChange={event => setTyped(event.target.value.trim().toUpperCase())} /></label>
         <label className="ov-control ov-control--select"><span>Ideas</span>
           <select aria-label="Ready-made filter combinations" value={idea?.key ?? ''} title={idea?.title} onChange={event => setParam('chips', IDEAS.find(item => item.key === event.target.value)?.chips.join(',') ?? '')}>
             <option value="">{active.size && !idea ? 'Custom filters' : 'None'}</option>{IDEAS.map(item => <option key={item.key} value={item.key} title={item.title}>{item.label}</option>)}</select></label>
@@ -364,7 +367,7 @@ function AllTickersBoard() {
             {active.size === 0 ? <span>None on · {pool.length} {noun} listed</span>
               : [...active].map(key => { const chip = CHIPS.find(item => item.key === key)!; return <button key={key} type="button" className="is-on" title={`${chip.title}. Select to switch it off.`} aria-pressed onClick={() => toggle(key)}>{chip.label} ×</button> })}
             {idea && <span>{idea.label}</span>}
-            {(active.size > 0 || sector || search) && <button type="button" className="ov-link" onClick={() => setParams(current => { const next = new URLSearchParams(current); ['chips', 'sector', 'q'].forEach(name => next.delete(name)); return next }, { replace: true })}>Clear filters</button>}
+            {(active.size > 0 || sector || search) && <button type="button" className="ov-link" onClick={() => { setTyped(''); setParams(current => { const next = new URLSearchParams(current); ['chips', 'sector', 'q'].forEach(name => next.delete(name)); return next }, { replace: true }) }}>Clear filters</button>}
           </div>
         ) : <div className="at-chips__body" id="at-filter-groups">
         {chipGroups.map(group => (
@@ -376,7 +379,7 @@ function AllTickersBoard() {
         ))}
         <div className="at-chips__foot">
           <button type="button" className="ov-link" onClick={() => setParam('more', moreFilters ? '' : '1')} disabled={moreFilters && params.get('more') !== '1'}>{moreFilters ? 'Fewer filters' : `More filters (${CHIPS.length - CHIPS.filter(chip => ['Today', 'Trend', 'Strategies'].includes(chip.group)).length})`}</button>
-          {(active.size > 0 || sector || search) && <button type="button" className="ov-link" onClick={() => setParams(current => { const next = new URLSearchParams(current); ['chips', 'sector', 'q'].forEach(name => next.delete(name)); return next }, { replace: true })}>Clear filters</button>}
+          {(active.size > 0 || sector || search) && <button type="button" className="ov-link" onClick={() => { setTyped(''); setParams(current => { const next = new URLSearchParams(current); ['chips', 'sector', 'q'].forEach(name => next.delete(name)); return next }, { replace: true }) }}>Clear filters</button>}
           {idea && <span>{idea.label}: {idea.title.toLowerCase()}.</span>}
         </div>
         </div>}

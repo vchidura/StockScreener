@@ -6,6 +6,7 @@ import logging
 import threading
 import time as _time
 from equity.gap_detection import _gap_candidate_mask, identify_gap_up, identify_gap_down, _gap_lifecycle
+from equity.plan_switches import setup_rsi_method
 
 logger = logging.getLogger("stock-screener-api")
 
@@ -386,6 +387,8 @@ def _classify_gap(
         formation_volume = float(df.iloc[gap_index]["volume"])
         if average_volume > 0:
             relative_volume = round(formation_volume / average_volume, 2)
+            if relative_volume >= 2.0:
+                reason_codes.append("CLIMACTIC_FORMATION_VOLUME")
             if relative_volume >= 1.5:
                 reason_codes.append("ELEVATED_FORMATION_VOLUME")
             elif relative_volume < 0.8:
@@ -415,11 +418,13 @@ def _classify_gap(
     if extension_atr >= 2.0:
         reason_codes.append("EXTENDED_FROM_20_BAR_MEAN")
 
+    # Nov 27: an exhaustion gap comes late in an extended move on climactic volume (2x the 20-bar average or
+    # more). The rule used to ask for LIGHT volume (under 0.8x), the opposite of the textbook description.
     if (
         trend_aligned
         and extension_atr >= 2.0
         and relative_volume is not None
-        and relative_volume < 0.8
+        and relative_volume >= 2.0
     ):
         classification = "EXHAUSTION_WATCH"
         confidence = "MODERATE"
@@ -429,11 +434,14 @@ def _classify_gap(
     elif breaks_range and relative_volume is not None and relative_volume >= 1.5:
         classification = "BREAKAWAY"
         confidence = "MODERATE"
-    elif not breaks_range and formation_trend == "SIDEWAYS":
-        classification = "COMMON"
+    elif breaks_range:
+        # Strategy pages (Nov 26): a range break without elevated volume is still a breakaway, on limited evidence.
+        classification = "BREAKAWAY"
         confidence = "LIMITED"
+        reason_codes.append("VOLUME_NOT_CONFIRMED")
     else:
-        classification = "UNCLASSIFIED"
+        # Inside the prior 20-bar range and not with a trend (sideways or against it): a common gap.
+        classification = "COMMON"
         confidence = "LIMITED"
 
     return {
@@ -457,6 +465,9 @@ def check_gap_status(df: pd.DataFrame, gap_ups: List[Dict], gap_downs: List[Dict
     last_close = float(df.iloc[-1]["close"])
     low_arr = df["low"].values
     high_arr = df["high"].values
+    # Nov 27 (user): a zone is crossed ("Filled") only once a bar CLOSES beyond its far edge, as for fair value
+    # gaps. A wick through the zone that closes back does not cross it (it used to).
+    close_arr = df["close"].values
     signals = []
     seen = set()  # deduplicate by (gap_type, gap_date)
 
@@ -488,8 +499,8 @@ def check_gap_status(df: pd.DataFrame, gap_ups: List[Dict], gap_downs: List[Dict
         if not gap["range_gap_survived"]:
             continue
 
-        # Check if gap is still unfilled (price hasn't gone below gap_high)
-        gap_filled = low_arr[gi:].min() <= gap_high
+        # Crossed: a close below the zone's bottom (the previous high)
+        gap_filled = close_arr[gi:].min() < gap_high
 
         if not gap_filled:
             # Price sitting inside an unfilled gap-up zone
@@ -507,7 +518,7 @@ def check_gap_status(df: pd.DataFrame, gap_ups: List[Dict], gap_downs: List[Dict
                         "gap_index": gi,
                         "gap_direction": "UP",
                     })
-            elif abs(last_close - gap_low) / gap_low <= entry_threshold:
+            elif last_close >= gap_low and abs(last_close - gap_low) / gap_low <= entry_threshold:
                 key = ("At Support (Unfilled Gap Up)", gap["date"])
                 if key not in seen:
                     seen.add(key)
@@ -537,7 +548,7 @@ def check_gap_status(df: pd.DataFrame, gap_ups: List[Dict], gap_downs: List[Dict
                         "gap_index": gi,
                         "gap_direction": "UP",
                     })
-            elif abs(last_close - gap_low) / gap_low <= entry_threshold:
+            elif last_close >= gap_low and abs(last_close - gap_low) / gap_low <= entry_threshold:
                 key = ("At Support (Filled Gap Up)", gap["date"])
                 if key not in seen:
                     seen.add(key)
@@ -580,7 +591,8 @@ def check_gap_status(df: pd.DataFrame, gap_ups: List[Dict], gap_downs: List[Dict
         if not gap["range_gap_survived"]:
             continue
 
-        gap_filled = high_arr[gi:].max() >= gap_low_val
+        # Crossed: a close above the zone's top (the previous low)
+        gap_filled = close_arr[gi:].max() > gap_low_val
 
         if not gap_filled:
             if last_close > gap_high_val and last_close < gap_low_val:
@@ -752,6 +764,13 @@ def scan_gap_strategies(
         opening_gap_pct = abs(gap_open - previous_close) / previous_close * 100
 
         is_inside = "In Gap" in s["gap_type"]
+        # Has a later bar traded into the zone at all (a wick is enough)? Only for a gap that left a zone.
+        zone_entered = None
+        if gap_event["range_gap_survived"] and gi is not None and gi + 1 < len(df):
+            if direction == "UP":
+                zone_entered = bool(df["low"].values[gi + 1:].min() < gap_event["gap_low"])
+            else:
+                zone_entered = bool(df["high"].values[gi + 1:].max() > gap_event["gap_high"])
 
         # Determine entry direction for inside-gap signals
         # Scan backward to find the last close that was outside the gap zone
@@ -786,6 +805,7 @@ def scan_gap_strategies(
             "gap_atr_ratio": gap_atr_ratio,
             "gap_date": s["gap_date"].strftime("%Y-%m-%d") if hasattr(s["gap_date"], "strftime") else str(s["gap_date"]),
             "entry_direction": entry_dir,
+            "zone_entered": zone_entered,
             "opening_gap_pct": round(opening_gap_pct, 2),
             "full_gap_pct": s["gap_pct"],
             **lifecycle,
@@ -904,29 +924,34 @@ def scan_fair_value_gaps(ticker: str, df: pd.DataFrame = None, lookback: int = 5
         fvg_high = fvg["fvg_high"]
         midpoint = (fvg_low + fvg_high) / 2
 
-        # Check if mitigated: price entered the FVG zone after formation
+        # Fill state (Nov 27, user): a zone is filled ("Mitigated") only once a later bar CLOSES through its far
+        # edge. A wick into the zone, however deep, is an entry ("Partially Mitigated"), not a fill. Until Nov 27 a
+        # wick reaching the midpoint counted as filled; `midpoint_reached` and `fill_depth_pct` keep that reading.
+        post_closes = c[gi + 1:]
+        zone_height = fvg_high - fvg_low
         if fvg["direction"] == "Bullish":
-            # Mitigated if any subsequent low went into or below the zone
-            post_lows = l[gi + 1:] if gi + 1 < len(l) else np.array([])
-            if len(post_lows) > 0 and post_lows.min() <= fvg_high:
-                # Partially mitigated if only touched top, fully if went through midpoint
-                if post_lows.min() <= midpoint:
-                    status = "Mitigated"
-                else:
-                    status = "Partially Mitigated"
-            else:
-                status = "Unmitigated"
-                bull_unmitigated += 1
+            post_lows = l[gi + 1:]
+            deepest = float(post_lows.min()) if len(post_lows) else None
+            entered = deepest is not None and deepest <= fvg_high
+            closed_through = len(post_closes) > 0 and float(post_closes.min()) < fvg_low
+            depth = (fvg_high - deepest) / zone_height * 100 if entered and zone_height > 0 else 0.0
+            midpoint_reached = entered and deepest <= midpoint
         else:
-            # Mitigated if any subsequent high went into or above the zone
-            post_highs = h[gi + 1:] if gi + 1 < len(h) else np.array([])
-            if len(post_highs) > 0 and post_highs.max() >= fvg_low:
-                if post_highs.max() >= midpoint:
-                    status = "Mitigated"
-                else:
-                    status = "Partially Mitigated"
+            post_highs = h[gi + 1:]
+            deepest = float(post_highs.max()) if len(post_highs) else None
+            entered = deepest is not None and deepest >= fvg_low
+            closed_through = len(post_closes) > 0 and float(post_closes.max()) > fvg_high
+            depth = (deepest - fvg_low) / zone_height * 100 if entered and zone_height > 0 else 0.0
+            midpoint_reached = entered and deepest >= midpoint
+        if closed_through:
+            status = "Mitigated"
+        elif entered:
+            status = "Partially Mitigated"
+        else:
+            status = "Unmitigated"
+            if fvg["direction"] == "Bullish":
+                bull_unmitigated += 1
             else:
-                status = "Unmitigated"
                 bear_unmitigated += 1
 
         # Proximity: how close is last_close to the FVG zone?
@@ -949,6 +974,8 @@ def scan_fair_value_gaps(ticker: str, df: pd.DataFrame = None, lookback: int = 5
             "ticker": ticker,
             "fvg_type": f"{fvg['direction']} FVG",
             "status": status,
+            "midpoint_reached": bool(midpoint_reached),
+            "fill_depth_pct": round(max(0.0, min(100.0, depth)), 1),
             "fvg_low": round(fvg_low, 2),
             "fvg_high": round(fvg_high, 2),
             "fvg_size": round(fvg["fvg_size"], 2),
@@ -1110,6 +1137,14 @@ def scan_moving_average_crossover(ticker: str, df: pd.DataFrame = None, short_pe
                         weekly_signal = "D-Below"
     # 5m/15m/30m: no higher-TF resampling
 
+    # --- Cross quality (Nov 26): how often the pair crossed lately, and whether the spread is opening or closing ---
+    above = (valid > 0).to_numpy()
+    recent = above[-61:]
+    cross_count_60 = int((recent[1:] != recent[:-1]).sum())
+    spread_series = (valid / long_ma.loc[valid.index] * 100)
+    spread_change_5 = round(float(spread_series.iloc[-1] - spread_series.iloc[-6]), 2) if len(spread_series) >= 6 else None
+    price_vs_sma200_pct = None
+
     # --- Important markers ---
     markers = []
 
@@ -1127,18 +1162,24 @@ def scan_moving_average_crossover(ticker: str, df: pd.DataFrame = None, short_pe
                 if (valid_gd.iloc[j - 1] > 0) != (valid_gd.iloc[j] > 0):
                     gd_days = len(valid_gd) - 1 - j
                     break
-            if gd_days is not None and gd_days <= 10:
+            # Nov 27: 20 bars, as the ticker page's golden-cross read (`equity.technicals.detect_golden_cross`); was 10
+            if gd_days is not None and gd_days <= 20:
                 markers.append("Golden Cross" if gd_above else "Death Cross")
             elif gd_above:
+                markers.append("50 SMA above 200 SMA")
+            else:
+                markers.append("50 SMA below 200 SMA")
+
+            # Price vs 200 SMA (Nov 26: "Above/Below 200 SMA" used to report the 50/200 state above)
+            last_sma200 = float(sma200.iloc[-1])
+            pct_from_200 = (last_close - last_sma200) / last_sma200 * 100
+            price_vs_sma200_pct = round(pct_from_200, 2)
+            if abs(pct_from_200) <= 2:
+                markers.append("Near 200 SMA")
+            elif pct_from_200 > 0:
                 markers.append("Above 200 SMA")
             else:
                 markers.append("Below 200 SMA")
-
-            # Price vs 200 SMA
-            last_sma200 = float(sma200.iloc[-1])
-            pct_from_200 = (last_close - last_sma200) / last_sma200 * 100
-            if abs(pct_from_200) <= 2:
-                markers.append("Near 200 SMA")
 
             # Price vs 50 SMA
             last_sma50 = float(sma50.iloc[-1])
@@ -1190,6 +1231,9 @@ def scan_moving_average_crossover(ticker: str, df: pd.DataFrame = None, short_pe
         "weekly_spread_pct": weekly_spread_pct,
         "weekly_signal": weekly_signal,
         "markers": markers,
+        "cross_count_60": cross_count_60,
+        "spread_change_5": spread_change_5,
+        "price_vs_sma200_pct": price_vs_sma200_pct,
         "date": df.index[-1].strftime("%Y-%m-%d") if hasattr(df.index[-1], "strftime") else str(df.index[-1]),
     }
 
@@ -1354,8 +1398,16 @@ def scan_momentum_pullback(ticker: str, df: pd.DataFrame = None, interval: str =
 
     # ── RSI (14-period) ──
     delta = close.diff()
-    gain = delta.where(delta > 0, 0.0).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0.0)).rolling(window=14).mean()
+    # Nov 27: the RSI gate follows the setup RSI switch (REALTIME_V2_SETUP_RSI), so the scanner, the ticker page and
+    # the setup votes use one RSI. Unset = a simple 14-bar average, as before; WILDER = Wilder's RSI(14), the
+    # standard one. Turning it on changes which stocks pass the gate, so it is a switch and not a new default.
+    rsi_method = setup_rsi_method()
+    if rsi_method == "WILDER":
+        gain = delta.where(delta > 0, 0.0).ewm(alpha=1/14, adjust=False).mean()
+        loss = (-delta.where(delta < 0, 0.0)).ewm(alpha=1/14, adjust=False).mean()
+    else:
+        gain = delta.where(delta > 0, 0.0).rolling(window=14).mean()
+        loss = (-delta.where(delta < 0, 0.0)).rolling(window=14).mean()
     rs = gain / loss
     rsi_series = 100 - (100 / (1 + rs))
     rsi_val = float(rsi_series.iloc[-1])
@@ -1367,6 +1419,8 @@ def scan_momentum_pullback(ticker: str, df: pd.DataFrame = None, interval: str =
     # ── Entry Quality Score ──
     # Stochastics depth: lower %K = deeper pullback = better (0-30 range ideal)
     stoch_score = max(0, min(100, (40 - stoch_k) / 40 * 100)) * 0.30
+    # Nov 26 (quality score): full marks at %K <= 20; 0 is a depth no pullback reaches, so A grades cannot occur
+    quality_stoch = max(0, min(100, (40 - stoch_k) / 20 * 100)) * 0.30
 
     # EMA 21 proximity: closer = better
     ema21_pct = dist_to_ema21 / ema21_val * 100 if ema21_val > 0 else 100
@@ -1377,6 +1431,9 @@ def scan_momentum_pullback(ticker: str, df: pd.DataFrame = None, interval: str =
 
     # Relative volume
     vol_score = min(100, rel_volume * 50) * 0.15
+    # Nov 26 (quality score): a counter-trend move on light volume scores best (full at <= 0.7x, none at
+    # >= 1.5x); `vol_score` above rewards heavy volume against the trend
+    quality_vol = max(0, min(100, (1.5 - rel_volume) / 0.8 * 100)) * 0.15
 
     # ADX sweet spot (30-40 is ideal)
     adx_diff = abs(adx_val - 35)
@@ -1384,6 +1441,13 @@ def scan_momentum_pullback(ticker: str, df: pd.DataFrame = None, interval: str =
 
     total_score = stoch_score + proximity_score + stack_score + vol_score + adx_score
     total_score = round(total_score, 1)
+
+    # `score` and `grade` stay as they were: the ticker page's setup bias and entries and the Options setup binding
+    # read them. The strategy pages show `quality_score` / `quality_grade`, the same five parts with the two
+    # corrections above; moving the readers over waits for a replay on real sessions.
+    quality_score = round(quality_stoch + proximity_score + stack_score + quality_vol + adx_score, 1)
+    quality_grade = ("A+" if quality_score >= 90 else "A" if quality_score >= 80 else "B+" if quality_score >= 70
+                     else "B" if quality_score >= 60 else "C")
 
     if total_score >= 90:
         grade = "A+"
@@ -1406,6 +1470,15 @@ def scan_momentum_pullback(ticker: str, df: pd.DataFrame = None, interval: str =
         "daily_stack": daily_stack,
         "stack_count": stack_count,
         "weekly_stack": weekly_stack,
+        "quality_score": quality_score,
+        "quality_grade": quality_grade,
+        "score_parts": {"stochastic": round(quality_stoch, 1), "ema21": round(proximity_score, 1),
+                        "stack": round(stack_score, 1), "volume": round(quality_vol, 1), "adx": round(adx_score, 1)},
+        "plus_di": round(float(plus_di.iloc[-1]), 2),
+        "minus_di": round(float(minus_di.iloc[-1]), 2),
+        "side_of_ema21": "above" if last_close >= ema21_val else "below",
+        "turned": bool(stoch_k > stoch_d and last_close > float(high.iloc[-2])),
+        "rsi_method": "WILDER" if rsi_method == "WILDER" else "SIMPLE",
         "above_sma200": above_sma200,
         "sma200": round(sma200_val, 2) if sma200_val is not None else None,
         # Pullback Zone
@@ -1586,8 +1659,16 @@ def scan_bearish_bounce(ticker: str, df: pd.DataFrame = None, interval: str = "1
 
     # ── RSI (14-period) ──
     delta = close.diff()
-    gain = delta.where(delta > 0, 0.0).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0.0)).rolling(window=14).mean()
+    # Nov 27: the RSI gate follows the setup RSI switch (REALTIME_V2_SETUP_RSI), so the scanner, the ticker page and
+    # the setup votes use one RSI. Unset = a simple 14-bar average, as before; WILDER = Wilder's RSI(14), the
+    # standard one. Turning it on changes which stocks pass the gate, so it is a switch and not a new default.
+    rsi_method = setup_rsi_method()
+    if rsi_method == "WILDER":
+        gain = delta.where(delta > 0, 0.0).ewm(alpha=1/14, adjust=False).mean()
+        loss = (-delta.where(delta < 0, 0.0)).ewm(alpha=1/14, adjust=False).mean()
+    else:
+        gain = delta.where(delta > 0, 0.0).rolling(window=14).mean()
+        loss = (-delta.where(delta < 0, 0.0)).rolling(window=14).mean()
     rs = gain / loss
     rsi_series = 100 - (100 / (1 + rs))
     rsi_val = float(rsi_series.iloc[-1])
@@ -1599,6 +1680,8 @@ def scan_bearish_bounce(ticker: str, df: pd.DataFrame = None, interval: str = "1
     # ── Entry Quality Score (bearish mirror) ──
     # Stochastics height: higher %K = stronger bounce into resistance = better short
     stoch_score = max(0, min(100, (stoch_k - 60) / 40 * 100)) * 0.30
+    # Nov 26 (quality score): full marks at %K >= 80
+    quality_stoch = max(0, min(100, (stoch_k - 60) / 20 * 100)) * 0.30
 
     # EMA 21 proximity: closer = better
     ema21_pct = dist_to_ema21 / ema21_val * 100 if ema21_val > 0 else 100
@@ -1609,6 +1692,9 @@ def scan_bearish_bounce(ticker: str, df: pd.DataFrame = None, interval: str = "1
 
     # Relative volume
     vol_score = min(100, rel_volume * 50) * 0.15
+    # Nov 26 (quality score): a counter-trend move on light volume scores best (full at <= 0.7x, none at
+    # >= 1.5x); `vol_score` above rewards heavy volume against the trend
+    quality_vol = max(0, min(100, (1.5 - rel_volume) / 0.8 * 100)) * 0.15
 
     # ADX sweet spot (30-40 is ideal)
     adx_diff = abs(adx_val - 35)
@@ -1616,6 +1702,13 @@ def scan_bearish_bounce(ticker: str, df: pd.DataFrame = None, interval: str = "1
 
     total_score = stoch_score + proximity_score + stack_score + vol_score + adx_score
     total_score = round(total_score, 1)
+
+    # `score` and `grade` stay as they were: the ticker page's setup bias and entries and the Options setup binding
+    # read them. The strategy pages show `quality_score` / `quality_grade`, the same five parts with the two
+    # corrections above; moving the readers over waits for a replay on real sessions.
+    quality_score = round(quality_stoch + proximity_score + stack_score + quality_vol + adx_score, 1)
+    quality_grade = ("A+" if quality_score >= 90 else "A" if quality_score >= 80 else "B+" if quality_score >= 70
+                     else "B" if quality_score >= 60 else "C")
 
     if total_score >= 90:
         grade = "A+"
@@ -1638,6 +1731,15 @@ def scan_bearish_bounce(ticker: str, df: pd.DataFrame = None, interval: str = "1
         "daily_stack": daily_stack,
         "stack_count": stack_count,
         "weekly_stack": weekly_stack,
+        "quality_score": quality_score,
+        "quality_grade": quality_grade,
+        "score_parts": {"stochastic": round(quality_stoch, 1), "ema21": round(proximity_score, 1),
+                        "stack": round(stack_score, 1), "volume": round(quality_vol, 1), "adx": round(adx_score, 1)},
+        "plus_di": round(float(plus_di.iloc[-1]), 2),
+        "minus_di": round(float(minus_di.iloc[-1]), 2),
+        "side_of_ema21": "above" if last_close >= ema21_val else "below",
+        "turned": bool(stoch_k < stoch_d and last_close < float(low.iloc[-2])),
+        "rsi_method": "WILDER" if rsi_method == "WILDER" else "SIMPLE",
         "below_sma200": below_sma200,
         "sma200": round(sma200_val, 2) if sma200_val is not None else None,
         # Bounce Zone
@@ -2196,8 +2298,12 @@ def scan_fibonacci(ticker: str, df: pd.DataFrame = None,
         retracement_pct = round((last_close - swing_low) / swing_range * 100, 2)
 
     # Determine signal
+    # Nov 26: within 1.5% of the level AND within 3% of the swing's range. 1.5% alone covered most of a small swing
+    # (on a 10% swing the levels are 1.2-1.7% apart), so nearly every close was "near" something.
     proximity_threshold = 1.5
-    if abs(distance_pct) <= proximity_threshold:
+    signal_level, signal_level_price, signal_distance_pct = nearest_level_name, nearest_level_price, distance_pct
+    near_band = min(nearest_level_price * proximity_threshold / 100, swing_range * 0.03)
+    if abs(last_close - nearest_level_price) <= near_band:
         signal = f"Near Fib {nearest_level_name}"
     elif trend_direction == "uptrend_retracement" and last_close < fib_levels[-1]:
         signal = "Below All Levels"
@@ -2348,6 +2454,10 @@ def scan_fibonacci(ticker: str, df: pd.DataFrame = None,
         "nearest_level": nearest_level_name,
         "nearest_level_price": nearest_level_price,
         "distance_pct": distance_pct,
+        "signal_level": signal_level,
+        "signal_level_price": signal_level_price,
+        "signal_distance_pct": signal_distance_pct,
+        "near_band_pct": round(near_band / last_close * 100, 2) if last_close > 0 else None,
         "zone": zone,
         "support_fibs": support_fibs,
         "resistance_fibs": resistance_fibs,

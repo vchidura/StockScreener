@@ -73,7 +73,8 @@ def test_breakaway_gap_exposes_formation_context() -> None:
 
 def test_trend_aligned_gap_is_continuation_not_breakaway() -> None:
     frame = _rising_frame(30)
-    frame.iloc[-1] = [104.0, 105.0, 103.5, 104.5, 2_000_000]
+    # ordinary volume: at 2x or more an extended, trend-aligned gap is an exhaustion watch (Nov 27)
+    frame.iloc[-1] = [104.0, 105.0, 103.5, 104.5, 1_200_000]
 
     result = scan_gap_strategies("RUN", frame)[0]
 
@@ -81,15 +82,22 @@ def test_trend_aligned_gap_is_continuation_not_breakaway() -> None:
     assert "FORMATION_TREND_BULLISH" in result["classification_reason_codes"]
 
 
-def test_extended_light_volume_gap_is_exhaustion_watch() -> None:
+def test_extended_climactic_volume_gap_is_exhaustion_watch() -> None:
+    """Nov 27: an exhaustion gap is an extended, trend-aligned gap on climactic volume (2x the 20-bar average or
+    more). The rule used to ask for light volume, the opposite of the textbook description."""
     frame = _rising_frame(30)
-    frame.iloc[-1] = [104.0, 105.0, 103.5, 104.5, 500_000]
+    frame.iloc[-1] = [104.0, 105.0, 103.5, 104.5, 2_500_000]
 
     result = scan_gap_strategies("TIRE", frame)[0]
 
     assert result["gap_classification"] == "EXHAUSTION_WATCH"
     assert "EXTENDED_FROM_20_BAR_MEAN" in result["classification_reason_codes"]
-    assert "LIGHT_FORMATION_VOLUME" in result["classification_reason_codes"]
+    assert "CLIMACTIC_FORMATION_VOLUME" in result["classification_reason_codes"]
+
+    frame.iloc[-1] = [104.0, 105.0, 103.5, 104.5, 500_000]
+    quiet = scan_gap_strategies("TIRE", frame)[0]
+    assert quiet["gap_classification"] == "CONTINUATION"
+    assert "LIGHT_FORMATION_VOLUME" in quiet["classification_reason_codes"]
 
 
 def test_sideways_gap_inside_prior_range_is_common() -> None:

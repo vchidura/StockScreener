@@ -607,7 +607,8 @@ test('navigation clears incompatible ticker and summary pins without dropping th
     assert.equal(path('/overview', '/dashboard'), '/overview?cohort_id=exact-cohort')
     assert.equal(path('/gaps', '/dashboard'), '/gaps?cohort_id=exact-cohort')
     assert.equal(path('/dashboard', '/gaps'), '/dashboard?cohort_id=exact-cohort')
-    assert.equal(path('/fibonacci', '/gaps'), '/fibonacci?cohort_id=exact-cohort&snapshot_id=selected-release')
+    // Nov 27: the strategy pages read the latest evaluation from /api/strategies/board and take no release pin
+    assert.equal(path('/fibonacci', '/gaps'), '/fibonacci?cohort_id=exact-cohort')
     assert.equal(path('/overview', '/ticker/AAPL', 'selected-release', 'wrong-cohort'),
       '/overview?cohort_id=wrong-cohort')
     assert.match(read('layout/AppShell.tsx'),
@@ -624,7 +625,7 @@ test('ticker page ignores a stale release pin and loads the current view', () =>
   assert.match(source, /const internalWorkspace = isTickerWorkspaceQuery\(name\) \|\| name === 'all-tickers'/)
   assert.match(source, /const pin = internalWorkspace \|\| \(earlierSession && !requireIdentity\) \? undefined : params\.get\('snapshot_id'\) \?\? undefined/)
   assert.match(source, /!internalWorkspace && !earlierSession && params\.has\('snapshot_id'\) && !pin/)
-  assert.match(source, /!isTickerPath\(path\)\) params\.set\('snapshot_id', snapshotId\)/)
+  assert.match(source, /!isTickerPath\(path\) && !isStrategyBoardPath\(path\)\) params\.set\('snapshot_id', snapshotId\)/)
 })
 
 const publication = {

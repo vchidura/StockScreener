@@ -113,7 +113,7 @@ function SessionStepper({ interval }: { interval: string }) {
       <span className="tm-session__pick">
         <select className="tm-session__value"
           aria-label={isTicker ? 'Ticker session date' : isPattern ? 'Pattern Watch session date'
-            : isAllTickers ? 'All Tickers session date' : isStrategy ? 'Strategy session date' : 'Session date'}
+            : isAllTickers ? 'Market Universe session date' : isStrategy ? 'Strategy session date' : 'Session date'}
           title={isLatest ? `Latest ${interval} session (${date || 'loading'})` : `${date}: a past session`}
           value={date} disabled={!sessions.length} onChange={event => choose(event.target.value)}>
           {date && !sessions.includes(date) && <option value={date}>{sessionLabel(date)} (unavailable)</option>}

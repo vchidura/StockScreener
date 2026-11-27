@@ -50,6 +50,7 @@ function compile(file) {
     if (specifier === './marketBoardModel') return compile('pages/marketBoardModel.ts')
     if (specifier === './MarketConditionsPage') return compile('pages/MarketConditionsPage.tsx')
     if (specifier === './StockResearchPage') return compile('pages/StockResearchPage.tsx')
+    if (specifier === './typedFilter') return compile('pages/typedFilter.ts')
     return Object.hasOwn(stubs, specifier) ? stubs[specifier] : require(specifier)
   }
   module._compile(ts.transpileModule(readFileSync(filename, 'utf8'), {
@@ -161,7 +162,7 @@ test('Dashboard (new) before the first window: empty runs and unavailable option
 test('Stocks Research draws one stock and the board from a backend-built read', () => {
   const html = render(StockResearch, { 'stock-research-board': research.board, 'stock-research': research.stock }, 'ticker=JPM&bench=QQQ')
   for (const text of ['Stock · type to search', 'Measure against', 'price, trend and strategies by session', 'Direction evidence', 'Relative strength · JPM against SPY, QQQ, XLF',
-    'Volatility · JPM', 'Strategies on JPM today', 'What followed each setup', 'Levels around', 'Momentum · JPM', 'Research board', 'How to read this page',
+    'Volatility · JPM', 'Strategies on JPM today', 'What followed each setup', 'Levels around', 'Momentum · JPM', 'How to read this page',
     'Momentum pullback', 'Bearish bounce', 'Fair value gap', 'completed daily sessions', 'strategy states since']) {
     assert.ok(html.includes(text), text)
   }
@@ -183,7 +184,9 @@ test('Stocks Research draws one stock and the board from a backend-built read', 
     'security-identity': { ticker: 'MSFT', security: { company_name: 'Microsoft Corp' }, fundamental_reports: [] } }, 'ticker=JPM')
   assert.ok(!other.includes('Microsoft') && other.includes('<span class="sr-name">JPM</span>'), 'a name read for another ticker is never shown')
   assert.equal((html.match(/<option value="/g) ?? []).length, research.board.rows.length)
-  assert.ok((html.match(/<svg/g) ?? []).length >= 20, 'charts and strips are drawn')
+  assert.ok((html.match(/<svg/g) ?? []).length >= 8, 'charts and strategy strips are drawn')
+  // Nov 27 (user): no table of other stocks on this page; Market Universe compares tickers
+  assert.ok(!html.includes('sr-board') && !html.includes('Research board') && !html.includes('in its sector'))
   assert.match(html, /XLF · sector/)
   assert.doesNotMatch(html, /NaN|undefined|Infinity/)
 })
@@ -199,7 +202,7 @@ test('Stocks Research without strategy history or a trend read says so and keeps
   stock.seasonality = null
   const html = render(StockResearch, { 'stock-research-board': { ...research.board, unavailable: ['GONE'] }, 'stock-research': stock }, 'ticker=JPM')
   for (const text of ['has too little stored history for a trend read', 'no strategy history recorded yet', 'Needs a 200-day average', 'No strategy history is recorded for JPM yet',
-    'No reading', 'No monthly bars are stored for JPM.', 'no stored daily bars: GONE']) {
+    'No reading', 'No monthly bars are stored for JPM.']) {
     assert.ok(html.includes(text), text)
   }
   assert.doesNotMatch(html, /NaN|undefined|Infinity/)
@@ -266,4 +269,203 @@ test('Market Conditions totals trend, volatility and setups from the research bo
   }
   assert.ok(!html.includes('Not in the tracked universe'), 'the index tiles the Market Board already shows are gone')
   assert.ok(render(MarketConditions, { 'market-board': board }).includes('Trend read unavailable'))
+})
+
+// ---- Strategy pages (Nov 26): the five pages on /api/strategies/board. The fixture is the API reader's own answer
+// (tests/fixtures/strategyBoards.json, generated from invented prices through the repo's scanners).
+const strategies = JSON.parse(readFileSync(new URL('./fixtures/strategyBoards.json', import.meta.url), 'utf8')).boards
+const StrategyPages = compile('pages/StrategyPages.tsx')
+const strategyQuery = { 'strategy-board': key => strategies[key[1]] }
+// The market's calendar date as the pages see it: a later day than every fixture's evaluation unless a test says otherwise.
+globalThis.__marketToday = '2026-12-01'
+const tickerRows = html => (html.match(/class="at-ticker"/g) ?? []).length
+
+test('Gap & Imbalance lists opening gaps and fair value gaps as one kind of zone, open and near price first', () => {
+  const board = strategies.gaps
+  const html = render(StrategyPages.GapImbalancePage, strategyQuery)
+  for (const text of ['Where price is', 'All in play', 'New last session', 'At a zone', 'Inside a zone', 'Spent and far', 'Back to prior close', 'st-zone', 'How Gap &amp; Imbalance is computed',
+    'Opening gaps: ', 'Fair value gaps: ', 'not evaluated: ', 'short history (90 of 210 bars)', 'What followed these setups', 'href="/stocks/research?ticker=']) {
+    assert.ok(html.includes(text), text)
+  }
+  assert.ok(!html.includes('snapshot_id') && !html.includes('cohort_id'), 'no release pin in any link')
+  const open = board.scanners.fvg.results.filter(row => row.status !== 'Mitigated' && row.proximity !== 'Away').length
+  const shown = tickerRows(html)
+  assert.ok(shown >= open && shown < board.scanners.fvg.results.length, 'filled and far zones are held back by default')
+  const every = render(StrategyPages.GapImbalancePage, strategyQuery, 'all=1')
+  assert.equal(tickerRows(every), board.scanners.gaps.results.length + board.scanners.fvg.results.length)
+  assert.equal(tickerRows(render(StrategyPages.GapImbalancePage, strategyQuery, 'all=1&kind=gap')), board.scanners.gaps.results.length)
+  assert.equal(tickerRows(render(StrategyPages.GapImbalancePage, strategyQuery, 'all=1&q=ZZZZ')), 0)
+  for (const page of [html, every]) assert.doesNotMatch(page, /NaN|undefined|Infinity/)
+})
+
+test('MA Crossover opens on fresh crosses and reports each cross with its quality', () => {
+  const rows = strategies['ma-crossover'].scanners.ma.results
+  const fresh = rows.filter(row => /Crossover|Recent/.test(row.signal))
+  const html = render(StrategyPages.MaCrossoverPage, strategyQuery)
+  assert.equal(tickerRows(html), fresh.length)
+  const all = render(StrategyPages.MaCrossoverPage, strategyQuery, 'show=all')
+  assert.equal(tickerRows(all), rows.length)
+  for (const text of ['Since the cross', 'Crosses in 60', 'Price vs 200', '50 / 200', 'Weekly', 'How MA Crossover is computed', `${fresh.length} fresh cross`]) assert.ok(all.includes(text), text)
+  assert.ok(!all.includes('crosss'))
+  assert.equal(tickerRows(render(StrategyPages.MaCrossoverPage, strategyQuery, 'show=all&side=bull')), rows.filter(row => /Bullish|Above MA/.test(row.signal)).length)
+  assert.doesNotMatch(all, /NaN|undefined|Infinity/)
+})
+
+test('Momentum Pullback and Bearish Bounce share one page: gates, a five-part score and the turn', () => {
+  const empty = render(StrategyPages.MomentumPullbackPage, strategyQuery)
+  assert.ok(empty.includes('No momentum pullback setup passes these filters.') && empty.includes('0 tickers') && empty.includes('How Momentum Pullback is computed'))
+  const row = { ticker: 'JPM', last_close: 100, grade: 'B+', score: 74.5, interval: '1d', daily_stack: true, stack_count: 4, weekly_stack: true, below_sma200: true, sma200: 120,
+    score_parts: { stochastic: 22.5, ema21: 20, stack: 20, volume: 7, adx: 5 }, plus_di: 24, minus_di: 21, side_of_ema21: 'above', turned: true,
+    stoch_k: 75, stoch_d: 78, adx: 29, atr: 2, ema21: 99, dist_to_ema21_pct: 1.01, rubber_band: true, rel_volume: 1.1, volume: 1000000, avg_volume: 900000, rsi: 61, date: '2026-11-23' }
+  const board = { ...strategies['bearish-bounce'], scanners: { bearish: { ...strategies['bearish-bounce'].scanners.bearish, results: [row, { ...row, ticker: 'XOM', grade: 'C', score: 41, turned: false, score_parts: undefined }] } } }
+  const html = render(StrategyPages.BearishBouncePage, { 'strategy-board': board })
+  for (const text of ['2 tickers', '1 graded A or better'.replace('1', '0'), 'Turned down', 'Not yet', 'st-score', '4/4 EMAs', '&lt;200', 'Stochastic depth: 23 of 30', 'How Bearish Bounce is computed']) assert.ok(html.includes(text), text)
+  assert.equal(tickerRows(html), 2)
+  assert.equal(tickerRows(render(StrategyPages.BearishBouncePage, { 'strategy-board': board }, 'grade=b')), 1)
+  assert.equal(tickerRows(render(StrategyPages.BearishBouncePage, { 'strategy-board': board }, 'turned=1')), 1)
+  assert.doesNotMatch(html, /NaN|undefined|Infinity/)
+})
+
+test('Fibonacci opens on tickers at a level and draws where price is in the swing', () => {
+  const rows = strategies.fibonacci.scanners.fibonacci.results
+  const all = render(StrategyPages.FibonacciPage, strategyQuery, 'show=all')
+  assert.equal(tickerRows(all), rows.length)
+  assert.equal(tickerRows(render(StrategyPages.FibonacciPage, strategyQuery)), rows.filter(row => row.signal.startsWith('Near')).length)
+  for (const text of ['st-fib', '% retraced', 'Nearest level', 'Next support', 'Developing move', 'Swing failing', 'How Fibonacci is computed']) assert.ok(all.includes(text), text)
+  assert.doesNotMatch(all, /NaN|undefined|Infinity/)
+})
+
+test('a strategy page says when the hourly evaluation is missing, and the retired pages redirect', () => {
+  const missing = render(StrategyPages.FibonacciPage, { 'strategy-board': new Error('No retained 1h strategy release for this cohort') }, 'interval=1h')
+  assert.ok(missing.includes('No hourly evaluation is available') && missing.includes('Show the daily evaluation') && missing.includes('How Fibonacci is computed'))
+  const app = readFileSync(path.join(root, 'App.tsx'), 'utf8')
+  assert.equal((app.match(/path="\/strategies\/overview" element=\{<Navigate to="\/overview\?view=strategies" replace \/>\}/g) ?? []).length, 2)
+  assert.equal((app.match(/path="\/strategy-research\/:symbol" element=\{<StrategyTickerRedirect \/>\}/g) ?? []).length, 2)
+  assert.ok(!/StrategyOverviewPage|DailyStrategyTicker\b/.test(app))
+  const navigation = readFileSync(path.join(root, 'layout/navigation.ts'), 'utf8')
+  assert.ok(!navigation.includes("to: '/strategies/overview'") && navigation.includes("to: '/gaps'"))
+})
+
+// ---- Sorting (Nov 27, user: "I see wrong prices to the tickers"). On every strategy page, sorting by any column, in
+// either direction, must only reorder whole rows: the same rows as the unsorted page, each ticker with its own close.
+const tableRows = html => [...html.split('st-outcomes')[0].matchAll(/<tr>(<td.*?)<\/tr>/g)].map(match => {
+  const cells = [...match[1].matchAll(/<td[^>]*>(.*?)<\/td>/g)].map(cell => cell[1])
+  return { ticker: /\/ticker\/([A-Z.]+)"/.exec(cells[0])[1], cells, text: cells.map(cell => cell.replace(/<[^>]+>/g, ' ')).join(' | ') }
+})
+const dollars = text => Number(/\$([\d,]+\.\d\d)/.exec(text)[1].replace(/,/g, ''))
+const setupRow = (ticker, close, extra) => ({ ticker, last_close: close, grade: 'B', score: 62, quality_grade: 'B+', quality_score: 74.5, interval: '1d', daily_stack: true, stack_count: 4,
+  weekly_stack: true, below_sma200: true, above_sma200: true, sma200: 120, score_parts: { stochastic: 22.5, ema21: 20, stack: 20, volume: 7, adx: 5 }, plus_di: 24, minus_di: 21,
+  side_of_ema21: 'above', turned: true, stoch_k: 75, stoch_d: 78, adx: 29, atr: 2, ema21: 99, dist_to_ema21_pct: 1.01, rubber_band: true, rel_volume: 1.1, volume: 1e6, avg_volume: 9e5, rsi: 61, date: '2026-11-23', ...extra })
+const setups = [setupRow('JPM', 100.5, {}), setupRow('XOM', 61.25, { quality_score: 41, quality_grade: 'C', turned: false, stoch_k: 62, adx: 17, rsi: 48, rel_volume: 0.6, dist_to_ema21_pct: 2.4 }),
+  setupRow('AAPL', 233.1, { quality_score: 88, quality_grade: 'A', stoch_k: 81, adx: 35, rsi: 66, rel_volume: 1.6, dist_to_ema21_pct: 0.2, stack_count: 3, weekly_stack: false })]
+const setupBoard = (page, key) => ({ ...strategies[page], scanners: { [key]: { ...strategies[page].scanners[key], results: setups } } })
+const SORTED_PAGES = [
+  { name: 'Gap & Imbalance', page: StrategyPages.GapImbalancePage, queries: strategyQuery, search: 'all=1', closeCell: 4,
+    rows: [...strategies.gaps.scanners.gaps.results, ...strategies.gaps.scanners.fvg.results],
+    columns: ['ticker', 'zone', 'where', 'state', 'close', 'range', 'width', 'size', 'formed', 'class', 'fill', 'trend', 'spy', 'history'] },
+  { name: 'MA Crossover', page: StrategyPages.MaCrossoverPage, queries: strategyQuery, search: 'show=all', closeCell: 8, rows: strategies['ma-crossover'].scanners.ma.results,
+    columns: ['ticker', 'cross', 'since', 'spread', 'higher', 'long', 'p200', 'chop', 'close', 'short', 'longma', 'trend', 'spy', 'history'] },
+  { name: 'Momentum Pullback', page: StrategyPages.MomentumPullbackPage, queries: { 'strategy-board': setupBoard('momentum-pullback', 'momentum') }, search: '', closeCell: 9, rows: setups,
+    columns: ['ticker', 'score', 'turned', 'gates', 'stoch', 'rsi', 'adx', 'ema', 'volume', 'close', 'trend', 'spy', 'history'] },
+  { name: 'Bearish Bounce', page: StrategyPages.BearishBouncePage, queries: { 'strategy-board': setupBoard('bearish-bounce', 'bearish') }, search: '', closeCell: 9, rows: setups,
+    columns: ['ticker', 'score', 'turned', 'gates', 'stoch', 'rsi', 'adx', 'ema', 'volume', 'close', 'trend', 'spy', 'history'] },
+  { name: 'Fibonacci', page: StrategyPages.FibonacciPage, queries: strategyQuery, search: 'show=all', closeCell: 8, rows: strategies.fibonacci.scanners.fibonacci.results,
+    columns: ['ticker', 'swing', 'where', 'level', 'size', 'support', 'resistance', 'leg', 'close', 'trend', 'spy', 'history'] },
+]
+
+for (const spec of SORTED_PAGES) {
+  test(`sorting ${spec.name} only reorders whole rows, and every ticker keeps its own close`, () => {
+    const closeOf = Object.fromEntries(spec.rows.map(row => [row.ticker, row.last_close]))
+    const base = tableRows(render(spec.page, spec.queries, spec.search))
+    assert.equal(base.length, spec.rows.length)
+    const expected = base.map(row => row.text).sort()
+    for (const row of base) assert.equal(dollars(row.cells[spec.closeCell]), Number(closeOf[row.ticker].toFixed(2)), `${row.ticker} close`)
+    for (const column of spec.columns) {
+      for (const direction of ['asc', 'desc']) {
+        const search = `${spec.search}${spec.search ? '&' : ''}sort=${column}&dir=${direction}`
+        const rows = tableRows(render(spec.page, spec.queries, search))
+        assert.deepEqual(rows.map(row => row.text).sort(), expected, `${search}: the rows are not the unsorted page's rows`)
+        for (const row of rows) assert.equal(dollars(row.cells[spec.closeCell]), Number(closeOf[row.ticker].toFixed(2)), `${search}: ${row.ticker} shows another close`)
+        if (column === 'close' || column === 'ticker') {
+          const values = rows.map(row => (column === 'close' ? dollars(row.cells[spec.closeCell]) : row.ticker))
+          for (let index = 1; index < values.length; index += 1) {
+            assert.ok(direction === 'asc' ? values[index - 1] <= values[index] : values[index - 1] >= values[index], `${search}: row ${index} out of order (${values[index - 1]} then ${values[index]})`)
+          }
+        }
+      }
+    }
+    // the sorted heading is the one asked for
+    const html = render(spec.page, spec.queries, `${spec.search}${spec.search ? '&' : ''}sort=close&dir=asc`)
+    assert.match(html, /aria-sort="ascending"[^>]*><button[^>]*>Close ↑/)
+  })
+}
+
+test('Gap & Imbalance zone width is the range’s top minus its bottom and sorts by that value', () => {
+  for (const direction of ['asc', 'desc']) {
+    const rows = tableRows(render(StrategyPages.GapImbalancePage, strategyQuery, `all=1&sort=width&dir=${direction}`))
+    const widths = rows.map(row => {
+      // the range is written in the gap's direction (low to high for support, high to low for resistance)
+      const ends = [...row.cells[5].matchAll(/\$([\d,]+\.\d\d)/g)].map(match => Number(match[1].replace(/,/g, '')))
+      const [low, high] = [Math.min(...ends), Math.max(...ends)]
+      assert.equal(ends[0] < ends[1], /Support/.test(row.cells[1]), `${row.ticker}: range direction against its side`)
+      const width = dollars(row.cells[6])
+      assert.ok(Math.abs(high - low - width) < 0.011, `${row.ticker}: width ${width} against ${low} – ${high}`)
+      return high - low
+    })
+    for (let index = 1; index < widths.length; index += 1) {
+      assert.ok(direction === 'asc' ? widths[index - 1] <= widths[index] + 0.011 : widths[index - 1] + 0.011 >= widths[index], `${direction}: row ${index} out of order`)
+    }
+  }
+})
+
+test('ticker filter boxes do not write each keystroke to the URL (the shell remounts a page on every query change)', () => {
+  for (const file of ['pages/StrategyPages.tsx', 'pages/AllTickersBoard.tsx']) {
+    const source = readFileSync(path.join(root, file), 'utf8')
+    assert.ok(source.includes('useTypedFilter('), file)
+    assert.doesNotMatch(source, /onChange=\{event => set(Param)?\(\{? ?'?q'?[:,]/, `${file} writes the typed text to the URL`)
+  }
+  const boundary = readFileSync(path.join(root, 'layout/PortalViewBoundary.tsx'), 'utf8')
+  assert.ok(boundary.includes('key={location.pathname.startsWith('), 'the remount this works around is still there')
+  // an old link's q still filters, and the typed value is kept across a remount
+  const { useTypedFilter } = compile('pages/typedFilter.ts')
+  let setter
+  const Probe = ({ fromUrl }) => { const [value, set] = useTypedFilter('probe', fromUrl); setter = set; return React.createElement('i', null, value) }
+  assert.ok(renderToStaticMarkup(React.createElement(Probe, { fromUrl: 'NV' })).includes('NV'))
+  setter('MSFT')
+  assert.ok(renderToStaticMarkup(React.createElement(Probe, { fromUrl: 'NV' })).includes('MSFT'))
+})
+
+test('a gap that traded back into the prior range the same day is an event under New today, not a zone (AMD, Nov 25)', () => {
+  const base = { ticker: 'AMD', last_close: 406.03, current_open: 382.89, current_high: 407.77, current_low: 370.4, trend: 'Neutral-Bearish', entry_direction: null, gap_atr_ratio: 2.06,
+    classification_confidence: 'MODERATE', classification_reason_codes: [], gap_classification: 'CONTINUATION' }
+  const held = { ...base, gap_type: 'At Support (Unfilled Gap Up)', gap_low: 359.57, gap_high: 402.04, gap_date: '2026-05-06', gap_pct: 13.88, gap_direction: 'UP', gap_lifecycle: 'PARTIALLY_FILLED',
+    fill_pct: 72.08, gap_age_sessions: 141, opening_gap_pct: 15.26, range_gap_survived: true }
+  const today = { ...base, gap_type: 'New Gap Down', gap_low: 382.89, gap_high: 413.27, gap_date: '2026-11-25', gap_pct: 3.31, gap_direction: 'DOWN', gap_lifecycle: 'PARTIALLY_FILLED',
+    fill_pct: 81.9, gap_age_sessions: 0, opening_gap_pct: 7.35, gap_atr_ratio: 0.65, range_gap_survived: false }
+  const heldToday = { ...today, ticker: 'NVDA', gap_low: 150, gap_high: 156, last_close: 149, range_gap_survived: true }
+  const board = { ...strategies.gaps, session: '2026-11-25', context: {}, scanners: { gaps: { ...strategies.gaps.scanners.gaps, results: [held, today, heldToday] }, fvg: { ...strategies.gaps.scanners.fvg, results: [] } } }
+  const query = { 'strategy-board': board }
+  // the next day (Nov 27): what formed on Nov 25 is a standing zone; the gap that traded back is still not one
+  const later = render(StrategyPages.GapImbalancePage, query)
+  assert.equal(tickerRows(later), 2, 'the May 6 gap and the gap that held on the last session')
+  assert.ok(later.includes('$156.00 – $150.00') && later.includes('New last session') && !later.includes('$382.89'), 'a gap down is written high to low')
+  assert.equal(tickerRows(render(StrategyPages.GapImbalancePage, query, 'group=at')), 2, 'a zone formed on the last session is placed by where price is')
+  // on the day itself (Nov 25)
+  globalThis.__marketToday = '2026-11-25'
+  try {
+  const all = render(StrategyPages.GapImbalancePage, query)
+  assert.equal(tickerRows(all), 1, 'All in play lists standing zones only: the May 6 gap, not what formed on the latest bar')
+  assert.ok(all.includes('$359.57 – $402.04') && !all.includes('$156.00 – $150.00') && !all.includes('$382.89'), 'a gap up is written low to high')
+  assert.ok(all.includes('Under New today: 1 zone formed on the latest bar; they join the standing zones from the next session. 1 more opened with a gap that traded back the same day and left no zone'))
+  const fresh = render(StrategyPages.GapImbalancePage, query, 'group=new')
+  assert.equal(tickerRows(fresh), 2)
+  for (const text of ['No zone left', 'Opening gap down', 'Opened 7.3% lower', '82% retraced to the prior close', 'Traded back into the prior range', 'Resistance']) assert.ok(fresh.includes(text), text)
+  assert.ok(!fresh.includes('$382.89'), 'the stand-in open-to-prior-close range is not shown as a zone')
+  assert.equal((fresh.match(/class="st-zone"/g) ?? []).length, 1, 'only the gap that held is drawn as a band')
+  assert.equal(tickerRows(render(StrategyPages.GapImbalancePage, query, 'group=new&side=resistance')), 1, 'an event has no side')
+  assert.equal(tickerRows(render(StrategyPages.GapImbalancePage, query, 'group=at')), 1)
+  assert.doesNotMatch(fresh, /NaN|undefined|Infinity/)
+  } finally {
+    globalThis.__marketToday = '2026-12-01'
+  }
 })

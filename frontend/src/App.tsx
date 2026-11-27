@@ -1,18 +1,18 @@
 import { lazy, Suspense } from 'react'
-import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
+import { Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom'
 import AppShell from './layout/AppShell'
 import { PortalViewBoundary } from './layout/PortalViewBoundary'
 import { SessionDateProvider } from './layout/sessionDate'
 import { PortalIdentityGate } from './layout/PortalIdentityGate'
 
 const DashboardNext = lazy(() => import('./pages/DashboardNext'))
-const GapScreener = lazy(() => import('./pages/GapScreener'))
-const MAScreener = lazy(() => import('./pages/MAScreener'))
-const MomentumPullback = lazy(() => import('./pages/MomentumPullback'))
-const BearishBounce = lazy(() => import('./pages/BearishBounce'))
-const FibonacciScreener = lazy(() => import('./pages/FibonacciScreener'))
-const DailyStrategyTicker = lazy(() => import('./pages/DailyStrategyTicker'))
-const StrategyOverviewPage = lazy(() => import('./pages/StrategyOverviewPage'))
+// Nov 26 (user): the five strategy pages share one module and read /api/strategies/board. The Strategies Overview
+// and the per-ticker release dump are retired: All Tickers' Strategies view and Stocks Research show the same.
+const GapScreener = lazy(() => import('./pages/StrategyPages').then(module => ({ default: module.GapImbalancePage })))
+const MAScreener = lazy(() => import('./pages/StrategyPages').then(module => ({ default: module.MaCrossoverPage })))
+const MomentumPullback = lazy(() => import('./pages/StrategyPages').then(module => ({ default: module.MomentumPullbackPage })))
+const BearishBounce = lazy(() => import('./pages/StrategyPages').then(module => ({ default: module.BearishBouncePage })))
+const FibonacciScreener = lazy(() => import('./pages/StrategyPages').then(module => ({ default: module.FibonacciPage })))
 const SectorIntelligence = lazy(() => import('./pages/SectorIntelligence'))
 const MarketConditionsPage = lazy(() => import('./pages/MarketConditionsPage'))
 const StockResearchPage = lazy(() => import('./pages/StockResearchPage'))
@@ -45,6 +45,11 @@ function PersistenceRedirect() {
   return <Navigate to={`/stocks/research${location.search}`} replace />
 }
 
+function StrategyTickerRedirect() {
+  const { symbol = '' } = useParams<{ symbol: string }>()
+  return <Navigate to={`/stocks/research?ticker=${encodeURIComponent(symbol.toUpperCase())}`} replace />
+}
+
 function PortalRoutes({ realtimeOnly }: { realtimeOnly: boolean }) {
   if (realtimeOnly) return (
     <Suspense fallback={<RouteFallback />}>
@@ -61,8 +66,8 @@ function PortalRoutes({ realtimeOnly }: { realtimeOnly: boolean }) {
         <Route path="/momentum-pullback" element={<MomentumPullback />} />
         <Route path="/bearish-bounce" element={<BearishBounce />} />
         <Route path="/fibonacci" element={<FibonacciScreener />} />
-        <Route path="/strategies/overview" element={<StrategyOverviewPage />} />
-        <Route path="/strategy-research/:symbol" element={<DailyStrategyTicker />} />
+        <Route path="/strategies/overview" element={<Navigate to="/overview?view=strategies" replace />} />
+        <Route path="/strategy-research/:symbol" element={<StrategyTickerRedirect />} />
         <Route path="/ticker/:symbol" element={<TickerWorkspace />} />
         <Route path="/ticker/:symbol/:view" element={<TickerWorkspace />} />
         <Route path="/stocks/screener" element={<StockScreenerPage />} />
@@ -95,8 +100,8 @@ function PortalRoutes({ realtimeOnly }: { realtimeOnly: boolean }) {
         <Route path="/momentum-pullback" element={<MomentumPullback />} />
         <Route path="/bearish-bounce" element={<BearishBounce />} />
         <Route path="/fibonacci" element={<FibonacciScreener />} />
-        <Route path="/strategies/overview" element={<StrategyOverviewPage />} />
-        <Route path="/strategy-research/:symbol" element={<DailyStrategyTicker />} />
+        <Route path="/strategies/overview" element={<Navigate to="/overview?view=strategies" replace />} />
+        <Route path="/strategy-research/:symbol" element={<StrategyTickerRedirect />} />
         <Route path="/overview" element={<AllTickers />} />
         <Route path="/overview-next" element={<Navigate to="/overview" replace />} />
         <Route path="/sector-intelligence" element={<SectorIntelligence />} />

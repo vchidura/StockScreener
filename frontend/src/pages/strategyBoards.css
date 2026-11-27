@@ -1,0 +1,55 @@
+/* Strategy pages (Nov 26): the five strategy tables on the frame of All Tickers and Stocks Research. */
+.st-page .ov-command { flex-wrap: wrap; }
+.st-check { display: grid; gap: 4px; }
+.st-check input { width: 16px; height: 16px; margin: 7px 0; accent-color: var(--tm-accent); }
+.st-error { display: flex; align-items: center; gap: 8px; }
+.st-table td { vertical-align: middle; }
+.st-table td small { color: var(--tm-faint); font-size: 9px; font-weight: 600; }
+.st-pair { display: inline-grid; gap: 1px; line-height: 1.25; }
+.st-table td:not(.at-left) .st-pair { justify-items: end; }
+.st-side { font-weight: 800; }
+.st-side--long { color: var(--tm-pos); }
+.st-side--short { color: var(--tm-neg); }
+.st-warn { color: var(--tm-warn); font-weight: 700; }
+.st-where { display: inline-grid; gap: 1px; }
+.st-history { display: inline-flex; align-items: center; gap: 5px; }
+.st-history small { min-width: 16px; text-align: left; }
+
+/* zone strip: the band is the zone, the dot the last close */
+.st-zone, .st-fib { display: block; }
+.st-zone line, .st-fib line { stroke: var(--tm-line-strong); stroke-width: 1; }
+.st-zone--long { fill: var(--tm-pos); opacity: 0.55; }
+.st-zone--short { fill: var(--tm-neg); opacity: 0.55; }
+.st-zone--spent { opacity: 0.2; }
+.st-zone circle { fill: var(--tm-ink); stroke: var(--tm-surface); stroke-width: 2; }
+
+/* retracement bar */
+.st-fib .st-fib__tick { stroke: var(--tm-faint); }
+.st-fib .st-fib__tick--near { stroke: var(--tm-accent); stroke-width: 2.5; }
+.st-fib .st-fib__end { stroke: var(--tm-muted); stroke-width: 1.5; }
+.st-fib circle { stroke: var(--tm-surface); stroke-width: 2; }
+.st-fib--long { fill: var(--tm-pos); }
+.st-fib--short { fill: var(--tm-neg); }
+
+/* score: five parts of one score, one hue in two alternating strengths with a gap between parts */
+.st-score { display: inline-flex; align-items: center; gap: 7px; }
+.st-score svg { display: block; }
+.st-score__track { fill: var(--tm-surface-sunken); }
+.st-score__part--0 { fill: var(--tm-accent); }
+.st-score__part--1 { fill: var(--tm-accent); opacity: 0.6; }
+.st-grade { min-width: 22px; font-weight: 800; }
+.st-grade--a { color: var(--tm-accent); }
+.st-grade--b { color: var(--tm-ink); }
+.st-grade--c { color: var(--tm-faint); }
+.st-gates { display: inline-flex; gap: 8px; white-space: nowrap; }
+.st-gate { color: var(--tm-faint); font-style: normal; font-weight: 600; }
+.st-gate--met { color: var(--tm-ink); }
+
+.st-outcomes thead tr:first-child th[colspan] { text-align: center; border-left: 1px solid var(--tm-line); }
+.st-rules { background: var(--tm-surface); border: 1px solid var(--tm-line); }
+.st-rules > summary { display: flex; align-items: center; gap: 8px; padding: 9px 11px; color: var(--tm-muted); font-size: 11px; font-weight: 800; cursor: pointer; list-style: none; }
+.st-rules > summary::-webkit-details-marker { display: none; }
+.st-rules > summary:hover, .st-rules[open] > summary { color: var(--tm-ink); }
+.st-rules > div { display: grid; gap: 7px; max-width: 980px; padding: 0 11px 12px 34px; color: var(--tm-muted); font-size: 11px; line-height: 1.55; }
+.st-rules p { margin: 0; }
+.st-rules strong { color: var(--tm-ink); }

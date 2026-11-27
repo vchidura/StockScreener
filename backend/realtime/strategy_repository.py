@@ -699,6 +699,23 @@ class RealtimeDailyStrategyRepository(_RealtimeCompatibilityRepository):
                 for evaluation in _evaluation_manifests(manifest) for setup in evaluation["setup_evidence"]}
             entry["known_by"] = cutoff
 
+    def latest_snapshot_id(self, *, available_by, cohort_id, interval="1d"):
+        """Strategy pages (Nov 26): the release a retained `read` would choose for this cohort and interval, without
+        reading it (None when there is none). One release lookup; `StrategyBoardReader` calls it to learn whether
+        the release it holds is still the current one."""
+        cutoff = _utc(available_by, "available_by")
+        if interval not in {"1d", "1h"}:
+            raise StrategyQueryRejected("Strategy releases support only 1d/1h")
+        versions = [STRATEGY_VERSION, HISTORY_VERSION, ROLLING_VERSION] if interval == "1d" else [HOURLY_VERSION, HOURLY_HISTORY_VERSION, HOURLY_ROLLING_VERSION]
+        with self._cursor() as cursor:
+            self._begin(cursor)
+            entries = list(self._latest_release_entries(cursor, cohort_id, versions, STRATEGY_KEY, cutoff))
+        if not entries:
+            return None
+        return str(min(entries, key=lambda entry: (
+            -datetime.fromisoformat(entry["generated_at"]).timestamp(),
+            -int(entry["source_generation"]), str(entry["snapshot_id"])))["snapshot_id"])
+
     def read(self, *, available_by, cohort_id, snapshot_id=None, strategy=None, ticker=None, view=None,
              evaluation_session=None, interval="1d", read_mode="current", session_date=None):
         cutoff = _utc(available_by, "available_by")

@@ -38,6 +38,7 @@ from .migrations import EXPECTED_DATABASE_NAME
 from .portal_identity import PortalIdentity, PortalIdentityRepository
 from .market_board import SERIES_LOOKBACKS, MarketBoardReader
 from .stock_research import SERIES_LOOKBACKS_DAYS, StockResearchReader
+from .strategy_board import PAGES as STRATEGY_BOARD_PAGES, StrategyBoardReader, StrategyBoardUnavailable
 from .retained_market_context import (
     retained_market_conditions,
     retained_market_regime,
@@ -1253,6 +1254,48 @@ def create_realtime_portal_app(
     @app.get("/api/stocks/research")
     def stock_research(ticker: str = Query(..., min_length=1, max_length=16), cohort_id: UUID | None = None):
         return stock_research_read(cohort_id, ticker)
+
+    strategy_board_reader = StrategyBoardReader()
+
+    @app.get("/api/strategies/board")
+    def strategy_board(strategy: str, interval: Literal["1d", "1h"] = "1d", cohort_id: UUID | None = None):
+        """Nov 26 (user): one strategy page's rows. The release is held in memory and re-read only when a newer one
+        is published; the Stocks Research board supplies each ticker's context (and is optional: without it the
+        page still gets its rows)."""
+        if strategy not in STRATEGY_BOARD_PAGES:
+            raise HTTPException(422, "Unknown strategy page")
+        if repositories.daily_strategies is None:
+            raise HTTPException(503, "Independent daily strategy repository is unavailable")
+        available_by = cutoff()
+
+        def research_board():
+            try:
+                return stock_research_read(cohort_id)
+            except HTTPException:
+                logging.getLogger(__name__).info("Strategy board is served without the research context")
+                return None
+
+        board = strategy_board_reader.context(cohort_id, research_board)
+        cohort = cohort_id or (board or {}).get("cohort_id") or retained_workspace_summary(cohort_id)["publication"]["cohort_id"]
+
+        def latest(read_interval):
+            return repositories.daily_strategies.latest_snapshot_id(
+                available_by=available_by, cohort_id=cohort, interval=read_interval)
+
+        def load(read_interval, snapshot_id):
+            return repositories.daily_strategies.read(
+                available_by=available_by, cohort_id=cohort, snapshot_id=snapshot_id, view="evaluations",
+                interval=read_interval, read_mode="retained")
+
+        try:
+            return strategy_board_reader.read(strategy, interval, cohort, latest, load, board)
+        except (StrategyBoardUnavailable, StrategyPublicationUnavailable) as error:
+            raise HTTPException(503, str(error)) from error
+        except StrategyQueryRejected as error:
+            raise HTTPException(422, str(error)) from error
+        except (ValueError, KeyError, TypeError, DatabaseError) as error:
+            logging.getLogger(__name__).exception("Strategy board read failed")
+            raise unavailable(error) from error
 
     @app.get("/api/sector-intelligence")
     def sector_intelligence(

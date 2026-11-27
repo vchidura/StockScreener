@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type PointerEvent } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
-import { Activity, AlertTriangle, CalendarRange, Compass, Database, Gauge, Info, Layers, LineChart, ListOrdered, Radio, Ruler, Scale, Target } from 'lucide-react'
+import { Activity, AlertTriangle, CalendarRange, Compass, Database, Gauge, Info, Layers, LineChart, Radio, Ruler, Scale, Target } from 'lucide-react'
 import {
   getLatestQuote, getSecurityIdentity, getStockResearch, getStockResearchBoard,
   type StockResearchBoardRow, type StockResearchCell, type StockResearchResponse, type StockResearchStats, type StockResearchStrategy,
@@ -216,7 +216,6 @@ function OutcomeCells({ stats }: { stats: StockResearchStats | undefined }) {
   )
 }
 
-type BoardSort = 'ticker' | 'trend' | 'net' | 'volatility' | 'relative' | 'active' | 'rank'
 
 export default function StockResearchPage() {
   const [params, setParams] = useSearchParams()
@@ -226,9 +225,6 @@ export default function StockResearchPage() {
     return next
   }, { replace: true })
   const [horizon, setHorizon] = useState('10')
-  const [scope, setScope] = useState<'stocks' | 'sector' | 'etfs'>('stocks')
-  const [sort, setSort] = useState<BoardSort>('net')
-  const [descending, setDescending] = useState(true)
 
   const boardQuery = useQuery({ queryKey: ['stock-research-board'], queryFn: getStockResearchBoard, staleTime: 300_000, placeholderData: keepPreviousData })
   const board = boardQuery.data
@@ -264,25 +260,6 @@ export default function StockResearchPage() {
   const against = benchmarks.find(item => item.benchmark === benchmark)
   const sessions = Number(range)
   const rangeLabel = RANGES.find(item => item.value === range)?.label ?? ''
-  const boardBench = own.kind === 'ETF' && benchmark === own.ticker ? 'SPY' : benchmark
-  const relativeOf = (row: StockResearchBoardRow) => row.relative[boardBench] ?? (boardBench === data?.reads.relative.sector_etf && row.sector_etf ? row.relative[row.sector_etf] : null) ?? null
-  const shown = rows.filter(row => scope === 'etfs' ? row.kind === 'ETF' : row.kind === 'STOCK' && (scope === 'stocks' || row.sector === own.sector))
-  const sortValue = (row: StockResearchBoardRow): number | string | null => sort === 'ticker' ? row.ticker : sort === 'trend' ? (row.trend == null ? null : row.trend * 1000 + row.trend_sessions * Math.sign(row.trend || 1))
-    : sort === 'net' ? row.net : sort === 'volatility' ? row.hv_percentile : sort === 'relative' ? relativeOf(row) : sort === 'rank' ? row.rank_60 : row.active_long - row.active_short
-  const sorted = [...shown].sort((first, second) => {
-    const a = sortValue(first)
-    const b = sortValue(second)
-    if (a == null || b == null) return a == null ? (b == null ? 0 : 1) : -1
-    const order = typeof a === 'string' ? a.localeCompare(b as string) : (a as number) - (b as number)
-    return descending ? -order : order
-  })
-  const header = (key: BoardSort, label: string, title?: string) => (
-    <th scope="col" title={title} aria-sort={sort === key ? (descending ? 'descending' : 'ascending') : undefined}>
-      <button type="button" className={`flow-sort${sort === key ? ' is-active' : ''}`} onClick={() => { if (sort === key) setDescending(!descending); else { setSort(key); setDescending(key !== 'ticker') } }}>
-        {label}{sort === key ? (descending ? ' ↓' : ' ↑') : ''}</button>
-    </th>
-  )
-  const relativeEnd = scaleEnd(shown.map(relativeOf).filter(isNumber), 1)
 
   return (
     <div className="options-flow-page ov-page mb-page sr-page">
@@ -489,32 +466,8 @@ export default function StockResearchPage() {
         </div>
       </>}
 
-      <Section icon={<ListOrdered size={17} />} title="Research board" detail={`Every tracked ${scope === 'etfs' ? 'ETF' : 'stock'} on the same reads · strips are the last ${board.sessions.length} sessions · select a row to research it${board.unavailable.length ? ` · no stored daily bars: ${board.unavailable.join(', ')}` : ''}`}
-        aside={<div className="ov-section__tools"><Segmented label="Show" value={scope} onChange={setScope} options={[{ value: 'stocks', label: 'All stocks' }, { value: 'sector', label: own.kind === 'ETF' ? 'Sector' : sectorName(own.sector), disabled: own.kind === 'ETF' }, { value: 'etfs', label: 'ETFs' }]} /></div>}>
-        <div className="flow-table-wrap"><table className="flow-table mb-table sr-table sr-board">
-          <thead><tr>
-            {header('ticker', 'Stock')}<th scope="col">Last</th>{header('trend', 'Trend')}{header('net', 'Direction', 'Long readings minus short readings')}
-            {header('volatility', 'Volatility', '20-session volatility and its rank within the stock’s own year')}{header('relative', `20 vs ${boardBench}`)}{header('rank', '60-session rank', 'Share of tracked stocks it outperformed over 60 sessions')}
-            {board.strategies.map(item => <th key={item.key} scope="col" className="sr-board__lane">{item.label.replace(' 9/21', '')}</th>)}
-            {header('active', 'Active')}
-          </tr></thead>
-          <tbody>{sorted.map(row => (
-            <tr key={row.ticker} className={row.ticker === ticker ? 'is-spot' : ''} onClick={() => { setParam('ticker', row.ticker); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>
-              <td><button type="button" className="mb-rowlink" onClick={event => { event.stopPropagation(); setParam('ticker', row.ticker); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>{row.ticker}</button>
-                <small className="db-inline">{row.kind === 'ETF' ? 'ETF' : sectorName(row.sector)}</small></td>
-              <td>{formatPrice(row.close)} <i className={`sr-change ${polarity(row.change)}`}>{formatPercent(row.change, 1)}</i></td>
-              <td className={polarity(row.trend)}>{row.trend_label}<small className="db-inline">{row.trend_sessions}d</small></td>
-              <td><b className={polarity(row.net)}>{row.net > 0 ? '+' : ''}{row.net}</b> <small className="db-inline">{row.direction}</small></td>
-              <td>{formatShare(row.hv20)}<small className="db-inline">{row.volatility_state == null || row.volatility_state === 'Normal' ? `rank ${formatShare(row.hv_percentile)}` : row.volatility_state}</small></td>
-              <td><Diverging value={relativeOf(row)} end={relativeEnd} points /></td>
-              <td>{row.kind === 'ETF' ? <span className="mb-faint">—</span> : formatShare(row.rank_60)}</td>
-              {board.strategies.map(item => <td key={item.key} className="sr-board__lane"><LaneStrip cells={row.lanes[item.key] ?? []} width={56} height={14} label={`${row.ticker} ${item.label}, last ${board.sessions.length} sessions`} /></td>)}
-              <td><i className="mb-up">▲{row.active_long}</i> <i className="mb-down">▼{row.active_short}</i>{row.new_today.length > 0 && <small className="db-inline" title={`New today: ${row.new_today.join(', ')}`}>{row.new_today.length} new</small>}</td>
-            </tr>
-          ))}</tbody>
-        </table></div>
-      </Section>
-
+      {/* Nov 27 (user): no table of other stocks here. Market Universe is the place to compare tickers; this page is
+          one stock. */}
       <section className="flow-notes ov-notes" aria-label="How to read this page">
         <Info size={16} />
         <div><strong>How to read this page</strong>

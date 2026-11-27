@@ -14,16 +14,24 @@ export function publicationPath(path: string, snapshotId?: string, cohortId?: st
   const cohort = cohortId ?? realtimeCohortId()
   const params = new URLSearchParams(cohort ? { cohort_id: cohort } : undefined)
   // Ticker pages resolve their own snapshot; a foreign release pin never travels to them.
-  if (snapshotId !== undefined && !isTickerPath(path)) params.set('snapshot_id', snapshotId)
+  if (snapshotId !== undefined && !isTickerPath(path) && !isStrategyBoardPath(path)) params.set('snapshot_id', snapshotId)
   if (interval === '1h') params.set('interval', interval)
   if (sessionDate && isDailyStrategyPath(path)) params.set(path.startsWith('/strategy-research/') ? 'evaluation_session' : 'session_date', sessionDate)
   if (sessionDate && (isTickerPath(path) || path === '/overview')) params.set('session_date', sessionDate)
   return `${path}?${params}`
 }
 
+/* Paths that read a pinned strategy release. Nov 27: the five strategy pages no longer do (they read
+   /api/strategies/board, which holds the release in the API's memory), so the shell must not treat them as
+   release pages: that made the header's date list and the freshness banner ask /api/strategies/daily, a read of
+   the whole release, on every strategy page. What is left are the retired addresses, which only redirect. */
 export function isDailyStrategyPath(path: string) {
+  return path.startsWith('/strategy-research/') || path === '/stocks/persistence' || path === '/strategies/overview'
+}
+
+/** The five strategy pages (Nov 27): they read the latest evaluation and take no release pin, in or out. */
+export function isStrategyBoardPath(path: string) {
   return /^\/(gaps|ma-crossover|momentum-pullback|bearish-bounce|fibonacci)(?:\/|$)/.test(path)
-    || path.startsWith('/strategy-research/') || path === '/stocks/persistence' || path === '/strategies/overview'
 }
 
 export function navigationPublicationPath(path: string, sourcePath: string, snapshotId?: string, cohortId?: string, interval?: '1d' | '1h', sessionDate?: string) {
@@ -31,7 +39,7 @@ export function navigationPublicationPath(path: string, sourcePath: string, snap
   const targetTicker = /^\/ticker\/([^/]+)(?:\/|$)/.exec(path)?.[1]?.toUpperCase()
   const changesTicker = (sourceTicker !== undefined || targetTicker !== undefined) && sourceTicker !== targetTicker
   const changesSummary = (sourcePath === '/overview' || path === '/overview') && sourcePath !== path
-  const changesStrategyRelease = isDailyStrategyPath(sourcePath) !== isDailyStrategyPath(path)
+  const changesStrategyRelease = isDailyStrategyPath(sourcePath) !== isDailyStrategyPath(path) || isStrategyBoardPath(sourcePath) || isStrategyBoardPath(path)
   return publicationPath(path, changesTicker || changesSummary || changesStrategyRelease ? undefined : snapshotId, cohortId,
     isDailyStrategyPath(path) && isDailyStrategyPath(sourcePath) ? interval : undefined,
     (isDailyStrategyPath(path) && isDailyStrategyPath(sourcePath))

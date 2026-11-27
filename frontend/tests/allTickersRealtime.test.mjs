@@ -9,7 +9,7 @@ test('original All Tickers is routed and navigable in both modes', () => {
   // Nov 26: /overview is the All Tickers board; it hands a past session chosen in the header to this closing table.
   assert.equal(read('../src/App.tsx').match(/path="\/overview" element=\{<AllTickers \/>\}/g)?.length, 2)
   assert.match(read('../src/pages/AllTickersBoard.tsx'), /const TickersOverview = lazy\(\(\) => import\('\.\/TickersOverview'\)\)/)
-  assert.match(read('../src/layout/navigation.ts'), /to: '\/overview', label: 'All Tickers'/)
+  assert.match(read('../src/layout/navigation.ts'), /to: '\/overview', label: 'Market Universe'/)
   assert.match(read('../src/layout/AppShell.tsx'), /realtimeOnly \? pinnedPath\(baseDestination\) : baseDestination/)
   const page = read('../src/pages/TickersOverview.tsx')
   assert.match(page, /usePublicationQuery\('all-tickers', \(pin, session\) => getAllTickersPublication\(pin, session, true\)\)/)
