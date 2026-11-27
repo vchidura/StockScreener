@@ -33,8 +33,9 @@ Per OS signal (OS1 / OS2 lanes; setup-invalid signals skipped):
   leg's spread) at TARGET / FLAT / STOP at each checkpoint, also with both legs' IV +2 and -2 vol points; the horizon
   R/R = P/L at TARGET / -P/L at STOP at H.
 Rows: the DQ2 window read of `rt.option_breadth_current` (DTE 0-45, strikes +-15 % of spot), shared with
-`REALTIME_V3_OS_EXPRESSION_CATALOG` / `REALTIME_V3_OS_CHAIN_VERTICAL`: with either one on (both are RECORD live) this lane
-reads nothing more; alone it makes that one bounded read (savepoint, 2 s statement timeout, never raises).
+`REALTIME_V3_OS_EXPRESSION_CATALOG` (RECORD live): the pairs it read are not read again; the rest (or all, with it off)
+in one bounded read (savepoint, 2 s statement timeout, never raises). The chain vertical lane that also shared it
+(`REALTIME_V3_OS_CHAIN_VERTICAL`) is retired (switch batch 2).
 
 `REALTIME_V3_OS_HORIZON_EXPRESSION` on the Options window (`realtime-v3-options-p8-window`):
 | OFF (default, unset, blank) | nothing: no read, nothing kept, no line |
@@ -532,8 +533,8 @@ def lane_document(cursor, plan, detector: str, lane, *, policy_value: HorizonExp
             wanted.append((invocation, signal, str(signal.underlyer).upper(), _signal_spot(signal, spots_in)))
         session = plan.control_plane.session_date
         recorded = _SESSION["recorded"] if _SESSION["session"] == session else set()
-        # Only the (name, type) pairs of signals not recorded yet need rows (with the catalog / chain lanes on they
-        # are cached already and nothing is read).
+        # Only the (name, type) pairs of signals not recorded yet need rows (the catalog lane's are cached already and
+        # not read again).
         pairs = {(name, "call" if int(signal.direction) == 1 else "put"): spot
                  for invocation, signal, name, spot in wanted
                  if spot and not _setup_invalid(invocation) and _signal_key(name, signal) not in recorded}
@@ -589,7 +590,7 @@ def lane_document(cursor, plan, detector: str, lane, *, policy_value: HorizonExp
 
 def _read_all_pairs(cursor, plan, lanes: Mapping[object, object]) -> None:
     """One DQ2 read for every lane's (name, type) pairs of signals not recorded yet and not read yet this window (the
-    lanes then find them cached). Nothing is read when the catalog / chain lanes already read them."""
+    lanes then find them cached). Nothing is read when the catalog lane already read them."""
     from .advanced_options_o1_debit_vertical import spots_from_rolling_state
     from .advanced_options_os_expression_record import _signal_spot, _window_read
 

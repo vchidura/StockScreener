@@ -36,16 +36,25 @@ def _classify(conditions):
 
 # ---- switches ---------------------------------------------------------------------------------------------------------
 
-def test_the_pass_is_off_by_default_and_record_needs_the_broad_scan():
-    assert rest.rest_trades_mode({}).value == "OFF" and rest.start_rest_trades("OFF") is None
-    both = {rest.REST_TRADES_SETTING: "record", scan.BROAD_SCAN_SETTING: "RECORD"}
-    assert rest.rest_trades_mode(both).value == "RECORD"
-    with pytest.raises(ValueError, match="needs REALTIME_V3_OPTIONS_BROAD_SCAN=RECORD or ON"):
-        rest.rest_trades_mode({rest.REST_TRADES_SETTING: "RECORD"})
-    # ON is the same pass, named for a lane reading its rows.
-    assert rest.rest_trades_mode({rest.REST_TRADES_SETTING: "ON", scan.BROAD_SCAN_SETTING: "ON"}).value == "ON"
-    with pytest.raises(ValueError):
-        rest.rest_trades_mode({rest.REST_TRADES_SETTING: "yes", scan.BROAD_SCAN_SETTING: "RECORD"})
+@pytest.mark.parametrize("old", [None, "OFF", "RECORD", "ON", "junk"])
+def test_the_pass_always_starts_whatever_the_retired_keys_say(monkeypatch, old):
+    """Permanent since switch batch 2 (was REALTIME_V3_OPTIONS_REST_TRADES=RECORD, which needed the broad scan's key):
+    either old key, still in the compose file until a later cleanup, is ignored, never refused."""
+    for key in ("REALTIME_V3_OPTIONS_REST_TRADES", "REALTIME_V3_OPTIONS_BROAD_SCAN"):
+        if old is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, old)
+    monkeypatch.delenv(rest.CANCEL_NETTING_SETTING, raising=False)
+    lines = []
+    recorder = rest.start_rest_trades(emit=lambda event, document: lines.append((event, document)))
+    assert isinstance(recorder, rest.RestTradesRecorder) and recorder.mode is rest.RestTradesMode.RECORD
+    ((event, document),) = lines
+    assert event == rest.REST_TRADES_SETTING_EVENT
+    assert (document["mode"], document["setting"], document["applied"]) == (
+        "RECORD", "REALTIME_V3_OPTIONS_REST_TRADES", False)
+    assert [member.value for member in rest.RestTradesMode] == ["RECORD"]
+    assert not hasattr(rest, "rest_trades_mode") and not hasattr(rest, "parse_rest_trades_mode")
 
 
 def test_the_session_request_ceiling_and_the_budget_scope():

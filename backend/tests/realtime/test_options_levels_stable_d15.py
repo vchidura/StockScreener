@@ -53,7 +53,7 @@ def test_an_invalid_value_raises_naming_the_key(raw):
     with pytest.raises(ValueError, match=SWITCH):
         stable.levels_stable_mode({SWITCH: raw})
     with pytest.raises(ValueError, match=SWITCH):
-        stable.start_levels_stable(raw, levels_mode="RECORD")
+        stable.start_levels_stable(raw)
     with pytest.raises(ValueError, match=SWITCH):
         stable.parse_levels_stable_mode(1)
 
@@ -72,17 +72,22 @@ def test_the_options_scheduler_refuses_to_start_on_an_invalid_value(monkeypatch)
         assert script.parse_args(argv).continuous
 
 
-def test_start_off_is_none_and_silent_and_record_needs_the_levels_recorder():
+@pytest.mark.parametrize("old_levels", [None, "OFF", "RECORD", "ON", "junk"])
+def test_start_off_is_none_and_silent_and_record_is_always_active(monkeypatch, old_levels):
+    """The levels recorder always runs since switch batch 2: RECORD is active whatever the retired
+    REALTIME_V3_OPTIONS_LEVELS key says (the inactive LEVELS_OFF start is gone)."""
+    if old_levels is None:
+        monkeypatch.delenv("REALTIME_V3_OPTIONS_LEVELS", raising=False)
+    else:
+        monkeypatch.setenv("REALTIME_V3_OPTIONS_LEVELS", old_levels)
     lines = Lines()
-    assert stable.start_levels_stable("OFF", levels_mode="RECORD", emit=lines.emit) is None
+    assert stable.start_levels_stable("OFF", emit=lines.emit) is None
     assert lines.lines == []
-    assert stable.start_levels_stable("RECORD", levels_mode="OFF", emit=lines.emit) is None
-    assert lines.lines == [(stable.STABLE_SETTING_EVENT, {
-        "active": False, "applied": False, "band": stable.BAND, "margin": stable.MARGIN, "mode": "RECORD",
-        "reason": "LEVELS_OFF", "setting": SWITCH, "version": stable.VERSION})]
-    tracker = stable.start_levels_stable("record", levels_mode="ON", emit=lines.emit)
+    tracker = stable.start_levels_stable("record", emit=lines.emit)
     assert isinstance(tracker, stable.StableLevels)
-    assert lines.lines[-1][1]["active"] is True and "reason" not in lines.lines[-1][1]
+    assert lines.lines == [(stable.STABLE_SETTING_EVENT, {
+        "active": True, "applied": False, "band": stable.BAND, "margin": stable.MARGIN, "mode": "RECORD",
+        "setting": SWITCH, "version": stable.VERSION})]
 
 
 # ---- the per-strike numbers equal the page's ----------------------------------------------------------------------------
@@ -232,9 +237,9 @@ def _without_ms(lines):
 def test_with_the_tracker_the_levels_lines_and_reads_are_unchanged_and_stable_lines_follow():
     chains = {"SPY": chain_rows("SPY", call_oi={97: 30000}, put_oi={97: 30000}), "QQQ": chain_rows("QQQ")}
     plain_lines, stable_lines = Lines(), Lines()
-    plain_result, plain_provider = _window(recorder("RECORD", plain_lines), chains)
+    plain_result, plain_provider = _window(recorder(plain_lines), chains)
     tracker = stable.StableLevels()
-    result, provider = _window(recorder("RECORD", stable_lines, stable=tracker), chains)
+    result, provider = _window(recorder(stable_lines, stable=tracker), chains)
     assert {key: value for key, value in result.items() if key != "seconds"} == {
         key: value for key, value in plain_result.items() if key != "seconds"}
     assert provider.transactions == plain_provider.transactions == [("app", {"read_only": True})]
@@ -259,8 +264,8 @@ def test_with_the_tracker_the_levels_lines_and_reads_are_unchanged_and_stable_li
 def test_off_tracker_none_is_byte_identical_to_r140():
     chains = {"SPY": chain_rows("SPY")}
     first, second = Lines(), Lines()
-    _window(recorder("RECORD", first), chains)
-    _window(recorder("RECORD", second, stable=None), chains)
+    _window(recorder(first), chains)
+    _window(recorder(second, stable=None), chains)
     assert _without_ms(first.lines) == _without_ms(second.lines)
     assert not any(event.startswith("OPTIONS_LEVELS_STABLE") for event in second.events())
 
@@ -274,7 +279,7 @@ def test_a_failing_tracker_is_its_stable_line_only():
             raise RuntimeError("summary boom")
 
     lines = Lines()
-    result, _provider = _window(recorder("RECORD", lines, stable=Broken()), {"SPY": chain_rows("SPY")})
+    result, _provider = _window(recorder(lines, stable=Broken()), {"SPY": chain_rows("SPY")})
     assert result["status"] == "RECORDED" and result["recorded"] == 1 and result["failed"] == 0
     stable_lines = [document for event, document in lines.lines if event == stable.STABLE_RECORD_EVENT]
     assert stable_lines[0]["available"] is False and stable_lines[0]["error"] == "RuntimeError: boom"
@@ -291,7 +296,7 @@ def test_a_stable_emit_that_raises_never_escapes():
             raise OSError("pipe closed")
         seen.append(event)
 
-    record = levels.OptionsLevelsRecorder("RECORD", emit=emit, fault=lambda **_: None, stable=stable.StableLevels())
+    record = levels.OptionsLevelsRecorder(emit=emit, fault=lambda **_: None, stable=stable.StableLevels())
     result = record.record_window(Provider(Cursor(window_script({"SPY": chain_rows("SPY")}))), session_date=SESSION,
                                   equity_cutoff=CUTOFF, window_id="w", breadth={"SPY": {"state": "COMPLETE"}})
     assert result["status"] == "RECORDED" and seen == [levels.LEVELS_RECORD_EVENT, levels.LEVELS_WINDOW_EVENT]
@@ -302,7 +307,7 @@ def test_a_failed_levels_computation_gives_an_unavailable_stable_line():
         raise ValueError("bad chain")
 
     lines = Lines()
-    record = recorder("RECORD", lines, levels=flaky, stable=stable.StableLevels())
+    record = recorder(lines, levels=flaky, stable=stable.StableLevels())
     result, _provider = _window(record, {"SPY": chain_rows("SPY")})
     assert result["failed"] == 1
     (document,) = [document for event, document in lines.lines if event == stable.STABLE_RECORD_EVENT]
@@ -342,13 +347,14 @@ def test_the_service_in_record_attaches_one_tracker(monkeypatch, capsys):
     assert err.count("OPTIONS_LEVELS_STABLE_SETTING ") == 1 and '"active":true' in err
 
 
-def test_the_service_in_record_with_levels_off_is_inactive(monkeypatch, capsys):
+@pytest.mark.parametrize("old_levels", [None, "OFF", "junk"])
+def test_the_service_in_record_is_active_whatever_the_retired_levels_key_says(monkeypatch, capsys, old_levels):
     monkeypatch.setenv(SWITCH, "RECORD")
     monkeypatch.delenv("REALTIME_V3_OPTIONS_OI_CHANGE", raising=False)
-    calls = _service(monkeypatch, None)
-    assert calls[0]["levels"] is None
+    calls = _service(monkeypatch, old_levels)
+    assert isinstance(calls[0]["levels"]._stable, stable.StableLevels)
     err = capsys.readouterr().err
-    assert err.count("OPTIONS_LEVELS_STABLE_SETTING ") == 1 and '"reason":"LEVELS_OFF"' in err
+    assert err.count("OPTIONS_LEVELS_STABLE_SETTING ") == 1 and '"active":true' in err and "LEVELS_OFF" not in err
 
 
 def test_the_cycle_with_a_tracker_keeps_the_levels_key_shape(monkeypatch):
@@ -356,7 +362,7 @@ def test_the_cycle_with_a_tracker_keeps_the_levels_key_shape(monkeypatch):
     observed = OBSERVED
     script = window_script({"SPY": chain_rows("SPY", observed=observed)}, captures=[("SPY", "COMPLETE", observed)])
     result, provider, _cursor = _attached_cycle(monkeypatch, script=script,
-                                                levels=recorder("RECORD", lines, stable=stable.StableLevels()))
+                                                levels=recorder(lines, stable=stable.StableLevels()))
     assert result["levels"]["status"] == "RECORDED" and "oi_change" not in result
     assert stable.STABLE_RECORD_EVENT in lines.events() and stable.STABLE_WINDOW_EVENT in lines.events()
     assert json.dumps(result, sort_keys=True, default=str)

@@ -80,7 +80,7 @@ def test_the_v2_selector_in_the_recorder_as_the_app_role():
             emit = lambda event, document: lines.append((event, document))  # noqa: E731
 
             def recorder():
-                return scan.BroadScanRecorder("RECORD", emit=emit, fault=lambda **_: None, selector="V2",
+                return scan.BroadScanRecorder(emit=emit, fault=lambda **_: None, selector="V2",
                                               selector_policy=policy, selector_baseline=baseline)
 
             def window(current, at, volumes):

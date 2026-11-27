@@ -28,10 +28,10 @@ from tests.realtime.test_advanced_options_consumers import NOW, _normalized_reco
 
 SWITCH = roles_module.MARKET_STATE_SHARD_PROCESSES_ENVIRONMENT
 _REAL_PAYLOAD = roles_module._market_state_shard_child_payload
-# Since r189 the late start (R67) is permanent with the V3 loop, so the role reads the journal's age and late point at
-# start. These role tests start from the checkpoints (as before r189, when late start was off by default) unless a test
-# stubs the two reads itself (test_market_state_shard_start_paths_nov24.py); same stubs as test_advanced_options_p8_docker_runtime.
-_REAL_FIRST_FRAME = roles_module.options_first_frame_start
+# Since r189 the late start (R67) is permanent with the V3 loop, so the role reads the late point at start (the journal's
+# age is not read since switch batch 2 removed the first-frame start). These role tests start from the checkpoints (as
+# before r189, when late start was off by default) unless a test stubs the read itself
+# (test_market_state_shard_start_paths_nov24.py); same stub as test_advanced_options_p8_docker_runtime.
 _REAL_LATE_POINT = roles_module.options_late_start_point
 INSTRUMENTS = (101, 102, 103, 104, 105, 106)
 
@@ -426,8 +426,6 @@ def _run_role(monkeypatch, tmp_path, environment, *, shards=2, payload_ok=True):
         "canonical_sha256": lambda value: "sha-of-states",
     }.items():
         monkeypatch.setattr(roles_module, name, value)
-    if roles_module.options_first_frame_start is _REAL_FIRST_FRAME:
-        monkeypatch.setattr(roles_module, "options_first_frame_start", lambda *_a, **_k: (False, None))
     if roles_module.options_late_start_point is _REAL_LATE_POINT:
         monkeypatch.setattr(roles_module, "options_late_start_point", lambda *_a, **_k: None)
     report = roles_module._run_market_state(

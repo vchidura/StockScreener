@@ -28,10 +28,7 @@ from realtime.advanced_options_continuous_scheduler import (  # noqa: E402
     STALE_SNAPSHOT_SKIPPED,
     run_continuous_options_schedule_cycle,
 )
-from realtime.advanced_options_levels import (  # noqa: E402
-    options_levels_mode,
-    start_options_levels,
-)
+from realtime.advanced_options_levels import start_options_levels  # noqa: E402
 from realtime.advanced_options_levels_stable import (  # noqa: E402
     levels_stable_mode,
     start_levels_stable,
@@ -43,10 +40,6 @@ from realtime.advanced_options_oi_change import (  # noqa: E402
 from realtime.advanced_options_regime import (  # noqa: E402
     regime_mode,
     start_regime,
-)
-from realtime.advanced_options_slot_rotation import (  # noqa: E402
-    slot_rotation_mode,
-    start_slot_rotation,
 )
 from realtime.advanced_options_stale_snapshot_wait import (  # noqa: E402
     StaleSnapshotRetryWait,
@@ -64,10 +57,6 @@ from realtime.advanced_options_uscan import (  # noqa: E402
 from realtime.advanced_options_vcrush import (  # noqa: E402
     start_vcrush,
     vcrush_mode,
-)
-from realtime.advanced_options_ilevel import (  # noqa: E402
-    ilevel_mode,
-    start_ilevel,
 )
 from realtime.advanced_options_vskew import (  # noqa: E402
     start_vskew,
@@ -95,10 +84,9 @@ def parse_args(argv=None):
     from realtime.options_breadth_spot import breadth_spot_mode
 
     breadth_spot_mode()
-    # G106 AL10: an invalid REALTIME_V3_OPTIONS_SLOT_ROTATION stops the scheduler at start as well.
-    slot_rotation_mode()
-    # G106 levels: an invalid REALTIME_V3_OPTIONS_LEVELS stops the scheduler at start as well.
-    options_levels_mode()
+    # Switch batch 2 (Nov 27 2026): the levels recorder always runs (was REALTIME_V3_OPTIONS_LEVELS=RECORD), the AL10
+    # slot rotation and the I-LEVEL lanes are retired (were REALTIME_V3_OPTIONS_SLOT_ROTATION / REALTIME_V3_ILEVEL=
+    # RECORD); none of those keys is read any more (a value still set is ignored).
     # G106 D15 stable walls and D8 OI change: an invalid REALTIME_V3_OPTIONS_LEVELS_STABLE or
     # REALTIME_V3_OPTIONS_OI_CHANGE (only OFF or RECORD) stops the scheduler at start as well.
     levels_stable_mode()
@@ -112,9 +100,6 @@ def parse_args(argv=None):
     # G106 V-CRUSH (Nov 23): an invalid REALTIME_V3_VCRUSH (only OFF or RECORD; ON is refused) stops the scheduler at
     # start as well.
     vcrush_mode()
-    # G106 I-LEVEL (Nov 23): an invalid REALTIME_V3_ILEVEL (only OFF or RECORD; ON is refused) stops the scheduler at
-    # start as well.
-    ilevel_mode()
     # G106 OP11 (Nov 20): an invalid REALTIME_V3_BREADTH_STALE_DAY_VOLUME (only OFF, RECORD or ON) stops the scheduler
     # at start as well.
     from realtime.options_breadth_stale_day_volume import stale_day_volume_mode
@@ -131,16 +116,13 @@ def parse_args(argv=None):
     from realtime.advanced_options_breadth import session_request_ceiling as breadth_session_request_ceiling
 
     breadth_session_request_ceiling()
-    # G106 RB (Nov 24): an invalid REALTIME_V3_OPTIONS_BROAD_SCAN or REALTIME_V3_OPTIONS_REST_TRADES (only OFF, RECORD
-    # or ON; REST_TRADES RECORD / ON needs BROAD_SCAN RECORD / ON) or an invalid
-    # REALTIME_V3_OPTIONS_REST_TRADES_SESSION_REQUEST_CEILING stops the scheduler at start as well.
-    from realtime.options_broad_scan import broad_scan_mode
-    from realtime.options_rest_trades import rest_trades_mode, session_request_ceiling as rest_trades_request_ceiling
+    # G106 RB (Nov 24): the broad scan and the targeted REST trade pass always run since switch batch 2 (were
+    # REALTIME_V3_OPTIONS_BROAD_SCAN / REALTIME_V3_OPTIONS_REST_TRADES=RECORD; neither key is read any more). An invalid
+    # REALTIME_V3_OPTIONS_REST_TRADES_SESSION_REQUEST_CEILING stops the scheduler at start.
+    from realtime.options_rest_trades import session_request_ceiling as rest_trades_request_ceiling
 
-    broad_scan_mode()
-    rest_trades_mode()
-    # G106 RB9 (Nov 25): an invalid REALTIME_V3_OPTIONS_SIGNAL_ROUTE (only OFF, RECORD or ON; RECORD / ON need the broad
-    # scan RECORD / ON) or a signal route policy file that is not the pinned one stops the scheduler here as well.
+    # G106 RB9 (Nov 25): an invalid REALTIME_V3_OPTIONS_SIGNAL_ROUTE (only OFF, RECORD or ON) or a signal route policy
+    # file that is not the pinned one stops the scheduler here as well.
     from realtime.options_signal_route import prepare_signal_route
 
     prepare_signal_route()
@@ -154,10 +136,9 @@ def parse_args(argv=None):
     rest_trades_max_requests_per_second()
     # REALTIME_V3_OPTIONS_BROAD_SELECTOR (V1 default / V2): an invalid value, a broken selector policy file or a
     # baseline file that is not the one the policy pins stops the scheduler here, not in a window.
-    if broad_scan_mode().value != "OFF":
-        from realtime.options_broad_selector import prepare_selector
+    from realtime.options_broad_selector import prepare_selector
 
-        prepare_selector()
+    prepare_selector()
     rest_trades_request_ceiling()
     # G106 RB3c (Nov 26): an invalid REALTIME_V3_OPTIONS_REST_CANCEL_NETTING (only OFF, RECORD or ON) stops the
     # scheduler at start as well.
@@ -180,18 +161,16 @@ def main(argv=None):
     if not api_key:
         raise RuntimeError("POLYGON_API_KEY is required")
     provider, pool = _provider()
-    # G106 AL10 phase 1: None when OFF (no line, nothing runs); RECORD / ON log their start lines here.
-    slot_rotation = start_slot_rotation(slot_rotation_mode())
-    # G106 levels: None when OFF (no line, nothing runs); RECORD / ON log their start lines here.
+    # G106 levels: always (permanent since switch batch 2, RECORD).
     # G106 D15 stable walls and D16 regime: None when OFF (no line, and the levels recorder is started exactly as
     # before when both are OFF).
     levels_extras = {
         key: value for key, value in (
-            ("stable", start_levels_stable(levels_stable_mode(), levels_mode=options_levels_mode())),
-            ("regime", start_regime(regime_mode(), levels_mode=options_levels_mode())),
+            ("stable", start_levels_stable(levels_stable_mode())),
+            ("regime", start_regime(regime_mode())),
         ) if value is not None
     }
-    levels = start_options_levels(options_levels_mode(), **levels_extras)
+    levels = start_options_levels(**levels_extras)
     # G106 D8 / G102 R51 matched OI change: None when OFF (no line, nothing runs).
     oi_change = start_oi_change(oi_change_mode())
     # G106 D17 U-SCAN and D12 V-SKEW (W1-D): None when OFF (no line, nothing runs) and then not passed at all, so the
@@ -204,26 +183,18 @@ def main(argv=None):
             ("vcrush", start_vcrush(vcrush_mode())),
         ) if value is not None
     }
-    # G106 I-LEVEL (Nov 23): None when OFF (nothing attached, no line, not passed: the cycle call is the same as before);
-    # RECORD attaches to the levels recorder (and V-CRUSH when on) and is passed to the cycle.
-    ilevel = start_ilevel(ilevel_mode(), levels=levels, vcrush=observations.get("vcrush"))
-    if ilevel is not None:
-        observations["ilevel"] = ilevel
-    # G106 RB (Nov 24): None when OFF (no observer on the capture, no line, not passed: the cycle call is the same as
-    # before); RECORD stores the versioned chain observations and selects candidates, and with
-    # REALTIME_V3_OPTIONS_REST_TRADES=RECORD also runs the targeted trade pass.
-    from realtime.options_broad_scan import broad_scan_mode, start_broad_scan
-    from realtime.options_rest_trades import rest_trades_mode, start_rest_trades
+    # G106 RB (Nov 24): always (permanent since switch batch 2): the broad scan stores the versioned chain observations
+    # and selects candidates, and the targeted trade pass fetches their trades.
+    from realtime.options_broad_scan import start_broad_scan
+    from realtime.options_rest_trades import start_rest_trades
 
     # G106 RB9: the STOCK_SIGNAL route, None when REALTIME_V3_OPTIONS_SIGNAL_ROUTE is OFF (no line, and the broad scan
     # is started exactly as before).
     from realtime.options_signal_route import signal_route_mode, start_signal_route
 
     signal_route = start_signal_route(signal_route_mode())
-    broad_scan = start_broad_scan(broad_scan_mode(), rest_trades=start_rest_trades(rest_trades_mode()),
-                                  **({} if signal_route is None else {"signal_route": signal_route}))
-    if broad_scan is not None:
-        observations["broad_scan"] = broad_scan
+    observations["broad_scan"] = start_broad_scan(
+        rest_trades=start_rest_trades(), **({} if signal_route is None else {"signal_route": signal_route}))
     # Nov 23: the breadth scope's request ceiling; one setting line only when the key is set (unset = 12,000, silent).
     from realtime.advanced_options_breadth import announce_session_request_ceiling as announce_breadth_request_ceiling
 
@@ -263,7 +234,7 @@ def main(argv=None):
                 result = run_continuous_options_schedule_cycle(
                     provider, session_date=lifecycle.processing_session_date,
                     api_key=api_key, skipped_receipts=frozenset(skipped),
-                    slot_rotation=slot_rotation, levels=levels, oi_change=oi_change, **observations, **stale_retry,
+                    levels=levels, oi_change=oi_change, **observations, **stale_retry,
                 )
             except Exception as error:  # noqa: BLE001 - reported, retried, bounded
                 failures += 1

@@ -36,21 +36,18 @@ keeps only the newest row per contract and drops the day block's VWAP and update
 A candidate carries its data capabilities (CHAIN_SNAPSHOT, STREAM_QUOTES, STREAM_TRADES; REST_TRADES is added by the
 targeted pass). Nothing here creates a stream membership.
 
-`REALTIME_V3_OPTIONS_BROAD_SCAN`, read by the Options scheduler at start:
-| OFF (default, unset, blank) | nothing: no observer on the capture, no SQL, no line, no key in the cycle result |
-| RECORD | observations stored, one `OPTIONS_BROAD_SCAN_RECORD` line per window. With
-           `REALTIME_V3_OPTIONS_REST_TRADES` RECORD / ON the candidates go to the targeted trade pass
-           (`options_rest_trades`) |
-| ON | the same capture; the value says a window-role lane reads the activity rows for decisions
-       (`REALTIME_V3_OS_ACTIVITY_INPUT`, `advanced_options_activity_input`) |
-Any other value is refused. RECORD / ON need migration 057: without its tables the recorder logs
-`OPTIONS_BROAD_SCAN_UNAVAILABLE` once and does nothing. Recording never fails the window or the cycle.
+The Options scheduler always runs the scan (permanent since switch batch 2, Nov 27 2026; was
+`REALTIME_V3_OPTIONS_BROAD_SCAN=RECORD`, whose RECORD and ON ran the same capture; the key is ignored now, whatever its
+value): observations stored, one `OPTIONS_BROAD_SCAN_RECORD` line per window (`mode` stays "RECORD"), and the candidates
+go to the targeted trade pass (`options_rest_trades`), which always runs as well. A window-role lane reads the activity
+rows for decisions under its own switch (`REALTIME_V3_OS_ACTIVITY_INPUT`, `advanced_options_activity_input`). It needs
+migration 057: without its tables the recorder logs `OPTIONS_BROAD_SCAN_UNAVAILABLE` once and does nothing. Recording
+never fails the window or the cycle.
 The session's first capture, within 450 s of the open, treats a first sight as a change from zero. After a scheduler
 restart the history is seeded from the stored observations, so the first window is not blind.
 """
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -65,6 +62,7 @@ from .fault_journal import emit_fault
 UTC = timezone.utc
 EXCHANGE_TIME_ZONE = ZoneInfo("America/New_York")
 
+# The retired key's name, kept only as the label the start line has always carried (it is not read).
 BROAD_SCAN_SETTING = "REALTIME_V3_OPTIONS_BROAD_SCAN"
 BROAD_SCAN_SETTING_EVENT = "OPTIONS_BROAD_SCAN_SETTING"
 BROAD_SCAN_RECORD_EVENT = "OPTIONS_BROAD_SCAN_RECORD"
@@ -155,30 +153,13 @@ _DTE_GROUPS = tuple((int(low), int(high)) for low, high in POLICY["dte_groups"])
 _CENT = Decimal("0.01")
 
 
-# ---- the switch -------------------------------------------------------------------------------------------------------
+# ---- the mode on the lines --------------------------------------------------------------------------------------------
 
 class BroadScanMode(str, Enum):
-    OFF = "OFF"
+    """The `mode` the scan's lines carry: always RECORD (the scan is permanent since switch batch 2; it was
+    REALTIME_V3_OPTIONS_BROAD_SCAN=RECORD, and that key is no longer read)."""
+
     RECORD = "RECORD"
-    ON = "ON"
-
-
-def parse_broad_scan_mode(raw: object) -> BroadScanMode:
-    if isinstance(raw, BroadScanMode):
-        return raw
-    if raw is not None and not isinstance(raw, str):
-        raise ValueError(f"{BROAD_SCAN_SETTING} must be OFF, RECORD or ON, not {raw!r}")
-    value = (raw or "").strip().upper() or BroadScanMode.OFF.value
-    try:
-        return BroadScanMode(value)
-    except ValueError:
-        raise ValueError(f"{BROAD_SCAN_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
-
-
-def broad_scan_mode(environ: Mapping[str, str] | None = None) -> BroadScanMode:
-    """`REALTIME_V3_OPTIONS_BROAD_SCAN`; unset or blank is OFF. Anything but OFF, RECORD or ON raises. RECORD and ON
-    run the same capture; ON says a window-role lane is reading the result (REALTIME_V3_OS_ACTIVITY_INPUT)."""
-    return parse_broad_scan_mode((os.environ if environ is None else environ).get(BROAD_SCAN_SETTING))
 
 
 # ---- observations and changes -----------------------------------------------------------------------------------------
@@ -884,7 +865,6 @@ class BroadScanRecorder:
 
     def __init__(
         self,
-        mode: BroadScanMode | str,
         *,
         rest_trades=None,
         emit: Callable[[str, Mapping[str, object]], None] = _print_line,
@@ -894,7 +874,7 @@ class BroadScanRecorder:
         selector_baseline=None,
         signal_route=None,
     ) -> None:
-        self.mode = parse_broad_scan_mode(mode)
+        self.mode = BroadScanMode.RECORD
         self.rest_trades = rest_trades
         # G106 RB9: the STOCK_SIGNAL route (`options_signal_route.start_signal_route`); None when its switch is OFF,
         # and then nothing below changes (no read, no line, the selector call as before).
@@ -916,8 +896,7 @@ class BroadScanRecorder:
         self._available: bool | None = None
 
     def start(self) -> None:
-        if self.mode is BroadScanMode.OFF:
-            return
+        # The start line keeps its RECORD form (the pass policy, the selector and the trade pass it announces).
         self._safe_emit(BROAD_SCAN_SETTING_EVENT, {
             "mode": self.mode.value, "setting": BROAD_SCAN_SETTING, "version": VERSION, "applied": False,
             "policy": POLICY, "policy_sha256": POLICY_SHA256,
@@ -933,8 +912,6 @@ class BroadScanRecorder:
     # -- the capture's observer ---------------------------------------------------------------------------------------
     def observe_capture(self, captured, *, capture_id, started_at, observed_at, equity_cutoff) -> None:
         """Called by the chain capture after each underlying is stored. Memory only; never raises."""
-        if self.mode is BroadScanMode.OFF:
-            return
         try:
             if self._buffer.equity_cutoff != equity_cutoff:
                 self._buffer = _WindowBuffer(equity_cutoff=equity_cutoff)
@@ -955,11 +932,8 @@ class BroadScanRecorder:
                       cohort_id, clock: Callable[[], datetime], rest_context: Mapping[str, object] | None = None,
                       signal_context: Mapping[str, object] | None = None,
                       ) -> dict[str, object] | None:
-        """OFF: None and nothing else. RECORD: store the window's observations, select, log, and hand the candidates
-        to the targeted trade pass when it is on. `signal_context`: what the RB9 signal route reads with (given only
-        when that route is on). Never raises."""
-        if self.mode is BroadScanMode.OFF:
-            return None
+        """Store the window's observations, select, log, and hand the candidates to the targeted trade pass.
+        `signal_context`: what the RB9 signal route reads with (given only when that route is on). Never raises."""
         started = time.monotonic()
         try:
             return self._record(provider, session_date=session_date, equity_cutoff=equity_cutoff,
@@ -1132,12 +1106,9 @@ class BroadScanRecorder:
             pass
 
 
-def start_broad_scan(mode: BroadScanMode | str | None = None, **kwargs) -> BroadScanRecorder | None:
-    """The scheduler's start: None for OFF (nothing is logged, nothing runs); otherwise the recorder, after its start
-    line."""
-    mode = broad_scan_mode() if mode is None else parse_broad_scan_mode(mode)
-    if mode is BroadScanMode.OFF:
-        return None
+def start_broad_scan(**kwargs) -> BroadScanRecorder:
+    """The scheduler's start: the recorder, after its start line (always: the scan is permanent since switch batch 2;
+    a REALTIME_V3_OPTIONS_BROAD_SCAN value still set is ignored)."""
     if "selector" not in kwargs:
         from .options_broad_selector import SELECTOR_V2, prepare_selector, selector_baseline, selector_policy
 
@@ -1145,13 +1116,13 @@ def start_broad_scan(mode: BroadScanMode | str | None = None, **kwargs) -> Broad
         if kwargs["selector"] == SELECTOR_V2:
             kwargs.setdefault("selector_policy", selector_policy())
             kwargs.setdefault("selector_baseline", selector_baseline())
-    recorder = BroadScanRecorder(mode, **kwargs)
+    recorder = BroadScanRecorder(**kwargs)
     recorder.start()
     return recorder
 
 
 __all__ = [
     "BROAD_SCAN_RECORD_EVENT", "BROAD_SCAN_SETTING", "BroadScanMode", "BroadScanRecorder", "Candidate",
-    "ChainHistory", "ContractChange", "Observation", "POLICY", "POLICY_SHA256", "Selection", "broad_scan_mode",
-    "contract_change", "observation_from_row", "parse_broad_scan_mode", "select_candidates", "start_broad_scan",
+    "ChainHistory", "ContractChange", "Observation", "POLICY", "POLICY_SHA256", "Selection",
+    "contract_change", "observation_from_row", "select_candidates", "start_broad_scan",
 ]

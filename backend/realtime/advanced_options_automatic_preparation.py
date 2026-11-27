@@ -85,12 +85,7 @@ from .advanced_options_same_day_admission import (
     allocate_with_same_day_admission,
     parse_same_day_admission_mode,
 )
-from .advanced_options_product_recognition import (
-    PRODUCT_RECOGNITION_SETTING,
-    ProductRecognitionMode,
-    parse_product_recognition_mode,
-    record_product_recognition,
-)
+from .advanced_options_product_recognition import record_product_recognition
 from .advanced_options_lifecycle import (
     AdvancedOptionsPreparationClaim,
     AdvancedOptionsPreparationExecutor,
@@ -355,7 +350,6 @@ class PostgresAutomaticOptionsPreparationExecutor(
         slot_side_balance: SlotSideBalanceMode | str = SlotSideBalanceMode.OFF,
         stock_same_day: StockSameDayMode | str = StockSameDayMode.OFF,
         same_day_admission: SameDayAdmissionMode | str = SameDayAdmissionMode.OFF,
-        product_recognition: ProductRecognitionMode | str = ProductRecognitionMode.OFF,
     ) -> None:
         # G106 AL8: REALTIME_V3_OPTIONS_SLOT_SIDE_BALANCE (OFF / RECORD / ON); anything else, or not OFF with a
         # non-v4 admission profile, refuses the configuration (the lifecycle service does not start).
@@ -398,19 +392,8 @@ class PostgresAutomaticOptionsPreparationExecutor(
                 f"{SAME_DAY_ADMISSION_SETTING} requires the v4 admission profile"
             )
         self._same_day_admission = same_day_admission
-        # G106 A3: REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION (OFF / RECORD / ON); anything else, or not OFF with a
-        # non-v4 admission profile, refuses the configuration (the lifecycle service does not start).
-        product_recognition = parse_product_recognition_mode(product_recognition)
-        if (
-            product_recognition is not ProductRecognitionMode.OFF
-            and admission_profile_version
-            != V4_ACTIVITY_MOMENTUM_PROFILE_VERSION
-        ):
-            raise ValueError(
-                "automatic Options preparation configuration is invalid: "
-                f"{PRODUCT_RECOGNITION_SETTING} requires the v4 admission profile"
-            )
-        self._product_recognition = product_recognition
+        # G106 A3 (the holiday-week product recognition) is permanent since switch batch 2 (Nov 27 2026; was
+        # REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION): it runs in every v4 allocation, nothing to configure.
         if (
             not isinstance(provider, V2ConnectionProvider)
             or not api_key.strip()
@@ -1396,19 +1379,11 @@ class PostgresAutomaticOptionsPreparationExecutor(
                 ),
                 "same_day_enabled": profile.same_day_enabled,
             }
-        # G106 A3 (REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION): OFF = as it was (no argument, no line); RECORD = the same
-        # resolution, each name's product with the listing to DTE 6 only logged; ON = the evidence carries that
-        # listing, so a daily product keeps its DAILY_EXPIRY buckets in a holiday week. Every later re-resolution
-        # (AL11, the 0DTE admission's limited run) spreads `resolution_arguments`, so they see the same products.
-        product_recognition = getattr(
-            self,
-            "_product_recognition",
-            ProductRecognitionMode.OFF,
-        )
-        if (
-            product_recognition is ProductRecognitionMode.ON
-            and profile.version == V4_ACTIVITY_MOMENTUM_PROFILE_VERSION
-        ):
+        # G106 A3 (permanent since switch batch 2, Nov 27 2026; was REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION=ON): the
+        # evidence carries the listing to DTE 6, so a daily product keeps its DAILY_EXPIRY buckets in a holiday week,
+        # and one OPTIONS_PRODUCT_RECOGNITION_RECORD line names each name's product. Every later re-resolution (AL11,
+        # the 0DTE admission's limited run) spreads `resolution_arguments`, so they see the same products.
+        if profile.version == V4_ACTIVITY_MOMENTUM_PROFILE_VERSION:
             resolution_arguments = {
                 **resolution_arguments,
                 "product_recognition_window": True,
@@ -1420,12 +1395,8 @@ class PostgresAutomaticOptionsPreparationExecutor(
             enabled_strategies=self._enabled_strategies,
             **resolution_arguments,
         )
-        if (
-            product_recognition is not ProductRecognitionMode.OFF
-            and profile.version == V4_ACTIVITY_MOMENTUM_PROFILE_VERSION
-        ):
+        if profile.version == V4_ACTIVITY_MOMENTUM_PROFILE_VERSION:
             record_product_recognition(
-                mode=product_recognition,
                 session_date=claim.session_date,
                 underlyings=claim.option_underlyings,
                 candidates=candidates,

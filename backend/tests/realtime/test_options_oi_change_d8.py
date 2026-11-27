@@ -373,5 +373,6 @@ def test_the_service_in_record_starts_one_recorder(monkeypatch, capsys):
     monkeypatch.setenv(SWITCH, "RECORD")
     monkeypatch.delenv("REALTIME_V3_OPTIONS_LEVELS_STABLE", raising=False)
     calls = _service(monkeypatch, None)
-    assert isinstance(calls[0]["oi_change"], oi.OiChangeRecorder) and calls[0]["levels"] is None
+    assert isinstance(calls[0]["oi_change"], oi.OiChangeRecorder)
+    assert calls[0]["levels"] is not None  # the levels recorder always runs since switch batch 2
     assert capsys.readouterr().err.count("OPTIONS_OI_CHANGE_SETTING ") == 1

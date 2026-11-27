@@ -1,10 +1,8 @@
-"""G106 FU3 (Nov 19): the OS1/OS2 stock-only arm. REALTIME_V3_OS_STOCK_ARM (OFF / RECORD) records, per live OS signal,
-the contract the stock-only expression rule picks (watched, floor, DTE 1-45, |delta| 0.30-0.60, spread <= 10% of mid,
-mid >= $0.25; rank |delta - 0.45|, spread, DTE vs 7-14; first packageable, at most 5 tries) next to today's v2 verdict
-and flow20; REALTIME_V3_OS_PARTICIPATION_CONFIRMATION=STOCK_ONLY makes it the v2 confirmation (ON: one package per
-signal through the existing v2 ON path). OFF must be today: RATIO unchanged, no line."""
-import json
-from dataclasses import replace
+"""G106 FU3 (Nov 19): the OS1/OS2 stock-only arm. The stock-only expression rule (watched, floor, DTE 1-45, |delta|
+0.30-0.60, spread <= 10% of mid, mid >= $0.25; rank |delta - 0.45|, spread, DTE vs 7-14; first packageable, at most 5
+tries); REALTIME_V3_OS_PARTICIPATION_CONFIRMATION=STOCK_ONLY makes it the v2 confirmation (ON: one package per signal
+through the existing v2 ON path). Its RECORD lane (REALTIME_V3_OS_STOCK_ARM, the OS_STOCK_ARM_RECORD line) is retired in
+switch batch 2 (Nov 27 2026): the key is ignored whatever its value; RATIO stays today's, no line."""
 from datetime import date, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -37,22 +35,17 @@ from realtime.advanced_options_os_participation import (
 import realtime.advanced_options_os_stock_arm as arm
 from realtime.advanced_options_os_stock_arm import (
     OS_STOCK_ARM_POLICY_SHA256,
-    OS_STOCK_ARM_SETTING,
-    STOCK_ARM_MAX_LINE_BYTES,
     STOCK_ONLY_EVENT_KEY,
-    OSStockArmMode,
     StockArmContract,
-    StockArmLane,
     StockArmWindow,
-    bounded_stock_arm_document,
-    log_os_stock_arm,
-    os_stock_arm_mode,
     select_stock_expression,
     stock_arm_window,
 )
 from realtime.preflight import DetectorFamily
 
 CONFIRMATION = "REALTIME_V3_OS_PARTICIPATION_CONFIRMATION"
+OLD_KEY = "REALTIME_V3_OS_STOCK_ARM"  # the retired RECORD lane's key (switch batch 2): ignored whatever its value
+OLD_VALUES = [None, "OFF", "RECORD", "ON", "junk"]
 # The v2 policies include the OS zero-DTE gate, permanent ON since r189 (gate-off hashes: RATIO 00cd2392...,
 # FLOW20 42ceeea2..., STOCK_ONLY 71f76120...).
 OS_V2_POLICY_SHA256 = "32a148310e109caac74d71163a87b8b58fcdaac36345e8044aae87a01d260b33"  # RATIO default
@@ -60,7 +53,7 @@ FLOW20_V2_POLICY_SHA256 = "b9e912e63b142805eb5c98a96db517fbd502e0c656c147329ca6d
 STOCK_ARM_SHA256 = "3f9d92c682b576cada1a1c4e02d33cf59fe6a552287e4d4d598672a4f2deda42"  # os_stock_only_expression_v1
 STOCK_ONLY_V2_POLICY_SHA256 = "7b7f0f96ffd252dea7cfe4a8740a5e3ccdbb835736b322af86876bb7373179f9"
 FLOOR = ActivityLiquidityFloorPolicy(minimum_prior_open_interest=100, minimum_day_volume=500)
-SETTINGS = ("REALTIME_V3_OS_PARTICIPATION", OS_STOCK_ARM_SETTING, CONFIRMATION, OS_REFILL_SETTING,
+SETTINGS = ("REALTIME_V3_OS_PARTICIPATION", OLD_KEY, CONFIRMATION, OS_REFILL_SETTING,
             "REALTIME_V3_O1_LIQUIDITY_FLOOR_MIN_OPEN_INTEREST", "REALTIME_V3_O1_LIQUIDITY_FLOOR_MIN_DAY_VOLUME")
 
 
@@ -77,13 +70,30 @@ def _process_start(monkeypatch):
 
 # --- switch, policy, start check --------------------------------------------------------------------------------------
 
-def test_switch_values_and_loud_failure():
-    assert os_stock_arm_mode({}) is OSStockArmMode.OFF
-    assert os_stock_arm_mode({OS_STOCK_ARM_SETTING: " "}) is OSStockArmMode.OFF
-    assert os_stock_arm_mode({OS_STOCK_ARM_SETTING: " record "}) is OSStockArmMode.RECORD
-    for bad in ("ON", "YES", "1", "RECORDED"):
-        with pytest.raises(ValueError, match=OS_STOCK_ARM_SETTING):
-            os_stock_arm_mode({OS_STOCK_ARM_SETTING: bad})
+def _stock_only_policy():
+    return os_participation_policy_from({CONFIRMATION: "STOCK_ONLY"})
+
+
+def test_the_record_lane_is_retired():
+    for name in ("OS_STOCK_ARM_SETTING", "OS_STOCK_ARM_RECORD_EVENT", "OSStockArmMode", "os_stock_arm_mode",
+                 "StockArmLane", "attach_stock_arm", "log_os_stock_arm", "os_stock_arm_document",
+                 "bounded_stock_arm_document", "stock_arm_entry"):
+        assert not hasattr(arm, name), name
+    assert "stock_arm" not in OSParticipationLaneRecord.__dataclass_fields__
+
+
+@pytest.mark.parametrize("old", OLD_VALUES)
+def test_without_stock_only_there_is_no_arm_whatever_the_retired_key_says(monkeypatch, old):
+    from test_os_participation import _plan
+
+    if old is not None:
+        monkeypatch.setenv(OLD_KEY, old)
+    plan = _plan()
+    vertical, _cp = _vertical(SimpleNamespace(underlyer="NVDA", direction=-1), plan.cutoff)
+    assert stock_arm_window(plan, vertical, lambda ticker: True, os_participation_policy()) is None  # RATIO
+    assert stock_arm_window(plan, vertical, lambda ticker: True,
+                            os_participation_policy_from({CONFIRMATION: "FLOW20"})) is None
+    assert stock_arm_window(plan, vertical, lambda ticker: True, _stock_only_policy()).applied is True
 
 
 def test_confirmation_values_policy_hashes_and_parity():
@@ -105,7 +115,7 @@ def test_confirmation_values_policy_hashes_and_parity():
         os_participation_policy_from({CONFIRMATION: "STOCK"})
 
 
-@pytest.mark.parametrize("key,bad,good", ((OS_STOCK_ARM_SETTING, "ON", "RECORD"), (CONFIRMATION, "BOTH", "STOCK_ONLY")))
+@pytest.mark.parametrize("key,bad,good", ((CONFIRMATION, "BOTH", "STOCK_ONLY"),))
 def test_window_service_refuses_to_start_with_an_invalid_value(monkeypatch, key, bad, good):
     from scripts import run_advanced_options_v3_production as cli
 
@@ -118,6 +128,19 @@ def test_window_service_refuses_to_start_with_an_invalid_value(monkeypatch, key,
         cli._docker_service_main(["--docker-service-kind", "WINDOW", "--continuous"])
     monkeypatch.setenv(key, good)
     os_participation_policy.cache_clear()
+    with pytest.raises(AssertionError, match="PROVIDER_REACHED"):
+        cli._docker_service_main(["--docker-service-kind", "WINDOW", "--continuous"])
+
+
+@pytest.mark.parametrize("old", ["ON", "junk", "RECORD"])
+def test_window_service_starts_whatever_the_retired_key_says(monkeypatch, old):
+    from scripts import run_advanced_options_v3_production as cli
+
+    def no_database():
+        raise AssertionError("PROVIDER_REACHED")
+
+    monkeypatch.setattr(cli, "_provider", no_database)
+    monkeypatch.setenv(OLD_KEY, old)
     with pytest.raises(AssertionError, match="PROVIDER_REACHED"):
         cli._docker_service_main(["--docker-service-kind", "WINDOW", "--continuous"])
 
@@ -272,7 +295,7 @@ def _loader(monkeypatch, *, vertical=None, prints=()):
     monkeypatch.setattr(loader, "_packages_for_events", packages)
 
     def apply(mode, *, stock_arm=None, confirmation=None):
-        for key, value in ((OS_STOCK_ARM_SETTING, stock_arm), (CONFIRMATION, confirmation)):
+        for key, value in ((OLD_KEY, stock_arm), (CONFIRMATION, confirmation)):
             if value is None:
                 monkeypatch.delenv(key, raising=False)
             else:
@@ -290,7 +313,7 @@ def test_window_picks_the_nearest_045_delta_watched_contract_with_the_real_solve
     plan = _plan()
     sig = SimpleNamespace(underlyer="NVDA", direction=-1)
     vertical, cp = _vertical(sig, plan.cutoff)
-    stock = stock_arm_window(plan, vertical, lambda ticker: True, os_participation_policy(), OSStockArmMode.RECORD)
+    stock = stock_arm_window(plan, vertical, lambda ticker: True, _stock_only_policy())
     view = OSSignalView("OS2", "s1", "NVDA", -1, plan.cutoff, plan.cutoff + timedelta(minutes=25), True)
     expression = stock.expression(view)
     assert expression["status"] == "TOP" and expression["contract"] == _ticker(sig, "P", 100)
@@ -299,32 +322,32 @@ def test_window_picks_the_nearest_045_delta_watched_contract_with_the_real_solve
     assert expression["eligible"] == 1 and expression["candidates"] == 5
     assert expression["chosen"]["delta_basis"] == "ZERO_RATE" and expression["spot_source"] == "UNDERLYING_TICK"
     no_spot = SimpleNamespace(**{**vars(vertical), "spots": {}})
-    blind = stock_arm_window(plan, no_spot, lambda ticker: True, os_participation_policy(), OSStockArmMode.RECORD)
+    blind = stock_arm_window(plan, no_spot, lambda ticker: True, _stock_only_policy())
     blind_expression = blind.expression(view)  # no spot and no signal bar: no delta, nothing eligible
     assert blind_expression["status"] == "NONE_ELIGIBLE" and blind_expression["reasons"]["SA_DELTA_UNAVAILABLE"] >= 1
     moved = SimpleNamespace(**{**vars(vertical), "spots": {"NVDA": Decimal("104")}})
-    later = stock_arm_window(plan, moved, lambda ticker: True, os_participation_policy(), OSStockArmMode.RECORD)
+    later = stock_arm_window(plan, moved, lambda ticker: True, _stock_only_policy())
     assert later.expression(view)["contract"] == _ticker(sig, "P", 105)
-    assert stock_arm_window(plan, vertical, lambda ticker: True, os_participation_policy(), OSStockArmMode.OFF) is None
+    assert stock_arm_window(plan, vertical, lambda ticker: True, os_participation_policy()) is None
 
 
-# --- loader + executor: OFF parity, RECORD, ON ------------------------------------------------------------------------
+# --- loader + executor: today's parity whatever the retired key says, STOCK_ONLY ON --------------------------------------
 
-def test_off_is_today_no_arm_no_line(monkeypatch, capsys):
+@pytest.mark.parametrize("old", OLD_VALUES)
+def test_ratio_is_today_no_arm_no_line_whatever_the_retired_key_says(monkeypatch, capsys, old):
     apply, sig, lanes, plan = _loader(monkeypatch)
 
     def boom(*args, **kwargs):
-        raise AssertionError("the arm ran with the switch OFF")
+        raise AssertionError("the arm ran without STOCK_ONLY")
 
     monkeypatch.setattr(arm, "StockArmWindow", boom)
-    (os1, identity), (os2, _) = apply(OSParticipationMode.RECORD)
+    (os1, identity), (os2, _) = apply(OSParticipationMode.RECORD, stock_arm=old)
     assert os1 == lanes[DetectorFamily.OS1][0] and identity == ("os1-identity",)
-    assert os1.record.stock_arm is None and os2.record.stock_arm is None
     assert os1.record.policy.policy_sha256 == OS_V2_POLICY_SHA256
     build_advanced_os_executor(DetectorFamily.OS1, os1)(_context(plan.cutoff))
     err = capsys.readouterr().err
     assert "OS_PARTICIPATION_RECORD" in err and "OS_STOCK_ARM_RECORD" not in err
-    (on, on_identity), _ = apply(OSParticipationMode.ON)  # RATIO ON unchanged: no prints, nothing confirmed
+    (on, on_identity), _ = apply(OSParticipationMode.ON, stock_arm=old)  # RATIO ON unchanged: nothing confirmed
     (v2,) = on.invocations
     assert v2.outcome.confirmed_contract is None and v2.package is None
     assert v2.event_id == os_participation_event_id("OS1", str(sig.signal_id), None)
@@ -339,48 +362,13 @@ def _context(cutoff, detector=DetectorFamily.OS1):
     return AdvancedOptionsDetectorContext(gate, receipt, detector, cutoff)
 
 
-def test_record_changes_nothing_and_logs_one_line_per_lane(monkeypatch, capsys):
-    apply, sig, lanes, plan = _loader(monkeypatch)
-    (off, off_identity), _ = apply(OSParticipationMode.RECORD)
-    (os1, identity), (os2, _) = apply(OSParticipationMode.RECORD, stock_arm="RECORD")
-    assert os1 == off == lanes[DetectorFamily.OS1][0] and identity == off_identity == ("os1-identity",)
-    assert os1.record.outcomes == off.record.outcomes  # v2's verdict untouched (RATIO, nothing confirmed)
-    assert isinstance(os1.record.stock_arm, StockArmLane) and os2.record.stock_arm.entries == ()
-    capsys.readouterr()
-    today = build_advanced_os_executor(DetectorFamily.OS1, off)(_context(plan.cutoff))
-    off_err = capsys.readouterr().err
-    with_arm = build_advanced_os_executor(DetectorFamily.OS1, os1)(_context(plan.cutoff))
-    err = capsys.readouterr().err.strip().splitlines()
-    assert with_arm == today
-    assert [line.split(" ", 1)[0] for line in err] == [
-        "OS_PARTICIPATION_RECORD", "OS_PARTICIPATION_WINDOW", "OS_STOCK_ARM_RECORD"]
-    assert "\n".join(err[:2]) == off_err.strip()  # the v2 lines are byte for byte today's
-    document = json.loads(err[2].split(" ", 1)[1])
-    assert len(err[2].encode()) < STOCK_ARM_MAX_LINE_BYTES
-    assert (document["mode"], document["applied"], document["detector"], document["status"]) == (
-        "RECORD", False, "OS1", "OK")
-    assert document["policy_sha256"] == OS_STOCK_ARM_POLICY_SHA256 and document["chain"] == "NOT_READ_IN_WINDOW"
-    assert document["counts"]["signals"] == 1 and document["counts"]["expressed"] == 1
-    (entry,) = document["signals"]
-    assert entry["expression"]["contract"] == _ticker(sig, cp_of(sig), 100)
-    assert entry["v2"] == {"outcome": "UNMATCHED", "contract": None, "packageable": False,
-                           "reasons": ["OSP_NO_WATCHED_PRINT_WITHIN_30_MIN"]}
-    assert entry["flow20"]["confirmed"] is False and entry["first_window"] is True
-    # OS2 lane: one line with no signals; a blocked lane still says why.
-    build_advanced_os_executor(DetectorFamily.OS2, os2)(_context(plan.cutoff, DetectorFamily.OS2))
-    lines = capsys.readouterr().err.strip().splitlines()
-    blocked = json.loads(lines[-1].split(" ", 1)[1])
-    assert lines[-1].startswith("OS_STOCK_ARM_RECORD ") and blocked["status"] == "LANE_BLOCKED"
-    assert blocked["counts"]["signals"] == 0
-
-
-def test_record_with_ratio_or_flow20_keeps_their_outcomes_the_same_objects(monkeypatch):
+def test_ratio_or_flow20_keep_their_outcomes_whatever_the_retired_key_says(monkeypatch):
     apply, sig, lanes, plan = _loader(monkeypatch)
     for confirmation in (None, "FLOW20"):
-        (off, _), _ = apply(OSParticipationMode.ON, confirmation=confirmation)
+        (off, off_identity), _ = apply(OSParticipationMode.ON, confirmation=confirmation)
         (rec, rec_identity), _ = apply(OSParticipationMode.ON, stock_arm="RECORD", confirmation=confirmation)
         assert rec.invocations == off.invocations and rec.record.outcomes == off.record.outcomes
-        assert rec.record.stock_arm.applied is False and rec.record.stock_arm.entries[0]["expression"]["contract"]
+        assert rec_identity == off_identity
 
 
 def test_stock_only_on_packages_the_expression_once_per_signal_and_changes_the_identity(monkeypatch, capsys):
@@ -403,12 +391,9 @@ def test_stock_only_on_packages_the_expression_once_per_signal_and_changes_the_i
     assert evaluation.payload["decision"]["policy_sha256"] == stock_policy
     assert evaluation.payload["decision"]["best"]["basis"] == "STOCK_ONLY"
     assert "refill" not in evaluation.payload["decision"]
-    # The arm's RECORD line under ON shows today's v2 (RATIO) verdict next to the applied expression.
-    (os1_rec, _), _ = apply(OSParticipationMode.ON, stock_arm="RECORD", confirmation="STOCK_ONLY")
-    assert os1_rec.invocations == os1.invocations
-    entry = os1_rec.record.stock_arm.entries[0]
-    assert os1_rec.record.stock_arm.applied is True and entry["v2"]["outcome"] == "UNMATCHED"
-    assert entry["expression"]["contract"] == chosen
+    # The retired RECORD lane's key changes nothing under STOCK_ONLY either.
+    (os1_rec, rec_identity), _ = apply(OSParticipationMode.ON, stock_arm="RECORD", confirmation="STOCK_ONLY")
+    assert os1_rec.invocations == os1.invocations and rec_identity == identity
 
 
 def test_stock_only_reuses_a_stored_package_and_never_builds_a_second_one(monkeypatch):
@@ -448,34 +433,16 @@ def test_stock_only_without_an_expression_is_unconfirmed_with_its_reason(monkeyp
     assert adapters._os_participation_evaluation(DetectorFamily.OS1, v2, plan.cutoff).selection_status == "NOT_SELECTED"
 
 
-# --- size bound, never raise ------------------------------------------------------------------------------------------
+# --- never raise ------------------------------------------------------------------------------------------------------
 
-def test_line_is_bounded_and_says_what_it_trimmed():
-    entry = {"signal_id": "x" * 36, "first_window": True, "v2": {"outcome": "UNMATCHED"}, "flow20": None,
-             "expression": {"status": "TOP", "contract": "O:NVDA261127P00098000",
-                            "ranked": [{"contract": "O:NVDA261127P%08d" % n, "pad": "y" * 600} for n in range(3)],
-                            "losers": [{"contract": "z" * 30}] * 5, "reasons": {f"SA_{n}": n for n in range(8)}}}
-    document = {"contract": "os-stock-arm-record-v1", "signals": [dict(entry) for _ in range(12)]}
-    bounded = bounded_stock_arm_document(document)
-    assert len(json.dumps(bounded, sort_keys=True).encode()) <= STOCK_ARM_MAX_LINE_BYTES
-    assert bounded["trimmed"] == ["RANKED_AND_LOSERS"] and len(bounded["signals"]) == 12
-    assert "ranked" in document["signals"][0]["expression"]  # the input is not mutated
-    huge = {"contract": "os-stock-arm-record-v1", "signals": [dict(entry, pad="q" * 2000) for _ in range(12)]}
-    bounded = bounded_stock_arm_document(huge)
-    assert len(json.dumps(bounded, sort_keys=True).encode()) <= STOCK_ARM_MAX_LINE_BYTES
-    assert bounded["trimmed"][-1].startswith("SIGNALS_DROPPED:") and len(bounded["signals"]) < 12
-    small = {"contract": "os-stock-arm-record-v1", "signals": [entry]}
-    assert bounded_stock_arm_document(small) is small
-
-
-def test_record_never_raises(monkeypatch, capsys):
+def test_the_arm_never_raises(monkeypatch, capsys):
     from test_os_participation import _plan
 
     plan = _plan()
-    policy = os_participation_policy()
+    policy = _stock_only_policy()
     # A broken contract row: no contracts, the reason on the line, the window goes on.
     broken = SimpleNamespace(contracts=(SimpleNamespace(instrument_id=1),), quotes={}, spots={})
-    stock = stock_arm_window(plan, broken, lambda ticker: True, policy, OSStockArmMode.RECORD)
+    stock = stock_arm_window(plan, broken, lambda ticker: True, policy)
     assert stock.inputs_status == "STOCK_ARM_INPUTS_FAILED:AttributeError" and stock.by_underlying == {}
     # The solver raising on every contract: no delta, nothing eligible, the signal still has its entry.
     vertical, _ = _vertical(SimpleNamespace(underlyer="NVDA", direction=-1), plan.cutoff)
@@ -487,26 +454,17 @@ def test_record_never_raises(monkeypatch, capsys):
     original = o3.value_leg
     monkeypatch.setattr(o3, "value_leg", solver_down)
     view0 = OSSignalView("OS2", "s0", "NVDA", -1, plan.cutoff, plan.cutoff + timedelta(minutes=25), True)
-    down = stock_arm_window(plan, vertical, lambda ticker: True, policy, OSStockArmMode.RECORD).expression(view0)
+    down = stock_arm_window(plan, vertical, lambda ticker: True, policy).expression(view0)
     assert down["status"] == "NONE_ELIGIBLE" and down["reasons"]["SA_DELTA_UNAVAILABLE"] >= 1
     monkeypatch.setattr(o3, "value_leg", original)
-    # The arm failing for a signal: its entry says ERROR, the outcome is the same object.
-    stock = stock_arm_window(plan, vertical, lambda ticker: True, policy, OSStockArmMode.RECORD)
+    # The arm failing for a signal: no expression, so STOCK_ONLY leaves it unconfirmed with its reason; nothing raises
+    # and nothing is printed (the RECORD line is retired).
+    stock = stock_arm_window(plan, vertical, lambda ticker: True, policy)
     monkeypatch.setattr(StockArmWindow, "delta", lambda self, row, spot: 1 / 0)
     view = OSSignalView("OS2", "s1", "NVDA", -1, plan.cutoff, plan.cutoff + timedelta(minutes=25), True)
     outcome = evaluate_os_participation(view, {}, cutoff=plan.cutoff, policy=policy)
-    (same,) = stock.apply("OS2", (), (outcome,))
-    assert same is outcome
-    entry = stock.lanes["OS2"].entries[0]
-    assert entry["expression"]["status"] == "ERROR" and "ZeroDivisionError" in entry["expression"]["error"]
-    record = OSParticipationLaneRecord("OS2", OSParticipationMode.RECORD, policy, plan.cutoff, outcomes=(outcome,),
-                                       stock_arm=stock.lanes["OS2"])
     capsys.readouterr()
-    log_os_stock_arm(record)
-    assert json.loads(capsys.readouterr().err.split(" ", 1)[1])["signals"][0]["expression"]["status"] == "ERROR"
-    monkeypatch.setattr(arm, "os_stock_arm_document", lambda record: {}["missing"])
-    log_os_stock_arm(record)
-    line = capsys.readouterr().err.strip()
-    assert line.startswith("OS_STOCK_ARM_RECORD ") and '"status": "RECORD_FAILED"' in line
-    log_os_stock_arm(replace(record, stock_arm=None))
+    (decided,) = stock.apply("OS2", (), (outcome,))
+    assert decided.confirmed_contract is None and decided.reasons == ("OSP_STOCK_ONLY_NO_EXPRESSION",)
+    assert decided.best["status"] == "ERROR"
     assert capsys.readouterr().err == ""

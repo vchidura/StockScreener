@@ -1,9 +1,8 @@
 """G106 levels and context (Nov 18): dealer gamma and delta levels per name per Options window, RECORD only.
 
-`REALTIME_V3_OPTIONS_LEVELS` (options-scheduler): OFF (default) = no SQL, no line, the cycle result unchanged; RECORD =
-after each window's chain capture one read-only transaction and one `OPTIONS_LEVELS_RECORD` line per name (the OV1
-page's numbers) plus one `OPTIONS_LEVELS_RECORD_WINDOW` line; ON = accepted, behaves as RECORD (no consumer yet) with an
-ON_UNAVAILABLE line and a DEGRADED fault; anything else refuses start."""
+Permanent since switch batch 2 (Nov 27 2026; was `REALTIME_V3_OPTIONS_LEVELS=RECORD` on the options-scheduler; the key
+is ignored now): after each window's chain capture one read-only transaction and one `OPTIONS_LEVELS_RECORD` line per
+name (the OV1 page's numbers) plus one `OPTIONS_LEVELS_RECORD_WINDOW` line. No start line, no ON_UNAVAILABLE fault."""
 from __future__ import annotations
 
 import importlib
@@ -23,7 +22,7 @@ from realtime.options_exposure_read import _ROW_NAMES, build_exposure_chain, com
 
 UTC = timezone.utc
 SESSION = date(2026, 11, 17)
-SWITCH = levels.LEVELS_SETTING
+SWITCH = "REALTIME_V3_OPTIONS_LEVELS"  # the retired key (switch batch 2): ignored whatever its value
 CUTOFF = datetime(2026, 11, 17, 18, 30, tzinfo=UTC)
 OBSERVED = CUTOFF + timedelta(seconds=70)
 
@@ -148,74 +147,64 @@ class Lines:
         return document
 
 
-def recorder(mode, lines, **kwargs):
-    return levels.OptionsLevelsRecorder(mode, emit=lines.emit, fault=lines.fault, **kwargs)
+def recorder(lines, **kwargs):
+    return levels.OptionsLevelsRecorder(emit=lines.emit, fault=lines.fault, **kwargs)
 
 
-# ---- the switch ---------------------------------------------------------------------------------------------------------
+# ---- permanent (switch batch 2): the retired key is ignored, never refused --------------------------------------------
 
-@pytest.mark.parametrize("raw, expected", [
-    (None, "OFF"), ("", "OFF"), ("  ", "OFF"), ("off", "OFF"), (" Record ", "RECORD"), ("on", "ON"), ("ON", "ON"),
-])
-def test_mode_values(raw, expected):
-    environ = {} if raw is None else {SWITCH: raw}
-    assert levels.options_levels_mode(environ).value == expected
+OLD_VALUES = [None, "OFF", "RECORD", "ON", "junk"]
 
 
-@pytest.mark.parametrize("raw", ["SHADOW", "1", "true", "RECORD_ONLY", "ENABLED"])
-def test_invalid_mode_raises_naming_the_key(raw):
-    with pytest.raises(ValueError, match=SWITCH):
-        levels.options_levels_mode({SWITCH: raw})
-    with pytest.raises(ValueError, match=SWITCH):
-        levels.start_options_levels(raw)
+def _old_key(monkeypatch, old):
+    if old is None:
+        monkeypatch.delenv(SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(SWITCH, old)
 
 
-def test_a_non_text_value_is_refused():
-    with pytest.raises(ValueError, match=SWITCH):
-        levels.parse_options_levels_mode(1)
+@pytest.mark.parametrize("old", OLD_VALUES)
+def test_the_recorder_always_starts_as_record_whatever_the_retired_key_says(monkeypatch, capsys, old):
+    _old_key(monkeypatch, old)
+    started = levels.start_options_levels()
+    assert isinstance(started, levels.OptionsLevelsRecorder) and started.mode is levels.LevelsMode.RECORD
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""  # no OPTIONS_LEVELS_SETTING line, no ON_UNAVAILABLE fault
+    lines = Lines()
+    record = recorder(lines)
+    record.start()
+    assert lines.lines == [] and lines.faults == []
+    result = record.record_window(Provider(Cursor(window_script({"SPY": chain_rows("SPY")}))), session_date=SESSION,
+                                  equity_cutoff=CUTOFF, window_id="w")
+    assert result["mode"] == "RECORD" and lines.named()["SPY"]["mode"] == "RECORD"
 
 
-def test_the_options_scheduler_refuses_to_start_on_an_invalid_value(monkeypatch):
+@pytest.mark.parametrize("old", OLD_VALUES)
+def test_the_options_scheduler_starts_whatever_the_retired_key_says(monkeypatch, old):
     from realtime.migrations import EXPECTED_V2_DATABASE_NAME
 
     script = importlib.import_module("scripts.run_advanced_options_v3_scheduler")
     argv = ["--database", EXPECTED_V2_DATABASE_NAME, "--confirm-database-name", EXPECTED_V2_DATABASE_NAME,
             "--continuous", "--execute"]
-    monkeypatch.setenv(SWITCH, "SHADOW")
-    with pytest.raises(ValueError, match=SWITCH):
-        script.parse_args(argv)
-    for good in ("", "OFF", "RECORD", "ON", "record"):
-        monkeypatch.setenv(SWITCH, good)
-        assert script.parse_args(argv).continuous
+    _old_key(monkeypatch, old)
+    assert script.parse_args(argv).continuous
 
 
-# ---- OFF ----------------------------------------------------------------------------------------------------------------
-
-def test_off_runs_nothing_and_logs_nothing(monkeypatch, capsys):
-    monkeypatch.delenv(SWITCH, raising=False)
-    assert levels.start_options_levels("OFF") is None
-    assert levels.start_options_levels(None) is None
-    monkeypatch.setenv(SWITCH, " off ")
-    assert levels.start_options_levels(None) is None
-    lines = Lines()
-    off = recorder("OFF", lines)
-    off.start()
-    provider = Provider(Cursor([]))
-    assert off.record_window(provider, session_date=SESSION, equity_cutoff=CUTOFF, window_id="w") is None
-    assert provider.transactions == [] and lines.lines == [] and lines.faults == []
-    captured = capsys.readouterr()
-    assert captured.out == "" and captured.err == ""
+def test_the_switch_is_gone():
+    assert [member.value for member in levels.LevelsMode] == ["RECORD"]
+    for name in ("LEVELS_SETTING", "LEVELS_SETTING_EVENT", "LEVELS_ON_UNAVAILABLE_EVENT", "options_levels_mode",
+                 "parse_options_levels_mode"):
+        assert not hasattr(levels, name), name
+    assert not hasattr(levels.OptionsLevelsRecorder, "attach_observer")  # the I-LEVEL hook is retired too
 
 
 # ---- RECORD -------------------------------------------------------------------------------------------------------------
 
 def test_record_logs_the_pages_levels_per_name_from_one_read_only_transaction():
     lines = Lines()
-    record = recorder("RECORD", lines)
+    record = recorder(lines)
     record.start()
-    assert lines.events() == [levels.LEVELS_SETTING_EVENT]
-    assert lines.lines[0][1] == {"applied": False, "mode": "RECORD", "scope": "all", "setting": SWITCH,
-                                 "version": levels.VERSION, "weight": "oi"}
+    assert lines.events() == []  # no start line since switch batch 2
     spy, qqq = chain_rows("SPY"), chain_rows("QQQ", spot=200.0)
     qqq = [{**row, "strike_price": row["strike_price"] * 2} for row in qqq]
     cursor = Cursor(window_script({"SPY": spy, "QQQ": qqq}, earlier={"SPY": 7}))
@@ -279,7 +268,7 @@ def test_record_logs_the_pages_levels_per_name_from_one_read_only_transaction():
 
 def test_a_name_whose_capture_is_not_complete_is_not_read():
     lines = Lines()
-    record = recorder("RECORD", lines)
+    record = recorder(lines)
     cursor = Cursor(window_script({"SPY": chain_rows("SPY"), "QQQ": chain_rows("QQQ")}, captures=[
         ("QQQ", "PARTIAL", OBSERVED), ("SPY", "COMPLETE", OBSERVED), ("SPY", "FAILED", OBSERVED - timedelta(seconds=9)),
     ]))
@@ -292,7 +281,7 @@ def test_a_name_whose_capture_is_not_complete_is_not_read():
 
 def test_rows_overwritten_by_a_newer_capture_are_unavailable_not_mixed():
     lines = Lines()
-    record = recorder("RECORD", lines)
+    record = recorder(lines)
     script = window_script({"SPY": chain_rows("SPY")})
     script[1] = ("GROUP BY observed_at", [(OBSERVED + timedelta(minutes=5), 10)])
     cursor = Cursor(script)
@@ -304,7 +293,7 @@ def test_rows_overwritten_by_a_newer_capture_are_unavailable_not_mixed():
 
 def test_a_capture_without_spot_is_unavailable():
     lines = Lines()
-    record = recorder("RECORD", lines)
+    record = recorder(lines)
     rows = [{**row, "spot": None, "underlying_price": None} for row in chain_rows("SPY")]
     record.record_window(Provider(Cursor(window_script({"SPY": rows}))), session_date=SESSION, equity_cutoff=CUTOFF,
                          window_id="w")
@@ -313,7 +302,7 @@ def test_a_capture_without_spot_is_unavailable():
 
 def test_a_chain_without_open_interest_is_the_pages_unavailable_reason():
     lines = Lines()
-    record = recorder("RECORD", lines)
+    record = recorder(lines)
     rows = [{**row, "open_interest": 0} for row in chain_rows("SPY")]
     record.record_window(Provider(Cursor(window_script({"SPY": rows}))), session_date=SESSION, equity_cutoff=CUTOFF,
                          window_id="w")
@@ -324,27 +313,13 @@ def test_a_chain_without_open_interest_is_the_pages_unavailable_reason():
 
 def test_a_window_without_a_complete_capture_reads_nothing():
     lines = Lines()
-    record = recorder("RECORD", lines)
+    record = recorder(lines)
     provider = Provider(Cursor([]))
     result = record.record_window(provider, session_date=SESSION, equity_cutoff=CUTOFF, window_id="w",
                                   breadth={"status": "FAILED", "reason": "x"})
     assert provider.transactions == [] and result["status"] == "RECORDED" and result["recorded"] == 0
     assert lines.events() == [levels.LEVELS_WINDOW_EVENT]
     assert lines.window()["read"] == "SKIPPED_NO_COMPLETE_CAPTURE"
-
-
-def test_on_is_accepted_but_records_only():
-    lines = Lines()
-    on = recorder("ON", lines)
-    on.start()
-    assert lines.events() == [levels.LEVELS_SETTING_EVENT, levels.LEVELS_ON_UNAVAILABLE_EVENT]
-    assert lines.lines[1][1] == {"behaves_as": "RECORD", "mode": "ON", "reason": "NO_CONSUMER"}
-    (fault,) = lines.faults
-    assert fault["severity"] == "DEGRADED" and fault["kind"] == "OPTIONS_LEVELS_ON_UNAVAILABLE"
-    provider = Provider(Cursor(window_script({"SPY": chain_rows("SPY")})))
-    result = on.record_window(provider, session_date=SESSION, equity_cutoff=CUTOFF, window_id="w")
-    assert result["mode"] == "ON" and result["applied"] is False and result["recorded"] == 1
-    assert lines.named()["SPY"]["mode"] == "ON" and provider.transactions == [("app", {"read_only": True})]
 
 
 # ---- failures -----------------------------------------------------------------------------------------------------------
@@ -355,7 +330,7 @@ def test_on_is_accepted_but_records_only():
 ])
 def test_a_failed_transaction_is_one_failed_line_and_one_fault_and_never_raises(error, reason):
     lines = Lines()
-    record = recorder("RECORD", lines)
+    record = recorder(lines)
     result = record.record_window(Provider(error=error), session_date=SESSION, equity_cutoff=CUTOFF, window_id="w")
     assert result["status"] == "FAILED" and result["reason"] == reason
     assert lines.events() == [levels.LEVELS_RECORD_FAILED_EVENT]
@@ -367,7 +342,7 @@ def test_a_failed_transaction_is_one_failed_line_and_one_fault_and_never_raises(
 
 def test_a_failed_captures_read_is_a_failed_window():
     lines = Lines()
-    record = recorder("RECORD", lines)
+    record = recorder(lines)
     cursor = Cursor([("rt.option_breadth_captures", RuntimeError("canceling statement due to statement timeout"))])
     result = record.record_window(Provider(cursor), session_date=SESSION, equity_cutoff=CUTOFF, window_id="w")
     assert result["status"] == "FAILED" and lines.events() == [levels.LEVELS_RECORD_FAILED_EVENT]
@@ -375,7 +350,7 @@ def test_a_failed_captures_read_is_a_failed_window():
 
 def test_one_names_failed_read_rolls_back_to_its_savepoint_and_the_others_are_recorded():
     lines = Lines()
-    record = recorder("RECORD", lines)
+    record = recorder(lines)
     cursor = Cursor(window_script({"SPY": chain_rows("SPY"), "QQQ": chain_rows("QQQ")},
                                   rows_error={"QQQ": RuntimeError("canceling statement due to statement timeout")}))
     result = record.record_window(Provider(cursor), session_date=SESSION, equity_cutoff=CUTOFF, window_id="w")
@@ -399,7 +374,7 @@ def test_one_names_failed_computation_is_that_names_line_only():
             raise FloatingPointError("bad chain")
         return real(chain)
 
-    record = recorder("RECORD", lines, levels=flaky)
+    record = recorder(lines, levels=flaky)
     result = record.record_window(Provider(Cursor(window_script({"SPY": chain_rows("SPY"), "QQQ": chain_rows("QQQ")}))),
                                   session_date=SESSION, equity_cutoff=CUTOFF, window_id="w")
     assert result["recorded"] == 1 and result["failed"] == 1
@@ -413,7 +388,7 @@ def test_an_emit_that_raises_never_escapes():
     def broken(event, document):
         raise OSError("stderr closed")
 
-    record = levels.OptionsLevelsRecorder("RECORD", emit=broken, fault=lambda **kwargs: faults.append(kwargs))
+    record = levels.OptionsLevelsRecorder(emit=broken, fault=lambda **kwargs: faults.append(kwargs))
     record.start()  # the start line is best effort
     result = record.record_window(Provider(Cursor(window_script({"SPY": chain_rows("SPY")}))), session_date=SESSION,
                                   equity_cutoff=CUTOFF, window_id="w")
@@ -427,7 +402,7 @@ def test_every_line_stays_under_the_docker_limit():
     names = ["AAPL", "AMD", "AMZN", "AVGO", "COIN", "GOOGL", "IWM", "MSFT", "MSTR", "MU", "NFLX", "NVDA", "PLTR",
              "QQQ", "SPY", "TSLA"]
     lines = Lines()
-    record = recorder("RECORD", lines)
+    record = recorder(lines)
     record.record_window(Provider(Cursor(window_script({name: chain_rows(name) for name in names}))),
                          session_date=SESSION, equity_cutoff=CUTOFF, window_id="w")
     assert len(lines.named()) == 16 and lines.window()["recorded"] == 16
@@ -511,14 +486,9 @@ def _attached_cycle(monkeypatch, *, script=(), **cycle_kwargs):
     return result, provider, cursor
 
 
-def test_off_leaves_the_cycle_byte_identical(monkeypatch, capsys):
-    baseline, base_provider, base_cursor = _attached_cycle(monkeypatch)
-    assert baseline["status"] == "ATTACHED"
-    off, off_provider, off_cursor = _attached_cycle(monkeypatch, levels=levels.start_options_levels("OFF"))
-    assert json.dumps(off, sort_keys=True) == json.dumps(baseline, sort_keys=True)
-    assert list(off) == list(baseline) and "levels" not in off
-    assert off_cursor.statements == base_cursor.statements
-    assert off_provider.transactions == base_provider.transactions
+def test_a_cycle_without_the_recorder_has_no_levels_key(monkeypatch, capsys):
+    baseline, _base_provider, _base_cursor = _attached_cycle(monkeypatch)
+    assert baseline["status"] == "ATTACHED" and "levels" not in baseline
     captured = capsys.readouterr()
     assert captured.out == "" and captured.err == ""
 
@@ -528,7 +498,7 @@ def test_record_adds_one_key_and_one_read_only_transaction(monkeypatch):
     lines = Lines()
     observed = NOW + timedelta(seconds=60)
     script = window_script({"SPY": chain_rows("SPY", observed=observed)}, captures=[("SPY", "COMPLETE", observed)])
-    result, provider, cursor = _attached_cycle(monkeypatch, script=script, levels=recorder("RECORD", lines))
+    result, provider, cursor = _attached_cycle(monkeypatch, script=script, levels=recorder(lines))
     assert {key: value for key, value in result.items() if key != "levels"} == baseline
     assert result["levels"]["status"] == "RECORDED" and result["levels"]["recorded"] == 1
     assert provider.transactions[len(base_provider.transactions):] == [("app", {"read_only": True})]
@@ -538,24 +508,17 @@ def test_record_adds_one_key_and_one_read_only_transaction(monkeypatch):
     assert lines.named()["SPY"]["observed_at"] == observed.isoformat()
 
 
-def test_levels_run_after_the_slot_rotation_and_both_keys_are_kept(monkeypatch):
-    order = []
-
-    class Rotation:
-        def record_window(self, *args, **kwargs):
-            order.append("slot_rotation")
-            return {"status": "RECORDED"}
-
+def test_levels_get_the_breadth_and_the_slot_rotation_key_is_gone(monkeypatch):
     class Levels:
         def record_window(self, provider, **kwargs):
-            order.append("levels")
             assert set(kwargs) == {"session_date", "equity_cutoff", "window_id", "breadth"}
             assert kwargs["breadth"] == {"SPY": {"state": "COMPLETE", "contracts": 1, "pages": 1, "seconds": 1.0}}
             return {"status": "RECORDED"}
 
-    result, _provider, _cursor = _attached_cycle(monkeypatch, slot_rotation=Rotation(), levels=Levels())
-    assert order == ["slot_rotation", "levels"]
-    assert result["slot_rotation"] == {"status": "RECORDED"} and result["levels"] == {"status": "RECORDED"}
+    result, _provider, _cursor = _attached_cycle(monkeypatch, levels=Levels())
+    assert result["levels"] == {"status": "RECORDED"} and "slot_rotation" not in result and "ilevel" not in result
+    with pytest.raises(TypeError):  # the retired AL10 / I-LEVEL recorders are no longer cycle arguments
+        _attached_cycle(monkeypatch, slot_rotation=object())
 
 
 def test_a_recorder_that_raises_never_fails_the_cycle(monkeypatch):
@@ -571,7 +534,7 @@ def test_a_recorder_that_raises_never_fails_the_cycle(monkeypatch):
 def test_a_failing_read_is_a_failed_line_and_the_cycle_continues(monkeypatch):
     lines = Lines()
     script = [("rt.option_breadth_captures", RuntimeError("canceling statement due to statement timeout"))]
-    result, _provider, _cursor = _attached_cycle(monkeypatch, script=script, levels=recorder("RECORD", lines))
+    result, _provider, _cursor = _attached_cycle(monkeypatch, script=script, levels=recorder(lines))
     assert result["status"] == "ATTACHED" and result["levels"]["status"] == "FAILED"
     assert lines.events() == [levels.LEVELS_RECORD_FAILED_EVENT]
     assert lines.faults[0]["kind"] == "OPTIONS_LEVELS_RECORD_FAILED"
@@ -625,24 +588,11 @@ def _service(monkeypatch, value):
     return calls
 
 
-@pytest.mark.parametrize("value", [None, "", "OFF"])
-def test_the_service_off_passes_no_recorder_and_logs_no_line(monkeypatch, capsys, value):
+@pytest.mark.parametrize("value", [*OLD_VALUES, ""])
+def test_the_service_always_starts_one_recorder_whatever_the_retired_key_says(monkeypatch, capsys, value):
     calls = _service(monkeypatch, value)
-    assert calls[0]["levels"] is None and calls[0]["slot_rotation"] is None
-    assert "OPTIONS_LEVELS" not in capsys.readouterr().err
-
-
-def test_the_service_in_record_starts_one_recorder(monkeypatch, capsys):
-    calls = _service(monkeypatch, "RECORD")
     assert isinstance(calls[0]["levels"], levels.OptionsLevelsRecorder)
-    assert calls[0]["levels"].mode is levels.LevelsMode.RECORD and calls[0]["slot_rotation"] is None
+    assert calls[0]["levels"].mode is levels.LevelsMode.RECORD
+    assert "slot_rotation" not in calls[0] and "ilevel" not in calls[0]
     err = capsys.readouterr().err
-    assert err.count("OPTIONS_LEVELS_SETTING ") == 1 and "ON_UNAVAILABLE" not in err
-
-
-def test_the_service_in_on_records_and_says_so(monkeypatch, capsys):
-    calls = _service(monkeypatch, "on")
-    assert calls[0]["levels"].mode is levels.LevelsMode.ON
-    err = capsys.readouterr().err
-    assert err.count("OPTIONS_LEVELS_SETTING ") == 1 and err.count("OPTIONS_LEVELS_ON_UNAVAILABLE ") == 1
-    assert '"kind": "OPTIONS_LEVELS_ON_UNAVAILABLE"' in err  # the DEGRADED fault line
+    assert "OPTIONS_LEVELS_SETTING" not in err and "ON_UNAVAILABLE" not in err

@@ -378,8 +378,10 @@ def test_executor_off_and_record_are_byte_identical_with_the_same_sub_switch_lin
     assert reads == off_reads  # the previous-session chain is read once (AL11) or not at all
     assert [line for line in lines if line[0] != SAME_DAY_ADMISSION_RECORD_EVENT] == off_lines
     if record == "OFF":
-        # AL11 (permanent since r189) logs its lines in every run; nothing else is logged with every switch OFF.
-        assert lines == off_lines and {event for event, _doc in lines} == {SLOT_SELECTION_RECORD_EVENT}
+        # AL11 (permanent since r189) and the A3 product recognition (permanent since switch batch 2) log their lines in
+        # every run; nothing else is logged with every switch OFF.
+        assert lines == off_lines and {event for event, _doc in lines} == {
+            SLOT_SELECTION_RECORD_EVENT, "OPTIONS_PRODUCT_RECOGNITION_RECORD"}
     else:
         assert lines[-1][0] == SAME_DAY_ADMISSION_RECORD_EVENT or any(
             event == SAME_DAY_ADMISSION_RECORD_EVENT for event, _doc in lines)

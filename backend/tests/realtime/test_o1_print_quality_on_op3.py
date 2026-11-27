@@ -258,16 +258,17 @@ def test_on_alone_without_the_floor_or_the_other_gates(monkeypatch):
         assert rows[key].payload["reasons"] == [O1PQ_MULTI_LEG_TRIGGER]
 
 
-def test_on_the_aggressor_side_judges_only_what_the_gate_kept(monkeypatch, capsys):
+def test_on_no_aggressor_side_follows_the_gate_whatever_the_retired_key_says(monkeypatch, capsys):
+    """Switch batch 2: the AL7 gate is retired, so the v3 findings carry no aggressor evidence and no O1_AGGRESSOR_*
+    line is written, even with the old key at ON; the print-quality gate decides as before."""
+    _lane, baseline = _window(monkeypatch, "ON")
+    capsys.readouterr()
     _lane, result = _window(monkeypatch, "ON", aggressor="ON")
+    assert result == baseline
     rows = _by_event(result)
-    assert rows[CALL_EARLY].payload["aggressor"] is None and rows[PUT].payload["aggressor"] is None
-    assert rows[CALL_LATE].payload["aggressor"]["aggressor_class"] == "BOUGHT"
+    assert all(row.payload["aggressor"] is None for row in rows.values())
     assert rows[CALL_LATE].selection_status == "SELECTED"
-    err = capsys.readouterr().err
-    window = [json.loads(line.split(" ", 1)[1]) for line in err.splitlines()
-              if line.startswith("O1_AGGRESSOR_WINDOW ")][0]
-    assert window["detected"] == 1  # call-late only: call-early and the put were dropped before the aggressor side
+    assert "O1_AGGRESSOR" not in capsys.readouterr().err
 
 
 def test_on_identity_joins_the_flags_and_off_record_keep_it(monkeypatch):

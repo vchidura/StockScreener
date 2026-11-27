@@ -140,11 +140,7 @@ from .database_access_v2 import (
     V2ConnectionProvider,
 )
 from .materialization import MaterializerShardMap, initial_materializer_state
-from .options_late_start import (
-    consumer_start_from_first_frame_mode,
-    options_first_frame_start,
-    options_late_start_point,
-)
+from .options_late_start import options_late_start_point
 from .journal import PersistentRawJournalReader, RawJournalReader
 from .migrations import EXPECTED_V2_DATABASE_NAME
 from .normalizer import InstrumentAdmission, NORMALIZER_VERSION
@@ -2563,9 +2559,6 @@ def _run_market_state(
     stop_event,
     session_state=None,
 ):
-    # G102 R67 follow-up (OP5 companion): REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME (OFF / ON); an invalid value
-    # stops the role here, before anything is claimed (see realtime/options_late_start.py).
-    first_frame_mode = consumer_start_from_first_frame_mode(environment)
     control = binding.enrollment.control_plane
     owner_id, owner_epoch = _lease(
         provider,
@@ -2623,22 +2616,11 @@ def _run_market_state(
     # offset 0 (see realtime/options_late_start.py). Permanent since r189 (was REALTIME_V3_OPTIONS_LATE_START=ON on
     # market-state, live since Nov 13).
     late_start = v3_loop
-    # G102 R67 follow-up: with REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME=ON and a journal younger than five minutes
-    # they start at offset 0 (the stream's first frame) instead: no late point, so no window is skipped. OFF reads
-    # nothing.
-    from_first_frame, journal_started_at = (
-        options_first_frame_start(source.path, first_frame_mode)
-        if late_start
-        else (False, None)
-    )
-    if journal_started_at is not None:
-        _LOGGER.warning(
-            "advanced_options_market_state_first_frame_start from_first_frame=%s journal_started_at=%s",
-            from_first_frame, journal_started_at.isoformat(),
-        )
+    # G102 R67 follow-up: the first-frame start (REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME) is removed in switch
+    # batch 2; it never applied live, the late start always ran.
     late_point = (
         options_late_start_point(source.path)
-        if late_start and not from_first_frame
+        if late_start
         else None
     )
     if late_point is not None and late_point[2] > 0:
@@ -3689,9 +3671,6 @@ def _run_flow(
     stop_event,
     session_state=None,
 ):
-    # G102 R67 follow-up (OP5 companion): REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME (OFF / ON) is applied by the flow
-    # stage's start (stage_runners_options._start_session); an invalid value stops the role here, before anything runs.
-    consumer_start_from_first_frame_mode(environment)
     control = binding.enrollment.control_plane
     _owner_id, owner_epoch = _lease(
         provider,

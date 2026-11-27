@@ -32,8 +32,8 @@ the provider's delta (RB1). Numbers in `options/policies/options_signal_route_v1
 | OFF (default, unset, blank) | nothing: no read, no line, no key in any document; the selector call is the one before |
 | RECORD | signals and contracts computed, one `OPTIONS_SIGNAL_ROUTE_RECORD` line per window; selection unchanged |
 | ON | the same, and the chosen contracts are passed as `stock_signal` to the selector, so the trade pass fetches them |
-Any other value, or RECORD / ON without REALTIME_V3_OPTIONS_BROAD_SCAN RECORD / ON, stops the scheduler at start; so
-does a policy file whose content is not the pinned one. Never fails a capture, a window or a cycle: a failed read or
+Any other value stops the scheduler at start (the broad scan it runs inside always runs since switch batch 2); so does
+a policy file whose content is not the pinned one. Never fails a capture, a window or a cycle: a failed read or
 computation requests nothing and says why on the line.
 """
 from __future__ import annotations
@@ -107,16 +107,10 @@ def parse_signal_route_mode(raw: object) -> SignalRouteMode:
 
 
 def signal_route_mode(environ: Mapping[str, str] | None = None) -> SignalRouteMode:
-    """`REALTIME_V3_OPTIONS_SIGNAL_ROUTE`; unset or blank is OFF. RECORD / ON without the broad scan raises: the route
-    runs inside it."""
+    """`REALTIME_V3_OPTIONS_SIGNAL_ROUTE`; unset or blank is OFF; anything but OFF, RECORD or ON raises. The route runs
+    inside the broad scan, which always runs (switch batch 2)."""
     environment = os.environ if environ is None else environ
-    mode = parse_signal_route_mode(environment.get(SIGNAL_ROUTE_SETTING))
-    if mode is not SignalRouteMode.OFF:
-        from .options_broad_scan import BROAD_SCAN_SETTING, BroadScanMode, broad_scan_mode
-
-        if broad_scan_mode(environment) is BroadScanMode.OFF:
-            raise ValueError(f"{SIGNAL_ROUTE_SETTING}={mode.value} needs {BROAD_SCAN_SETTING}=RECORD or ON")
-    return mode
+    return parse_signal_route_mode(environment.get(SIGNAL_ROUTE_SETTING))
 
 
 # ---- the policy -------------------------------------------------------------------------------------------------------
@@ -226,7 +220,7 @@ def signal_route_policy() -> SignalRoutePolicy:
 
 
 def prepare_signal_route(environ: Mapping[str, str] | None = None) -> SignalRouteMode:
-    """The scheduler's start check: the switch (raises when invalid or without the broad scan); RECORD / ON also read
+    """The scheduler's start check: the switch (raises when invalid); RECORD / ON also read
     and check the policy file here, so a broken file stops the service at start, never a window."""
     mode = signal_route_mode(environ)
     if mode is not SignalRouteMode.OFF:

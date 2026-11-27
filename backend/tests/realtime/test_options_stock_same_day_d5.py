@@ -767,8 +767,9 @@ def executor_runs():
 
 def test_executor_off_and_record_are_byte_identical(executor_runs):
     legacy_capture, legacy, legacy_lines, _reads = executor_runs["legacy"]
-    # AL11 (permanent since r189) runs and logs in every run, reading the previous chain once.
-    assert {event for event, _doc in legacy_lines} == {SLOT_SELECTION_RECORD_EVENT}
+    # AL11 (permanent since r189) runs and logs in every run, reading the previous chain once; the A3 product
+    # recognition (permanent since switch batch 2) logs its record line in every v4 allocation.
+    assert {event for event, _doc in legacy_lines} == {SLOT_SELECTION_RECORD_EVENT, "OPTIONS_PRODUCT_RECOGNITION_RECORD"}
     for label in ("OFF", "RECORD", "RECORD+AL8REC"):
         filtered, allocation, lines, reads = executor_runs[label]
         assert allocation.allocation_sha256 == legacy.allocation_sha256

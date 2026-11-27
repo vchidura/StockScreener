@@ -1,5 +1,14 @@
 """O1 0DTE gate (G106 AL6) and O1 aggressor-side direction (G106 AL7) on the live Options window (Nov 17 2026).
 
+Switch batch 2 (Nov 27 2026): the AL7 gate is retired. `REALTIME_V3_O1_AGGRESSOR_SIDE` (RECORD live: one
+`O1_AGGRESSOR_RECORD` line per detected event and one `O1_AGGRESSOR_WINDOW` line per window, ON never used) is no longer
+read (a value still set is ignored); the gate is never built, those lines are gone and the lane funnel shows its
+aggressor stage OFF. What other records use stays: the aggressor policy (`REALTIME_V3_O1_AGGRESSOR_POLICY` and its
+thresholds, read once at the window service's start), the prints read and tally (`O1AggressorPrints`, the loader reads
+them whenever one of their records is on) and `classify_aggressor` / `coverage_verdict`, for the O1 identity, direction
+gate and alert context records. The v3 finding's schema (`ActivityGatePolicy.aggressor_side`, `GatedActivityFinding.aggressor`) is
+unchanged, so every v3 hash stays the same. The text below describes the rule as built (Nov 17-19).
+
 Research (docs/g106/G106_DETECTOR_RESEARCH.md sections 3-4 and 7 P1-1 / P1-2, Nov 10-16, 5 sessions):
 - 0DTE: 49 of the 94 replayed O1 alerts were 0DTE; they lost -54% mean / -90% median to the close (win 0.17) and lost on
   4 of 5 sessions, while the 35 alerts with DTE >= 1 gained +8% / +4% (win 0.64). All 13 entries under $0.25 with a
@@ -120,7 +129,6 @@ from .contracts import canonical_sha256
 
 O1_ZERO_DTE_SETTING = "REALTIME_V3_O1_ZERO_DTE"
 O1_MIN_DTE_SETTING = "REALTIME_V3_O1_MIN_DTE"
-O1_AGGRESSOR_SIDE_SETTING = "REALTIME_V3_O1_AGGRESSOR_SIDE"
 O1_AGGRESSOR_MIN_DOMINANCE_PCT_SETTING = "REALTIME_V3_O1_AGGRESSOR_MIN_DOMINANCE_PCT"
 O1_AGGRESSOR_MIN_SIDE_PREMIUM_SETTING = "REALTIME_V3_O1_AGGRESSOR_MIN_SIDE_PREMIUM"
 O1_AGGRESSOR_POLICY_SETTING = "REALTIME_V3_O1_AGGRESSOR_POLICY"
@@ -128,8 +136,6 @@ O1_AGGRESSOR_POLICY_STRICT = "STRICT"
 O1_AGGRESSOR_POLICY_CONTRADICTION_ONLY = "CONTRADICTION_ONLY"
 O1_AGGRESSOR_POLICIES = (O1_AGGRESSOR_POLICY_STRICT, O1_AGGRESSOR_POLICY_CONTRADICTION_ONLY)
 O1_ZERO_DTE_RECORD_EVENT = "O1_ZERO_DTE_RECORD"
-O1_AGGRESSOR_RECORD_EVENT = "O1_AGGRESSOR_RECORD"
-O1_AGGRESSOR_WINDOW_EVENT = "O1_AGGRESSOR_WINDOW"
 # Docker splits a log line over 16 KiB: the lists are capped (window alerts first), the counts are always complete.
 _RECORD_LIST_LIMIT = 30
 _RECORD_EVENT_LIMIT = 40
@@ -145,7 +151,7 @@ O1AG_INPUTS_UNAVAILABLE = "O1AG_INPUTS_UNAVAILABLE"
 ASK, BID, INSIDE, COMPLEX, STALE = (
     "AT_OR_ABOVE_ASK", "AT_OR_BELOW_BID", "INSIDE_SPREAD", "EXCLUDED_COMPLEX", "QUOTE_STALE")
 
-# Coverage (Nov 19): RECORD-only fields of the aggressor record, uncalibrated seeds, own document and hash.
+# Coverage (Nov 19): the coverage verdict's seeds, own document and hash (the O1 identity record uses them).
 O1_AGGRESSOR_COVERAGE_MIN_CLASSIFIED_SHARE_PCT = 30
 O1_AGGRESSOR_RECENT_WINDOW = timedelta(minutes=30)
 O1_AGGRESSOR_COVERAGE_POLICY_DOCUMENT = {
@@ -168,24 +174,10 @@ class O1GateMode(str, Enum):
     ON = "ON"
 
 
-def _mode(environ: Mapping[str, str] | None, key: str) -> O1GateMode:
-    raw = (os.environ if environ is None else environ).get(key)
-    value = (raw or "").strip().upper() or O1GateMode.OFF.value
-    try:
-        return O1GateMode(value)
-    except ValueError:
-        raise ValueError(f"{key} must be OFF, RECORD or ON, not {raw!r}") from None
-
-
 def o1_zero_dte_mode(environ: Mapping[str, str] | None = None) -> O1GateMode:
     """Permanent since r189 (Nov 26 2026): was REALTIME_V3_O1_ZERO_DTE=ON
     on the Options window, live since Nov 17; the key is ignored."""
     return O1GateMode.ON
-
-
-def o1_aggressor_side_mode(environ: Mapping[str, str] | None = None) -> O1GateMode:
-    """`REALTIME_V3_O1_AGGRESSOR_SIDE`; unset or blank is OFF. Anything but OFF, RECORD or ON raises."""
-    return _mode(environ, O1_AGGRESSOR_SIDE_SETTING)
 
 
 # --- policies -----------------------------------------------------------------------------------------------------------
@@ -473,10 +465,6 @@ def classify_aggressor(tally: O1AggressorTally, policy: AggressorSidePolicy) -> 
                 return side, ()
             return "UNCLEAR", (O1AG_SIDE_PREMIUM_BELOW_POLICY,)
     return "UNCLEAR", (O1AG_NO_DOMINANT_SIDE,)
-
-
-def _ratio(part: Decimal, whole: Decimal) -> Decimal | None:
-    return None if whole <= 0 else (part / whole).quantize(Decimal("0.0001"))
 
 
 class AggressorSideEvidence(Contract):
@@ -823,133 +811,6 @@ def o1_zero_dte_document(*, mode: O1GateMode, cutoff: datetime, entries: Sequenc
     }
 
 
-def o1_aggressor_documents(*, mode: O1GateMode, cutoff: datetime, entries: Sequence[O1GateEntry],
-                           policy: AggressorSidePolicy, selection_enabled: bool = True,
-                           status: str = "OK") -> tuple[dict, list[dict]]:
-    """(the O1_AGGRESSOR_WINDOW document, one O1_AGGRESSOR_RECORD document per event the aggressor gate sees as
-    detected). Today's direction = the contract type (call +1, put -1); implied = BOUGHT +type, SOLD -type, UNCLEAR none.
-    `alerts_all_gates` = the alerts if the floor (when evaluated), the 0DTE gate (when evaluated) and this gate were ON."""
-    judged = [e for e in entries if e.after_zero_dte == "DETECTED" and e.aggressor is not None]
-    selected = [e for e in judged if _selectable(e, selection_enabled)]
-    kept = [e for e in selected if policy.keeps(e.aggressor.aggressor_class)]
-    all_gates = [e for e in kept if e.below_floor is not True and not e.dte_reasons]
-    alerts_without, alerts_with = _alerts(selected), _alerts(kept)
-    selected_ids = {e.event_id for e in selected}
-    alert_ids = {e.event_id for e in alerts_without.values()}
-    versus = Counter()
-    for e in judged:
-        implied = e.aggressor.implied_direction
-        versus["none" if implied is None else "agrees" if implied == type_direction(e.contract_type) else "opposite"] += 1
-    by_type = {
-        kind: dict(sorted(Counter(e.aggressor.aggressor_class for e in judged if e.contract_type == kind).items()))
-        for kind in ("CALL", "PUT")
-    }
-    latest: dict[str, O1GateEntry] = {}  # a tally is cumulative: each contract's latest judged event
-    for e in sorted(judged, key=lambda item: (item.observed_at, str(item.event_id))):
-        latest[e.contract_ticker] = e
-    premium = {
-        key: str(sum((getattr(e.aggressor, f"{key}_premium") for e in latest.values()), Decimal(0)))
-        for key in ("ask", "bid", "inside", "complex", "stale", "low_confidence", "other")
-    }
-    window = {
-        "contract": "o1-aggressor-window-v1",
-        "mode": mode.value,
-        "status": status,
-        "policy": policy.version,
-        "policy_sha256": policy.sha256,
-        "minimum_dominance_pct": policy.minimum_dominance_pct,
-        "minimum_side_premium": policy.minimum_side_premium,
-        "cutoff": cutoff.isoformat(),
-        "applied": mode is O1GateMode.ON,
-        "o1_events": len(entries),
-        "detected": len(judged),
-        "by_class": dict(sorted(Counter(e.aggressor.aggressor_class for e in judged).items())),
-        "by_type": by_type,
-        "implied_vs_today": dict(sorted(versus.items())),
-        "unclear_reasons": dict(sorted(Counter(
-            r for e in judged for r in e.aggressor.reasons).items())),
-        "selected_without_gate": len(selected),
-        "selected_with_gate": len(kept),
-        "alerts_without_gate": len(alerts_without),
-        "alerts_with_gate": len(alerts_with),
-        "alerts_all_gates": len(_alerts(all_gates)),
-        "alerts_refilled": sum(key in alerts_with and alerts_with[key].event_id != alerts_without[key].event_id
-                               for key in alerts_without),
-        "contracts": len(latest),
-        "premium_latest_per_contract": premium,
-        "by_underlying": {
-            name: dict(sorted(Counter(e.aggressor.aggressor_class for e in judged if e.underlyer == name).items()))
-            for name in sorted({e.underlyer for e in judged})
-        },
-        "instead": _instead(alerts_without, alerts_with)[:_RECORD_LIST_LIMIT],
-    }
-    if policy.version != AGGRESSOR_SIDE_POLICY.version:
-        # v2 (CONTRADICTION_ONLY) only: what STRICT would keep, for the comparison (STRICT lines stay as they were).
-        strict = [e for e in selected if e.aggressor.aggressor_class == "BOUGHT"]
-        window.update({
-            "aggressor_policy": O1_AGGRESSOR_POLICY_CONTRADICTION_ONLY,
-            "selected_with_strict": len(strict),
-            "alerts_with_strict": len(_alerts(strict)),
-            "kept_unclear": sum(e.aggressor.aggressor_class == "UNCLEAR" for e in kept),
-        })
-    events = []
-    for e in sorted(judged, key=lambda item: (item.observed_at, str(item.event_id))):
-        a = e.aggressor
-        classified = a.ask_premium + a.bid_premium
-        total = a.tally().total_premium
-        events.append({
-            "contract": "o1-aggressor-record-v1",
-            "mode": mode.value,
-            "policy_sha256": policy.sha256,
-            "cutoff": cutoff.isoformat(),
-            "event_id": str(e.event_id),
-            "underlyer": e.underlyer,
-            "contract_ticker": e.contract_ticker,
-            "variant": e.variant or None,
-            "contract_type": e.contract_type,
-            "dte": e.dte,
-            "observed_at": e.observed_at.isoformat(),
-            "today_direction": type_direction(e.contract_type),
-            "aggressor_class": a.aggressor_class,
-            "implied_direction": a.implied_direction,
-            "reasons": list(a.reasons),
-            "prints": a.prints,
-            "ask_premium": str(a.ask_premium),
-            "bid_premium": str(a.bid_premium),
-            "classified_premium": str(classified),
-            "inside_premium": str(a.inside_premium),
-            "complex_premium": str(a.complex_premium),
-            "stale_premium": str(a.stale_premium),
-            "low_confidence_premium": str(a.low_confidence_premium),
-            "other_premium": str(a.other_premium),
-            "total_premium": str(total),
-            "ask_share": None if (v := _ratio(a.ask_premium, classified)) is None else str(v),
-            "bid_share": None if (v := _ratio(a.bid_premium, classified)) is None else str(v),
-            "coverage_share": None if (v := _ratio(classified, total)) is None else str(v),
-            "volume_oi_ratio": None if e.volume_oi_ratio is None else str(e.volume_oi_ratio),
-            "open_interest": e.open_interest,
-            "day_volume": e.day_volume,
-            "entry_mark": None if e.entry_mark is None else str(e.entry_mark),
-            "below_floor": e.below_floor,
-            "zero_dte_would_drop": bool(e.dte_reasons),
-            "without_gate": "SELECTED" if e.event_id in selected_ids else "OBSERVATION",
-            "with_gate": ("SELECTED" if e.event_id in selected_ids and policy.keeps(a.aggressor_class)
-                          else "OBSERVATION"),
-            "window_alert": e.event_id in alert_ids,
-            "applied": mode is O1GateMode.ON,
-            "coverage": aggressor_coverage_record(a, e.aggressor_recent, policy),
-        })
-    window["coverage"] = {
-        "policy": O1_AGGRESSOR_COVERAGE_POLICY_DOCUMENT["version"],
-        "policy_sha256": O1_AGGRESSOR_COVERAGE_POLICY_SHA256,
-        "minimum_classified_share_pct": O1_AGGRESSOR_COVERAGE_MIN_CLASSIFIED_SHARE_PCT,
-        "by_verdict": dict(sorted(Counter(item["coverage"]["coverage_verdict"] for item in events).items())),
-        "recent_by_verdict": dict(sorted(Counter(
-            (item["coverage"]["recent"] or {}).get("coverage_verdict", "NOT_AVAILABLE") for item in events).items())),
-    }
-    return window, events
-
-
 def coverage_verdict(aggressor_class: str, classified: Decimal, total: Decimal) -> str:
     """BOUGHT / SOLD only when the class is and the classified share >= the seed; else UNCLEAR_LOW_COVERAGE (an
     UNCLEAR class stays UNCLEAR)."""
@@ -960,116 +821,62 @@ def coverage_verdict(aggressor_class: str, classified: Decimal, total: Decimal) 
     return "UNCLEAR_LOW_COVERAGE"
 
 
-def _coverage_fields(tally: O1AggressorTally, aggressor_class: str) -> dict:
-    classified, total = tally.ask_premium + tally.bid_premium, tally.total_premium
-    return {
-        "classified_share": None if (v := _ratio(classified, total)) is None else str(v),
-        "inside_share": None if (v := _ratio(tally.inside_premium, total)) is None else str(v),
-        "coverage_verdict": coverage_verdict(aggressor_class, classified, total),
-    }
-
-
-def aggressor_coverage_record(evidence: AggressorSideEvidence, recent: O1AggressorRecent | None,
-                              policy: AggressorSidePolicy) -> dict:
-    """The `coverage` block of one O1_AGGRESSOR_RECORD line (record only; the class is the evidence's, unchanged).
-    `recent`: the same rule and seed over the prints of the 30 minutes before the event (None when not loaded)."""
-    document = {"policy": O1_AGGRESSOR_COVERAGE_POLICY_DOCUMENT["version"],
-                "policy_sha256": O1_AGGRESSOR_COVERAGE_POLICY_SHA256,
-                **_coverage_fields(evidence.tally(), evidence.aggressor_class), "recent": None}
-    if recent is not None:
-        tally = recent.tally
-        recent_class, recent_reasons = classify_aggressor(tally, policy)
-        document["recent"] = {
-            "window_start": recent.start.isoformat(), "window_end": recent.end.isoformat(), "prints": tally.prints,
-            "ask_premium": str(tally.ask_premium), "bid_premium": str(tally.bid_premium),
-            "inside_premium": str(tally.inside_premium), "total_premium": str(tally.total_premium),
-            "aggressor_class": recent_class, "reasons": list(recent_reasons),
-            **_coverage_fields(tally, recent_class),
-        }
-    return document
-
-
 def _print_line(event: str, document: Mapping[str, object]) -> None:
     print(f"{event} {json.dumps(document, sort_keys=True, default=str)}", file=sys.stderr, flush=True)
 
 
-def log_o1_gate_documents(*, zero_dte: Mapping[str, object] | None = None,
-                          aggressor: tuple[Mapping[str, object], Sequence[Mapping[str, object]]] | None = None) -> None:
+def log_o1_gate_documents(*, zero_dte: Mapping[str, object] | None = None) -> None:
     if zero_dte is not None:
         _print_line(O1_ZERO_DTE_RECORD_EVENT, zero_dte)
-    if aggressor is not None:
-        window, events = aggressor
-        for document in events:
-            _print_line(O1_AGGRESSOR_RECORD_EVENT, document)
-        _print_line(O1_AGGRESSOR_WINDOW_EVENT, window)
 
 
 # --- the executor's use ---------------------------------------------------------------------------------------------------
 
 @dataclass(slots=True)
 class O1GateRun:
-    """One window's gates in the O1 executor (built only when a gate is not OFF; OFF = no object, today's path)."""
+    """One window's gates in the O1 executor (built only when a gate is not OFF; OFF = no object, today's path). The AL7
+    aggressor-side gate is retired (switch batch 2): only the 0DTE gate (ON since r189) and the print-quality gate."""
 
     zero_dte_mode: O1GateMode
-    aggressor_mode: O1GateMode
     minimum_dte: MinimumDtePolicy | None
-    aggressor_side: AggressorSidePolicy | None
     entries: list[O1GateEntry] = field(default_factory=list)
     failures: Counter = field(default_factory=Counter)
-    aggressor_status: str = "OK"
     # G106 OP3 ON (Nov 21): the print-quality gate and the window's flags (`O1PrintQualityInputs`); None when not ON.
     print_quality: PrintQualityGatePolicy | None = None
     print_flags: object | None = None
 
     @classmethod
     def for_window(cls, print_flags=None) -> "O1GateRun | None":
-        """None when the 0DTE gate and the aggressor side are OFF and the print-quality gate is not ON. An invalid switch
-        or threshold raises (the window fails loudly; the window service refuses to start with one). `print_flags`: the
-        lane's `o1_print_quality` (the print-quality gate reads it only when ON)."""
-        zero_dte, aggressor = o1_zero_dte_mode(), o1_aggressor_side_mode()
+        """None when the 0DTE gate is OFF and the print-quality gate is not ON. An invalid threshold raises (the window
+        fails loudly; the window service refuses to start with one). `print_flags`: the lane's `o1_print_quality` (the
+        print-quality gate reads it only when ON)."""
+        zero_dte = o1_zero_dte_mode()
         print_quality_on = o1_print_quality_mode() is O1PrintQualityMode.ON
-        if zero_dte is O1GateMode.OFF and aggressor is O1GateMode.OFF and not print_quality_on:
+        if zero_dte is O1GateMode.OFF and not print_quality_on:
             return None
         return cls(
-            zero_dte, aggressor,
+            zero_dte,
             None if zero_dte is O1GateMode.OFF else o1_min_dte_policy(),
-            None if aggressor is O1GateMode.OFF else o1_aggressor_side_policy(),
             print_quality=PRINT_QUALITY_GATE_POLICY if print_quality_on else None,
             print_flags=print_flags if print_quality_on else None,
         )
 
     @property
     def any_on(self) -> bool:
-        return O1GateMode.ON in (self.zero_dte_mode, self.aggressor_mode) or self.print_quality is not None
+        return self.zero_dte_mode is O1GateMode.ON or self.print_quality is not None
 
     def apply(self, invocation, finding, below_floor: bool | None):
         """(the finding to use, whether the gates permit a package). RECORD gates leave `finding` as it is."""
         zero_dte_on = self.zero_dte_mode is O1GateMode.ON
-        aggressor, recent = None, None
         print_leg = None if self.print_quality is None else print_leg_of(self.print_flags, invocation.event_id)
-        if self.aggressor_side is not None:
-            dte_drop = (zero_dte_on and finding.disposition == "DETECTED"
-                        and minimum_dte_reasons(days_to_expiration(invocation.source), self.minimum_dte))
-            # G106 OP3 ON: the aggressor side sees only what the print-quality gate kept.
-            print_drop = finding.disposition == "DETECTED" and not dte_drop and print_leg == MULTI_LEG
-            if finding.disposition == "DETECTED" and not dte_drop and not print_drop:
-                tally = getattr(invocation, "aggressor", None)
-                if tally is None:
-                    tally = O1AggressorTally(inputs_reason="O1AG_TALLY_NOT_LOADED")
-                if tally.inputs_reason is not None and self.aggressor_status == "OK":
-                    self.aggressor_status = f"INPUTS_UNAVAILABLE:{tally.inputs_reason}"
-                aggressor = aggressor_side_evidence(tally, invocation.source.contract_type, self.aggressor_side)
-                recent = getattr(tally, "recent", None)
         self.entries.append(o1_gate_entry(invocation, finding, below_floor=below_floor, minimum_dte=self.minimum_dte,
-                                          zero_dte_applied=zero_dte_on, aggressor=aggressor, aggressor_recent=recent,
-                                          print_leg=print_leg))
+                                          zero_dte_applied=zero_dte_on, print_leg=print_leg))
         if not self.any_on:
             return finding, True
         gated = apply_o1_gates(
             invocation.source, finding,
             minimum_dte=self.minimum_dte if zero_dte_on else None,
-            aggressor_side=self.aggressor_side if self.aggressor_mode is O1GateMode.ON else None,
-            tally=None if aggressor is None else aggressor.tally(),
+            aggressor_side=None,
             print_quality=self.print_quality,
             print_leg=print_leg,
         )
@@ -1084,24 +891,13 @@ class O1GateRun:
                                                 policy=self.minimum_dte, selection_enabled=selection_enabled)
                 if self.failures:
                     zero_dte["gate_failures"] = dict(sorted(self.failures.items()))
-            aggressor = None
-            if self.aggressor_side is not None:
-                aggressor = o1_aggressor_documents(mode=self.aggressor_mode, cutoff=cutoff, entries=self.entries,
-                                                   policy=self.aggressor_side, selection_enabled=selection_enabled,
-                                                   status=self.aggressor_status)
-                if self.failures:
-                    aggressor[0]["gate_failures"] = dict(sorted(self.failures.items()))
-            log_o1_gate_documents(zero_dte=zero_dte, aggressor=aggressor)
+            log_o1_gate_documents(zero_dte=zero_dte)
         except Exception as error:  # noqa: BLE001 - recording never fails the window
             reason = f"{type(error).__name__}: {error}"[:200]
             try:
                 if self.minimum_dte is not None:
                     _print_line(O1_ZERO_DTE_RECORD_EVENT, {
                         "contract": "o1-zero-dte-record-v1", "mode": self.zero_dte_mode.value,
-                        "status": "RECORD_FAILED", "reason": reason})
-                if self.aggressor_side is not None:
-                    _print_line(O1_AGGRESSOR_WINDOW_EVENT, {
-                        "contract": "o1-aggressor-window-v1", "mode": self.aggressor_mode.value,
                         "status": "RECORD_FAILED", "reason": reason})
             except Exception:  # noqa: BLE001
                 pass
@@ -1129,16 +925,15 @@ __all__ = [
     "AGGRESSOR_SIDE_POLICY", "ActivityGatePolicy", "AggressorSideEvidence", "AggressorSidePolicy",
     "O1_AGGRESSOR_COVERAGE_MIN_CLASSIFIED_SHARE_PCT", "O1_AGGRESSOR_COVERAGE_POLICY_DOCUMENT",
     "O1_AGGRESSOR_COVERAGE_POLICY_SHA256", "O1_AGGRESSOR_RECENT_WINDOW", "O1AggressorRecent",
-    "aggressor_coverage_record", "coverage_verdict",
+    "coverage_verdict",
     "PRINT_QUALITY_GATE_POLICY", "PrintQualityGatePolicy",
     "GatedActivityFinding", "MIN_DTE_POLICY", "MinimumDtePolicy", "O1AG_INPUTS_UNAVAILABLE",
     "O1AG_NO_CLASSIFIED_PREMIUM", "O1AG_NO_DOMINANT_SIDE", "O1AG_NO_STORED_PRINTS", "O1AG_SIDE_PREMIUM_BELOW_POLICY",
     "O1AggressorPrint", "O1AggressorPrints", "O1AggressorTally", "O1GateEntry", "O1GateMode", "O1GateRun",
     "O1ZD_DTE_BELOW_POLICY", "O1ZD_EXPIRES_TODAY", "O1_AGGRESSOR_MIN_DOMINANCE_PCT_SETTING",
-    "O1_AGGRESSOR_MIN_SIDE_PREMIUM_SETTING", "O1_AGGRESSOR_RECORD_EVENT", "O1_AGGRESSOR_SIDE_SETTING",
-    "O1_AGGRESSOR_WINDOW_EVENT", "O1_MIN_DTE_SETTING", "O1_ZERO_DTE_RECORD_EVENT", "O1_ZERO_DTE_SETTING",
+    "O1_AGGRESSOR_MIN_SIDE_PREMIUM_SETTING", "O1_MIN_DTE_SETTING", "O1_ZERO_DTE_RECORD_EVENT", "O1_ZERO_DTE_SETTING",
     "aggressor_side_evidence", "apply_o1_gates", "classify_aggressor", "days_to_expiration", "log_o1_gate_documents",
-    "minimum_dte_reasons", "o1_aggressor_documents", "o1_aggressor_side_mode", "o1_aggressor_side_policy",
+    "minimum_dte_reasons", "o1_aggressor_side_policy",
     "o1_aggressor_side_policy_from", "o1_aggressor_tally", "o1_gate_entry", "o1_min_dte_policy",
     "o1_min_dte_policy_from", "o1_zero_dte_document", "o1_zero_dte_mode", "type_direction",
 ]

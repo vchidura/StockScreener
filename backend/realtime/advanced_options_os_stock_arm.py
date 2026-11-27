@@ -1,5 +1,10 @@
 """OS1/OS2 stock-only arm (G106 follow-up FU3, Nov 19 2026): RECORD first, ON-capable.
 
+Switch batch 2 (Nov 27 2026): the RECORD lane is retired. `REALTIME_V3_OS_STOCK_ARM` (RECORD live: one
+`OS_STOCK_ARM_RECORD` line per OS lane per window, nothing else) is no longer read (a value still set is ignored) and the
+line is gone. What stays is the rule and the `REALTIME_V3_OS_PARTICIPATION_CONFIRMATION=STOCK_ONLY` path that makes the
+arm the v2 confirmation (unused live: RATIO). The text below describes the arm as built (Nov 19).
+
 Why: OS1 / OS2 make stock signals (Nov 18: 45 distinct on AMZN, AVGO, MSTR, IWM) but no alerts. v1 pairs only in the
 signal's first window; the v2 confirmation (REALTIME_V3_OS_PARTICIPATION, AL5) needs option participation on a watched
 contract (day volume / prior OI >= 3, the liquidity floor, a print within 30 minutes) and confirmed 0 of 45 on Nov 18.
@@ -42,14 +47,10 @@ Recording never raises into the window.
 """
 from __future__ import annotations
 
-import json
-import os
-import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
-from enum import Enum
 from typing import Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -57,13 +58,10 @@ from options.dual_origin import activity_liquidity_floor_reasons
 
 from .contracts import canonical_sha256
 
-OS_STOCK_ARM_SETTING = "REALTIME_V3_OS_STOCK_ARM"
-OS_STOCK_ARM_RECORD_EVENT = "OS_STOCK_ARM_RECORD"
 OS_STOCK_ARM_POLICY_VERSION = "os_stock_only_expression_v1"
 STOCK_ONLY = "STOCK_ONLY"
 STOCK_ONLY_EVENT_KEY = "STOCK_ONLY"  # in place of the contract in the v2 event id: one event per signal
 STOCK_ARM_MAX_TRIES = 5
-STOCK_ARM_MAX_LINE_BYTES = 15_000
 STOCK_ARM_RANKED_LISTED = 3
 EXCHANGE_TIME_ZONE = ZoneInfo("America/New_York")
 
@@ -101,22 +99,6 @@ SA_DELTA_UNAVAILABLE = "SA_DELTA_UNAVAILABLE"
 SA_DELTA = "SA_DELTA_OUTSIDE_BAND"
 SA_NOT_PACKAGEABLE = "SA_NOT_PACKAGEABLE"
 REASON_STOCK_ONLY_NO_EXPRESSION = "OSP_STOCK_ONLY_NO_EXPRESSION"
-
-
-class OSStockArmMode(str, Enum):
-    OFF = "OFF"
-    RECORD = "RECORD"
-
-
-def os_stock_arm_mode(environ: Mapping[str, str] | None = None) -> OSStockArmMode:
-    """`REALTIME_V3_OS_STOCK_ARM`; unset or blank is OFF. Anything but OFF or RECORD raises (the window refuses
-    start)."""
-    raw = (os.environ if environ is None else environ).get(OS_STOCK_ARM_SETTING)
-    value = (raw or "").strip().upper() or OSStockArmMode.OFF.value
-    try:
-        return OSStockArmMode(value)
-    except ValueError:
-        raise ValueError(f"{OS_STOCK_ARM_SETTING} must be OFF or RECORD, not {raw!r}") from None
 
 
 def stock_only_confirmation_document() -> dict:
@@ -281,31 +263,19 @@ def _decimal(value) -> Decimal | None:
     return number if number.is_finite() and number > 0 else None
 
 
-@dataclass
-class StockArmLane:
-    """What the arm recorded for one lane in one window (carried on the v2 lane record, never hashed)."""
-
-    mode: OSStockArmMode
-    applied: bool
-    entries: tuple = ()
-    spots: Mapping[str, str] = field(default_factory=dict)
-    inputs_status: str = "OK"
-
-
 class StockArmWindow:
     """The arm in one window: the watched contracts, their cutoff quotes and day activity, spots and valuation inputs
     (from v2's read and the plan, no SQL); deltas memoised per contract."""
 
-    def __init__(self, *, mode: OSStockArmMode, applied: bool, cutoff: datetime, floor, contracts=(), quotes=None,
+    def __init__(self, *, applied: bool, cutoff: datetime, floor, contracts=(), quotes=None,
                  spots=None, valuations=None, packageable: Callable[[str], bool] = lambda ticker: False,
                  inputs_status: str = "OK"):
-        self.mode, self.applied, self.cutoff, self.floor = mode, applied, cutoff, floor
+        self.applied, self.cutoff, self.floor = applied, cutoff, floor
         self.quotes = quotes or {}
         self.spots = {str(key).upper(): value for key, value in (spots or {}).items()}
         self.valuations = valuations or {}
         self.packageable = packageable
         self.inputs_status = inputs_status
-        self.lanes: dict[str, StockArmLane] = {}
         self._deltas: dict[tuple[str, str], tuple[float | None, str]] = {}
         session = cutoff.astimezone(EXCHANGE_TIME_ZONE).date()
         by_underlying: dict[str, list[StockArmContract]] = {}
@@ -377,35 +347,24 @@ class StockArmWindow:
 
     def apply(self, detector: str, live: Sequence, outcomes: Sequence) -> tuple:
         """Per live signal: the expression; STOCK_ONLY: the outcomes decided by it (else the outcomes unchanged, the
-        same objects). RECORD: the lane's entries kept for the record line. Never raises."""
+        same objects). Never raises."""
         by_id = {str(signal.signal_id): signal for signal, _ in live}
-        result, entries = [], []
+        result = []
         for outcome in outcomes:
             try:
                 expression = self.expression(outcome.signal, by_id.get(outcome.signal.signal_id))
             except Exception as error:  # noqa: BLE001 - the arm never fails the window
                 expression = {"status": "ERROR", "contract": None, "error": f"{type(error).__name__}: {error}"[:160]}
-            entries.append(stock_arm_entry(outcome, expression))
             result.append(stock_only_outcome(outcome, expression) if self.applied else outcome)
-        if self.mode is OSStockArmMode.RECORD:
-            spots = {item["underlyer"]: f"{item['expression'].get('spot')}:{item['expression'].get('spot_source')}"
-                     for item in entries if item["expression"].get("spot") is not None}
-            self.lanes[detector] = StockArmLane(self.mode, self.applied, tuple(entries), spots, self.inputs_status)
         return tuple(result)
 
-    def lane(self, detector: str) -> StockArmLane | None:
-        if self.mode is not OSStockArmMode.RECORD:
-            return None
-        return self.lanes.get(detector) or StockArmLane(self.mode, self.applied, inputs_status=self.inputs_status)
 
-
-def stock_arm_window(plan, vertical, marked: Callable[[str], object], policy, mode: OSStockArmMode | None = None,
+def stock_arm_window(plan, vertical, marked: Callable[[str], object], policy,
                      inputs_status: str = "OK") -> StockArmWindow | None:
-    """The arm for this window, or None when it has nothing to do (REALTIME_V3_OS_STOCK_ARM OFF and the confirmation is
-    not STOCK_ONLY: today, no work). Valuation inputs come from the plan's reference state (no read)."""
-    mode = os_stock_arm_mode() if mode is None else mode
+    """The arm for this window, or None when it has nothing to do (the confirmation is not STOCK_ONLY: today, no work;
+    its RECORD lane is retired, switch batch 2). Valuation inputs come from the plan's reference state (no read)."""
     applied = getattr(policy, "confirmation", None) == STOCK_ONLY
-    if mode is OSStockArmMode.OFF and not applied:
+    if not applied:
         return None
     try:
         from .advanced_options_o3_producer import valuation_inputs_from_plan
@@ -413,7 +372,7 @@ def stock_arm_window(plan, vertical, marked: Callable[[str], object], policy, mo
         valuations = valuation_inputs_from_plan(plan)
     except Exception:  # noqa: BLE001 - delta falls back to the zero-rate inputs
         valuations = {}
-    common = dict(mode=mode, applied=applied, cutoff=plan.cutoff, floor=policy.floor,
+    common = dict(applied=applied, cutoff=plan.cutoff, floor=policy.floor,
                   packageable=lambda ticker: marked(ticker) is not None)
     try:
         return StockArmWindow(
@@ -423,123 +382,9 @@ def stock_arm_window(plan, vertical, marked: Callable[[str], object], policy, mo
         return StockArmWindow(inputs_status=f"STOCK_ARM_INPUTS_FAILED:{type(error).__name__}", **common)
 
 
-def attach_stock_arm(lane, stock: StockArmWindow | None):
-    """The lane with the arm's record on its v2 record (never hashed); unchanged when the arm records nothing."""
-    record = getattr(lane, "record", None)
-    if stock is None or record is None:
-        return lane
-    entry = stock.lane(record.detector)
-    if entry is None:
-        return lane
-    return replace(lane, record=replace(record, stock_arm=entry))
-
-
-# --- record -----------------------------------------------------------------------------------------------------------
-
-def stock_arm_entry(outcome, expression: Mapping[str, object]) -> dict:
-    """One live signal: the expression, today's v2 verdict (before any STOCK_ONLY decision) and flow20 as context."""
-    signal = outcome.signal
-    flow = outcome.flow20 or {}
-    return {
-        "signal_id": signal.signal_id, "underlyer": signal.underlyer, "direction": signal.direction,
-        "first_window": signal.first_window, "signal_market_time": signal.market_time.isoformat(),
-        "valid_until": signal.valid_until.isoformat(),
-        "expression": dict(expression),
-        "v2": {"outcome": "CONFIRMED" if outcome.confirmed_contract else "UNMATCHED",
-               "contract": outcome.confirmed_contract, "packageable": outcome.packageable,
-               "reasons": list(outcome.reasons)},
-        "flow20": None if not flow else {
-            "net_premium": flow.get("net_premium"), "imbalance": flow.get("imbalance"),
-            "coverage": flow.get("coverage"), "classified_premium": flow.get("classified_premium"),
-            "prints": flow.get("prints"), "confirmed": flow.get("confirmed"),
-            "strict_confirmed": (flow.get("strict") or {}).get("confirmed"),
-        },
-    }
-
-
-def _size(document) -> int:
-    return len(json.dumps(document, sort_keys=True, default=str).encode())
-
-
-def bounded_stock_arm_document(document: dict, limit: int = STOCK_ARM_MAX_LINE_BYTES) -> dict:
-    """The line within `limit` bytes: drop the ranked lists and losers, then the reasons, then trailing signals."""
-    if _size(document) <= limit:
-        return document
-    document = {**document, "trimmed": []}
-    signals = [dict(item, expression=dict(item["expression"])) for item in document["signals"]]
-    document["signals"] = signals
-    for keys, step in ((("ranked", "losers"), "RANKED_AND_LOSERS"), (("reasons",), "REASONS")):
-        for item in signals:
-            for key in keys:
-                item["expression"].pop(key, None)
-        document["trimmed"].append(step)
-        if _size(document) <= limit:
-            return document
-    dropped = 0
-    while signals and _size(document) > limit:
-        signals.pop()
-        dropped += 1
-    document["trimmed"].append(f"SIGNALS_DROPPED:{dropped}")
-    return document
-
-
-def os_stock_arm_document(record) -> dict:
-    """The OS_STOCK_ARM_RECORD document of one lane (`record` = the v2 lane record carrying `stock_arm`)."""
-    lane: StockArmLane = record.stock_arm
-    policy = record.policy
-    entries = list(lane.entries)
-    statuses = Counter(str(item["expression"].get("status")) for item in entries)
-    expressed = [item for item in entries if item["expression"].get("contract")]
-    document = {
-        "contract": "os-stock-arm-record-v1", "mode": lane.mode.value, "applied": lane.applied,
-        "v2_mode": record.mode.value, "detector": record.detector, "status": record.status,
-        "lane_reasons": list(record.reasons),
-        "cutoff": None if record.cutoff is None else record.cutoff.isoformat(),
-        "policy": OS_STOCK_ARM_POLICY_VERSION, "policy_sha256": OS_STOCK_ARM_POLICY_SHA256,
-        "confirmation": None if policy is None else policy.confirmation,
-        "v2_policy_sha256": None if policy is None else policy.policy_sha256,
-        "floor": None if policy is None else {"minimum_prior_open_interest": policy.minimum_prior_open_interest,
-                                              "minimum_day_volume": policy.minimum_day_volume},
-        "chain": "NOT_READ_IN_WINDOW", "inputs_status": lane.inputs_status,
-        "spots": dict(lane.spots),
-        "counts": {
-            "signals": len(entries), "first_window": sum(bool(item["first_window"]) for item in entries),
-            "expressed": len(expressed),
-            "expressed_first_window": sum(bool(item["first_window"]) for item in expressed),
-            "v2_confirmed": sum(item["v2"]["outcome"] == "CONFIRMED" for item in entries),
-            "flow20_confirmed": sum(bool((item["flow20"] or {}).get("confirmed")) for item in entries),
-            "expressed_and_flow20": sum(bool((item["flow20"] or {}).get("confirmed")) for item in expressed),
-            "statuses": dict(sorted(statuses.items())),
-        },
-        "signals": entries,
-    }
-    return bounded_stock_arm_document(document)
-
-
-def log_os_stock_arm(record) -> None:
-    """One OS_STOCK_ARM_RECORD line for the lane when it carries the arm's record (REALTIME_V3_OS_STOCK_ARM=RECORD).
-    Never raises."""
-    if record is None or getattr(record, "stock_arm", None) is None:
-        return
-    try:
-        document = os_stock_arm_document(record)
-        print(f"{OS_STOCK_ARM_RECORD_EVENT} {json.dumps(document, sort_keys=True, default=str)}",
-              file=sys.stderr, flush=True)
-    except Exception as error:  # noqa: BLE001
-        try:
-            print(f"{OS_STOCK_ARM_RECORD_EVENT} " + json.dumps({
-                "contract": "os-stock-arm-record-v1", "detector": getattr(record, "detector", None),
-                "status": "RECORD_FAILED", "reason": f"{type(error).__name__}: {error}"[:200],
-            }, sort_keys=True), file=sys.stderr, flush=True)
-        except Exception:  # noqa: BLE001
-            pass
-
-
 __all__ = [
     "OS_STOCK_ARM_POLICY_DOCUMENT", "OS_STOCK_ARM_POLICY_SHA256", "OS_STOCK_ARM_POLICY_VERSION",
-    "OS_STOCK_ARM_RECORD_EVENT", "OS_STOCK_ARM_SETTING", "OSStockArmMode", "REASON_STOCK_ONLY_NO_EXPRESSION",
-    "STOCK_ARM_MAX_LINE_BYTES", "STOCK_ARM_MAX_TRIES", "STOCK_ARM_SEEDS", "STOCK_ONLY", "STOCK_ONLY_EVENT_KEY",
-    "StockArmContract", "StockArmLane", "StockArmWindow", "attach_stock_arm", "bounded_stock_arm_document",
-    "log_os_stock_arm", "os_stock_arm_document", "os_stock_arm_mode", "select_stock_expression", "stock_arm_entry",
-    "stock_arm_window", "stock_only_confirmation_document", "stock_only_outcome", "sticky_stock_outcome",
+    "REASON_STOCK_ONLY_NO_EXPRESSION", "STOCK_ARM_MAX_TRIES", "STOCK_ARM_SEEDS", "STOCK_ONLY", "STOCK_ONLY_EVENT_KEY",
+    "StockArmContract", "StockArmWindow", "select_stock_expression", "stock_arm_window",
+    "stock_only_confirmation_document", "stock_only_outcome", "sticky_stock_outcome",
 ]

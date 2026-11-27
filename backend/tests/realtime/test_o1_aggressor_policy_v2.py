@@ -4,6 +4,11 @@ STRICT (default, unset) is today's AL7 byte for byte. CONTRADICTION_ONLY keeps t
 clear contradiction: BOUGHT keeps the alert (direction = type), UNCLEAR keeps it (direction = type, marked O1AG_UNCLEAR),
 SOLD becomes an OBSERVATION without a package. Helpers and the fixture rows come from test_o1_gates.
 
+Switch batch 2 (Nov 27 2026): the AL7 gate (REALTIME_V3_O1_AGGRESSOR_SIDE) is retired, so neither policy decides or logs
+anything in the O1 executor any more; the policy (CONTRADICTION_ONLY live) is still read at the window's start for the
+records that classify the AL7 tallies (O1 identity, direction gate, alert context). The v3 finding tests stay: its
+schema is unchanged.
+
 Since r189 the liquidity floor and the 0DTE gate are permanent and run first: in the fixture they take the thin 0DTE
 put and the 0DTE call, so the executor tests judge the early call (sold), the put and the late call (bought). An
 unclear event kept by v2 at the executor: test_v2_unreadable_prints_keep_todays_alerts.
@@ -12,9 +17,6 @@ import json
 
 import pytest
 
-from options.dual_origin import ACTIVITY_LIQUIDITY_FLOOR_POLICY
-from realtime.advanced_options_native_adapters import build_advanced_o1_executor
-import realtime.advanced_options_native_loader as loader
 from realtime.advanced_options_o1_gates import (
     AGGRESSOR_CONTRADICTION_POLICY,
     AGGRESSOR_SIDE_POLICY,
@@ -59,7 +61,6 @@ from test_o1_gates import (  # noqa: F401 - the autouse fixture resets switches 
     _tally,
     _v1,
 )
-from test_o1_liquidity_floor import _context
 
 # Pinned Nov 18: the built-in v2 policy (default thresholds).
 CONTRADICTION_POLICY_SHA256 = "a1867d1061111e0ed2e93031b72d37c346d12291f3aa53fd9083e0963587dc39"
@@ -193,113 +194,29 @@ def test_strict_findings_still_validate_as_v1():
     assert (again.direction, again.permits_package) == (None, False)
 
 
-# --- the executor ---------------------------------------------------------------------------------------------------------
+# --- the executor (the AL7 gate is retired) --------------------------------------------------------------------------------
 
-def test_strict_explicit_is_the_unset_run_byte_for_byte(monkeypatch, capsys):
-    for mode in ("RECORD", "ON"):
-        unset = _run(monkeypatch, aggressor=mode)
-        unset_lines = _all_lines(capsys)
-        monkeypatch.setenv(O1_AGGRESSOR_POLICY_SETTING, "STRICT")
+@pytest.mark.parametrize("old", ["RECORD", "ON"])
+def test_neither_policy_changes_the_o1_lane_whatever_the_retired_key_says(monkeypatch, capsys, old):
+    unset = _run(monkeypatch)
+    unset_lines = _all_lines(capsys)
+    for policy in ("STRICT", "CONTRADICTION_ONLY"):
+        monkeypatch.setenv(O1_AGGRESSOR_POLICY_SETTING, policy)
         o1_aggressor_side_policy.cache_clear()
-        explicit = _run(monkeypatch, aggressor=mode)
-        assert explicit == unset and _all_lines(capsys) == unset_lines
-        monkeypatch.delenv(O1_AGGRESSOR_POLICY_SETTING)
-        o1_aggressor_side_policy.cache_clear()
+        assert _run(monkeypatch, aggressor=old) == unset and _all_lines(capsys) == unset_lines
+    assert not any(event.startswith("O1_AGGRESSOR") for event, _ in unset_lines)
 
 
-def test_v2_on_drops_only_the_contradicted_event(monkeypatch, capsys):
-    off = _by_event(_run(monkeypatch))
-    capsys.readouterr()
-    _v2(monkeypatch)
-    result = _run(monkeypatch, aggressor="ON")
-    # CALL_EARLY sold (bid $40k) -> observation; PUT bought; CALL_LATE bought. The 0DTE events never reach the
-    # aggressor side (the permanent floor and 0DTE gate took them).
-    assert _status(result) == {CALL_EARLY: "OBSERVATION", PUT: "SELECTED", ZDTE_C: "NOT_SELECTED",
-                               ZDTE_P: "NOT_SELECTED", CALL_LATE: "SELECTED"}
-    rows = _by_event(result)
-    for key in (PUT, CALL_LATE):
-        assert rows[key].package == off[key].package  # today's package, unchanged
-    assert rows[CALL_EARLY].package is None
-    assert {key: rows[key].payload["direction"] for key in (CALL_EARLY, PUT, CALL_LATE)} == {
-        CALL_EARLY: None, PUT: -1, CALL_LATE: 1}
-    assert rows[ZDTE_C].payload["reasons"] == [O1ZD_EXPIRES_TODAY] and rows[ZDTE_C].payload["aggressor"] is None
-    assert rows[CALL_EARLY].payload["gate_reasons"] == ["O1AG_SOLD"]
-    assert rows[CALL_EARLY].payload["gate_aggressor_side"]["version"] == "option_participation_aggressor_side_v2"
-    window = _lines(capsys, "O1_AGGRESSOR_WINDOW")[0]
-    assert (window["applied"], window["policy"], window["aggressor_policy"]) == (
-        True, "option_participation_aggressor_side_v2", "CONTRADICTION_ONLY")
-    # No unclear event is left in this fixture, so v2 and strict keep the same alerts here.
-    assert (window["selected_without_gate"], window["selected_with_gate"], window["selected_with_strict"]) == (3, 2, 2)
-    assert (window["alerts_without_gate"], window["alerts_with_gate"], window["alerts_with_strict"]) == (2, 2, 2)
-    assert window["kept_unclear"] == 0 and window["alerts_refilled"] == 1
-
-
-def test_v2_on_session_alerts_move_to_the_next_uncontradicted_event(monkeypatch):
-    _off_rows, off_alerts = _session_alerts(_run(monkeypatch))
-    _v2(monkeypatch)
-    _on_rows, on_alerts = _session_alerts(_run(monkeypatch, aggressor="ON"))
-    assert off_alerts[LONG_CALL.contract_id]["event_id"] == str(CALL_EARLY)
-    assert on_alerts[LONG_CALL.contract_id]["event_id"] == str(CALL_LATE)
-    assert set(on_alerts) == set(off_alerts) == {LONG_CALL.contract_id, LONG_PUT.contract_id}  # 0DTE: gated first
-
-
-def test_v2_record_changes_nothing_and_says_what_each_policy_keeps(monkeypatch, capsys):
-    off = _run(monkeypatch)
-    capsys.readouterr()
-    _v2(monkeypatch)
-    assert _run(monkeypatch, aggressor="RECORD") == off
-    # The permanent floor and 0DTE gate log their own lines first; the aggressor side sees the 3 events they keep.
-    lines = [(event, doc) for event, doc in _all_lines(capsys) if event.startswith("O1_AGGRESSOR")]
-    assert [event for event, _ in lines] == ["O1_AGGRESSOR_RECORD"] * 3 + ["O1_AGGRESSOR_WINDOW"]
-    events = {item["event_id"]: item for item in (json.loads(doc) for _, doc in lines[:-1])}
-    assert {key: events[str(key)]["with_gate"] for key in (CALL_EARLY, PUT, CALL_LATE)} == {
-        CALL_EARLY: "OBSERVATION", PUT: "SELECTED", CALL_LATE: "SELECTED"}
-    window = json.loads(lines[-1][1])
-    assert (window["mode"], window["applied"], window["policy_sha256"]) == (
-        "RECORD", False, CONTRADICTION_POLICY_SHA256)
-    assert (window["alerts_with_gate"], window["alerts_with_strict"], window["alerts_all_gates"]) == (2, 2, 2)
-
-
-def test_strict_record_window_has_no_v2_keys(monkeypatch, capsys):
-    _run(monkeypatch, aggressor="RECORD")
-    window = _lines(capsys, "O1_AGGRESSOR_WINDOW")[0]
-    assert not {"aggressor_policy", "selected_with_strict", "alerts_with_strict", "kept_unclear"} & set(window)
-
-
-def test_v2_full_stack_floor_then_0dte_then_contradiction(monkeypatch, capsys):
-    _v2(monkeypatch)
-    result = _run(monkeypatch, floor="ON", zero_dte="ON", aggressor="ON")
-    assert _status(result) == {CALL_EARLY: "OBSERVATION", PUT: "SELECTED", ZDTE_C: "NOT_SELECTED",
-                               ZDTE_P: "NOT_SELECTED", CALL_LATE: "SELECTED"}
-    rows = _by_event(result)
-    assert rows[ZDTE_C].payload["reasons"] == [O1ZD_EXPIRES_TODAY] and rows[ZDTE_C].payload["aggressor"] is None
-    policy = ActivityGatePolicy(base_policy_sha256=ACTIVITY_LIQUIDITY_FLOOR_POLICY.sha256,
-                                minimum_dte=MIN_DTE_POLICY, aggressor_side=AGGRESSOR_CONTRADICTION_POLICY)
-    assert {row.payload["detector_policy_sha256"] for row in rows.values()} == {policy.sha256}
-    window = _lines(capsys, "O1_AGGRESSOR_WINDOW")[0]
-    assert window["detected"] == 3 and window["alerts_with_gate"] == 2
-
-
-def test_v2_unreadable_prints_keep_todays_alerts(monkeypatch, capsys):
-    off = _status(_run(monkeypatch))
-    capsys.readouterr()
-    _v2(monkeypatch)
-    _env(monkeypatch, aggressor="ON")
-    lane, _identity = loader._load_o1(GateCursor(list(ROWS), fail=True), _plan(), [])
-    on = build_advanced_o1_executor(lane)(_context())
-    assert on.state.value == "COMPLETE" and _status(on) == off  # no evidence of a contradiction: today's alerts
-    rows = _by_event(on)
-    for key in (CALL_EARLY, PUT, CALL_LATE):  # the 0DTE events: the permanent floor and 0DTE gate took them first
-        assert rows[key].payload["gate_reasons"] == ["O1AG_UNCLEAR", O1AG_INPUTS_UNAVAILABLE]
-    window = _lines(capsys, "O1_AGGRESSOR_WINDOW")[0]
-    assert window["status"] == "INPUTS_UNAVAILABLE:RuntimeError" and window["kept_unclear"] == 3
-
-
-def test_v2_on_puts_the_tallies_in_the_identity_as_strict_does(monkeypatch):
-    _, identity_strict, _ = _load(monkeypatch, aggressor="ON")
-    _v2(monkeypatch)
-    _, identity_v2, _ = _load(monkeypatch, aggressor="ON")
-    assert identity_v2 == identity_strict
-    _, identity_record, _ = _load(monkeypatch, aggressor="RECORD")
+def test_v2_classifies_the_tallies_the_records_read(monkeypatch):
+    """With a record that uses them on, the loader attaches the tallies; v2 classifies them as strict does (the class
+    is the same; only `keeps` differs) and the input identity is unchanged."""
     _, identity_off, _ = _load(monkeypatch)
-    assert identity_record == identity_off
+    _v2(monkeypatch)
+    lane, identity, _ = _load(monkeypatch, aggressor="ON", identity="RECORD")
+    assert identity == identity_off
+    policy = o1_aggressor_side_policy()
+    assert policy is AGGRESSOR_CONTRADICTION_POLICY
+    classes = {row.event_id: classify_aggressor(row.aggressor, policy)[0] for row in lane.invocations
+               if row.event_id in (CALL_EARLY, PUT, CALL_LATE)}
+    assert classes == {CALL_EARLY: "SOLD", PUT: "BOUGHT", CALL_LATE: "BOUGHT"}
+    assert [policy.keeps(classes[key]) for key in (CALL_EARLY, PUT, CALL_LATE)] == [False, True, True]

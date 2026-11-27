@@ -1,9 +1,8 @@
 """Nov 24, gate (a) for REALTIME_V3_MARKET_STATE_SHARD_PROCESSES: where the shard children start.
 
-The start point is decided by the journal's age against the wall clock (the R67 late start, permanent with the V3 loop
-since r189, with REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME): a journal younger than five minutes starts at its first frame, an older
-one two minutes before now. That decision is made once, in the role, before the shard-process branch; a replay of an
-old journal cannot reach the "young" outcome with the real clock, so both outcomes are driven here.
+The start point is the R67 late start (permanent with the V3 loop since r189): two minutes before now, offset 0 for an
+empty journal. Since switch batch 2 there is no first-frame start any more (REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME
+is ignored: it never applied live). The decision is made once, in the role, before the shard-process branch.
 
 Written during the stage-2 gate; part of the image from the build that added the start-path log lines.
 """
@@ -21,44 +20,47 @@ from tests.realtime import test_market_state_shard_processes_nov24 as base
 
 UTC = timezone.utc
 SWITCH = roles_module.MARKET_STATE_SHARD_PROCESSES_ENVIRONMENT
+FIRST_FRAME_KEY = "REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME"  # retired (switch batch 2): ignored
 ON = {"REALTIME_V3_MARKET_STATE_LOOP": "V3", SWITCH: "ON", "REALTIME_V3_OPTIONS_LATE_START": "ON",
-      "REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME": "ON"}
+      FIRST_FRAME_KEY: "ON"}
 STARTED = datetime(2026, 11, 24, 14, 30, 5, tzinfo=UTC)
 LATE = (datetime(2026, 11, 24, 15, 58, tzinfo=UTC), 40, 70)      # cutoff, raw offset, event offset
 
 
-def _start(monkeypatch, *, young):
-    calls = {"first_frame": 0, "late_point": 0}
-
-    def first_frame(_path, _mode):
-        calls["first_frame"] += 1
-        return (young, STARTED)
+def _start(monkeypatch, *, late=LATE):
+    calls = {"late_point": 0}
 
     def late_point(_path):
         calls["late_point"] += 1
-        return LATE
+        return late
 
-    # Late start is permanent with the V3 loop since r189 (there is no options_late_start_enabled any more).
-    monkeypatch.setattr(roles_module, "options_first_frame_start", first_frame)
+    # Late start is permanent with the V3 loop since r189 (there is no options_late_start_enabled any more), and the
+    # first-frame start is gone since switch batch 2 (no options_first_frame_start any more).
+    assert not hasattr(roles_module, "options_first_frame_start")
     monkeypatch.setattr(roles_module, "options_late_start_point", late_point)
     return calls
 
 
-def test_young_journal_at_session_start_children_get_no_late_point_and_start_at_the_first_frame(monkeypatch, tmp_path):
-    calls = _start(monkeypatch, young=True)
+def test_an_empty_journal_gives_no_late_point_and_every_child_starts_at_offset_zero(monkeypatch, tmp_path):
+    calls = _start(monkeypatch, late=(LATE[0], 0, 0))
     report, effects = base._run_role(monkeypatch, tmp_path, dict(ON), shards=3)
     (children,) = base._ThreadChildren.instances
-    assert calls == {"first_frame": 1, "late_point": 0}             # decided once, in the parent; no late point read
+    assert calls == {"late_point": 1}                               # decided once, in the parent
     assert children.payload["late_point"] is None                   # every child: no late point -> offset 0
     assert children.errors == [] and report["status"] == "COMPLETE"
     assert sorted(item[1] for item in effects if item[0] == "persist") == [0, 1, 2]     # first slices of every shard
 
 
-def test_old_journal_the_late_point_is_computed_once_and_handed_to_every_child(monkeypatch, tmp_path):
-    calls = _start(monkeypatch, young=False)
-    report, _effects = base._run_role(monkeypatch, tmp_path, dict(ON), shards=3)
+@pytest.mark.parametrize("old", [None, "OFF", "ON", "junk"])
+def test_the_late_point_is_computed_once_and_handed_to_every_child_whatever_the_retired_key_says(monkeypatch, tmp_path,
+                                                                                                 old):
+    calls = _start(monkeypatch)
+    environment = {key: value for key, value in ON.items() if key != FIRST_FRAME_KEY}
+    if old is not None:
+        environment[FIRST_FRAME_KEY] = old
+    report, _effects = base._run_role(monkeypatch, tmp_path, environment, shards=3)
     (children,) = base._ThreadChildren.instances
-    assert calls == {"first_frame": 1, "late_point": 1}             # once, however many shards
+    assert calls == {"late_point": 1}                               # once, however many shards
     assert children.payload["late_point"] == LATE and children.errors == [] and report["status"] == "COMPLETE"
 
 

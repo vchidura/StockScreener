@@ -832,8 +832,6 @@ class OSParticipationLaneRecord:
     status: str = "OK"  # OK / INPUTS_UNAVAILABLE:<why> / LANE_BLOCKED
     reasons: tuple[str, ...] = ()
     refill_mode: OSRefillMode = OSRefillMode.OFF  # REALTIME_V3_OS_REFILL (Nov 19); OFF adds nothing to the lines
-    # G106 FU3: REALTIME_V3_OS_STOCK_ARM=RECORD only (`advanced_options_os_stock_arm.StockArmLane`); None adds nothing.
-    stock_arm: object | None = field(default=None, compare=False)
     # G106 DQ1: REALTIME_V3_OS_SETUP_REVALIDATION (OFF adds nothing to the lines).
     setup_mode: str = "OFF"
     # G106 DQ2 / DQ3: REALTIME_V3_OS_EXPRESSION_CATALOG=RECORD only (the record document); None adds nothing.
@@ -1002,10 +1000,6 @@ def log_os_participation(record: OSParticipationLaneRecord | None, evaluations) 
         from .advanced_options_os_expression_record import log_os_expression_catalog
 
         log_os_expression_catalog(record)
-    if record.stock_arm is not None:  # G106 FU3: one OS_STOCK_ARM_RECORD line (never raises)
-        from .advanced_options_os_stock_arm import log_os_stock_arm
-
-        log_os_stock_arm(record)
 
 
 __all__ = [

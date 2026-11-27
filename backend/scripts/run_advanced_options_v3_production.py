@@ -470,10 +470,6 @@ def _docker_service_main(argv) -> int | None:
         from realtime.advanced_options_os_participation import os_participation_policy
 
         os_participation_policy()
-        # G106 FU3 (Nov 19): REALTIME_V3_OS_STOCK_ARM (OFF / RECORD), the OS stock-only arm's record.
-        from realtime.advanced_options_os_stock_arm import os_stock_arm_mode
-
-        os_stock_arm_mode()
         # G106 DQ1 (Nov 21): REALTIME_V3_OS_SETUP_REVALIDATION (OFF / RECORD / ON): an invalid value stops the window
         # service here (never silently OFF); one OS_SETUP_REVALIDATION_SETTING line names the mode and policy.
         from realtime.advanced_options_os_setup_revalidation import (
@@ -490,23 +486,19 @@ def _docker_service_main(argv) -> int | None:
         )
 
         log_os_expression_catalog_setting(os_expression_catalog_mode())
-        # G106 AL6 / AL7: the O1 zero-DTE gate is ON permanently since r189 (was REALTIME_V3_O1_ZERO_DTE=ON);
-        # REALTIME_V3_O1_AGGRESSOR_SIDE (OFF / RECORD / ON) and the thresholds (REALTIME_V3_O1_MIN_DTE,
-        # REALTIME_V3_O1_AGGRESSOR_MIN_DOMINANCE_PCT / _MIN_SIDE_PREMIUM).
-        from realtime.advanced_options_o1_gates import (
-            o1_aggressor_side_mode,
-            o1_aggressor_side_policy,
-            o1_min_dte_policy,
-        )
+        # G106 AL6 / AL7: the O1 zero-DTE gate is ON permanently since r189 (was REALTIME_V3_O1_ZERO_DTE=ON); the AL7
+        # aggressor-side gate is retired in switch batch 2 (REALTIME_V3_O1_AGGRESSOR_SIDE is no longer read). The
+        # thresholds are still read here: REALTIME_V3_O1_MIN_DTE, and the aggressor policy the O1 identity, direction
+        # gate and alert context records use (REALTIME_V3_O1_AGGRESSOR_POLICY, _MIN_DOMINANCE_PCT / _MIN_SIDE_PREMIUM).
+        from realtime.advanced_options_o1_gates import o1_aggressor_side_policy, o1_min_dte_policy
 
         o1_min_dte_policy()
-        o1_aggressor_side_mode()
         o1_aggressor_side_policy()
-        # G106 O1 episodes (Nov 19): REALTIME_V3_O1_EPISODES (OFF / RECORD / ON) and its thresholds
-        # (REALTIME_V3_O1_EPISODES_MIN_GAP_MINUTES / _PREMIUM_MULTIPLE_PCT / _MAX_ALERTS / _INVALIDATION_BP).
-        from realtime.advanced_options_o1_episodes import o1_episode_policy, o1_episodes_mode
+        # G106 O1 episodes: the lane is retired in switch batch 2 (REALTIME_V3_O1_EPISODES is no longer read); its
+        # thresholds (REALTIME_V3_O1_EPISODES_MIN_GAP_MINUTES / _PREMIUM_MULTIPLE_PCT / _MAX_ALERTS / _INVALIDATION_BP)
+        # are still read here: the PKG_HORIZON record prices the O1 stop from the policy's invalidation move.
+        from realtime.advanced_options_o1_episodes import o1_episode_policy
 
-        o1_episodes_mode()
         o1_episode_policy()
         # G106 O1 identity split (Nov 19): REALTIME_V3_O1_IDENTITY (OFF / RECORD; ON is not built and refused).
         from realtime.advanced_options_o1_identity import o1_identity_mode
@@ -556,24 +548,8 @@ def _docker_service_main(argv) -> int | None:
 
         f0dte_policy()
         # --- G106 D5 F0DTE END
-        # --- G106 G-SQUEEZE (Nov 23): REALTIME_V3_GSQUEEZE (OFF / RECORD; ON is refused): an invalid value stops the
-        # window service here (never silently OFF); RECORD loads the lane's modules here and the service logs one
-        # GSQUEEZE_SETTING line (not the health check).
-        from realtime.advanced_options_gsqueeze import log_gsqueeze_setting, prepare_gsqueeze
-
-        gsqueeze = prepare_gsqueeze()
-        if service_mode:
-            log_gsqueeze_setting(gsqueeze)
-        # --- end G106 G-SQUEEZE
-        # --- G106 F-SWEEP (D3) / F-BLOCK (D4) (Nov 23): REALTIME_V3_SWEEP_CLUSTER (OFF / RECORD; ON is refused): an
-        # invalid value stops the window service here (never silently OFF); RECORD loads the lane's modules here and
-        # the service logs one SWEEP_CLUSTER_SETTING line (not the health check).
-        from realtime.advanced_options_sweep_cluster import log_sweep_cluster_setting, prepare_sweep_cluster
-
-        sweep_cluster = prepare_sweep_cluster()
-        if service_mode:
-            log_sweep_cluster_setting(sweep_cluster)
-        # --- end G106 F-SWEEP / F-BLOCK
+        # G106 G-SQUEEZE and F-SWEEP / F-BLOCK (Nov 23) are retired in switch batch 2 (were REALTIME_V3_GSQUEEZE /
+        # REALTIME_V3_SWEEP_CLUSTER=RECORD; neither key is read any more).
         # --- G106 FU1 (Nov 19): REALTIME_V3_LANE_FUNNEL (OFF / RECORD): an invalid value stops the window service here.
         from realtime.advanced_options_lane_funnel import lane_funnel_mode
 
@@ -589,17 +565,8 @@ def _docker_service_main(argv) -> int | None:
         prepare_vterm()
         os_debit_vertical_mode()
         # --- end Nov 18 night
-        # --- G106 DIRECTIONAL_DEBIT_SPREAD (Nov 23): REALTIME_V3_OS_CHAIN_VERTICAL (OFF / RECORD; ON is refused): an
-        # invalid value stops the window service here; RECORD logs one OS_CHAIN_VERTICAL_SETTING line (service mode).
-        from realtime.advanced_options_os_chain_vertical import (
-            log_os_chain_vertical_setting,
-            prepare_os_chain_vertical,
-        )
-
-        os_chain_vertical = prepare_os_chain_vertical()
-        if service_mode:
-            log_os_chain_vertical_setting(os_chain_vertical)
-        # --- end G106 DIRECTIONAL_DEBIT_SPREAD
+        # G106 DIRECTIONAL_DEBIT_SPREAD (Nov 23) is retired in switch batch 2 (was REALTIME_V3_OS_CHAIN_VERTICAL=RECORD;
+        # the key is not read any more).
         # --- G106 A2 (Nov 25): REALTIME_V3_OS_HORIZON_EXPRESSION (OFF / RECORD; ON is refused): an invalid value stops
         # the window service here; RECORD logs one OS_HORIZON_EXPRESSION_SETTING line (service mode).
         from realtime.advanced_options_os_horizon_expression import (
@@ -690,18 +657,9 @@ def _docker_service_main(argv) -> int | None:
         from realtime.advanced_options_hold_record import resident_hold_record_mode
 
         resident_hold_record_mode()
-        # --- G102 R67 follow-up (Nov 21, OP5 companion): REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME (OFF / ON) on the
-        # market-state and flow roles: an invalid value stops the role service here (never silently OFF); the service
-        # writes one CONSUMER_START_FROM_FIRST_FRAME_SETTING line with the mode (not the health check).
-        from realtime.options_late_start import (
-            consumer_start_from_first_frame_mode,
-            log_consumer_start_from_first_frame_setting,
-        )
-
-        first_frame_mode = consumer_start_from_first_frame_mode()
-        if service_mode:
-            log_consumer_start_from_first_frame_setting(first_frame_mode, kind.value)
-        # --- end G102 R67 follow-up
+        # G102 R67 follow-up (Nov 21, OP5 companion): the first-frame start is removed in switch batch 2
+        # (REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME is no longer read; live it was ON but never applied, the late
+        # start ran every day), so these roles always use the R67 late start.
     # --- G102 R102 (Nov 21): REALTIME_V3_JOURNAL_BARRIER_SNAPSHOT (OFF / ON), read by every journal reader the role
     # builds (offsets_at: one read snapshot, final barriers kept): an invalid value stops the role service here (never
     # silently OFF); a set key logs one JOURNAL_BARRIER_SNAPSHOT_SETTING line when the service starts.

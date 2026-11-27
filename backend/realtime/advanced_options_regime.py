@@ -16,9 +16,9 @@ lines (observation first); nothing reads the label.
 
 `REALTIME_V3_REGIME`, read by the Options scheduler at start:
 | OFF (default, unset, blank) | nothing: no line, no SQL; the levels lines and the cycle result are byte-identical |
-| RECORD | with `REALTIME_V3_OPTIONS_LEVELS` RECORD or ON: after each window's levels, one short read-only transaction
-           (statement timeout 10 s) for the IV summaries of `IV_NAMES`, and one `OPTIONS_REGIME_RECORD` line; nothing is
-           written or applied. With the levels switch OFF: one start line saying it is inactive, nothing else |
+| RECORD | after each window's levels (the levels recorder always runs since switch batch 2), one short read-only
+           transaction (statement timeout 10 s) for the IV summaries of `IV_NAMES`, and one `OPTIONS_REGIME_RECORD`
+           line; nothing is written or applied |
 Anything else (any case accepted for the two) and the scheduler refuses to start. A failed IV read leaves the term
 UNKNOWN (the line says why); nothing here fails the levels lines, the window or the cycle.
 """
@@ -242,33 +242,28 @@ class RegimeRecorder:
                 "read_seconds": read_seconds, "seconds": round(time.monotonic() - started, 3)}
 
 
-def start_regime(mode: RegimeMode | str | None = None, *, levels_mode=None,
+def start_regime(mode: RegimeMode | str | None = None, *,
                  emit: Callable[[str, Mapping[str, object]], None] | None = None) -> RegimeRecorder | None:
-    """The scheduler's start: None for OFF (no line); RECORD logs its start line and returns the recorder, or None (with
-    an inactive start line) when the levels recorder itself is OFF."""
-    from .advanced_options_levels import LevelsMode, _print_line, options_levels_mode, parse_options_levels_mode
+    """The scheduler's start: None for OFF (no line); RECORD logs its start line and returns the recorder (the levels
+    recorder it rides on always runs since switch batch 2)."""
+    from .advanced_options_levels import _print_line
 
     mode = regime_mode() if mode is None else parse_regime_mode(mode)
     if mode is RegimeMode.OFF:
         return None
-    levels_mode = options_levels_mode() if levels_mode is None else parse_options_levels_mode(levels_mode)
-    active = levels_mode is not LevelsMode.OFF
-    document = {"mode": mode.value, "setting": REGIME_SETTING, "version": VERSION, "active": active,
+    document = {"mode": mode.value, "setting": REGIME_SETTING, "version": VERSION, "active": True,
                 "applied": False, "near_flip_pct": NEAR_FLIP_PCT, "inverted_ratio": INVERTED_RATIO,
                 "flat_ratio": FLAT_RATIO, "iv_names": list(IV_NAMES)}
-    if not active:
-        document["reason"] = "LEVELS_OFF"
-    else:
-        try:
-            # The IV summary's modules load here, not in the first window (as the V-TERM lane does).
-            from options.analytics import chain_analysis  # noqa: F401
-            from options.domain import ContractType  # noqa: F401
+    try:
+        # The IV summary's modules load here, not in the first window (as the V-TERM lane does).
+        from options.analytics import chain_analysis  # noqa: F401
+        from options.domain import ContractType  # noqa: F401
 
-            from . import advanced_options_projection, options_iv_summary_read  # noqa: F401
-        except Exception:  # noqa: BLE001 - the first window then says why
-            pass
+        from . import advanced_options_projection, options_iv_summary_read  # noqa: F401
+    except Exception:  # noqa: BLE001 - the first window then says why
+        pass
     try:
         (emit or _print_line)(REGIME_SETTING_EVENT, document)
     except Exception:  # noqa: BLE001 - a start line never stops the scheduler
         pass
-    return RegimeRecorder() if active else None
+    return RegimeRecorder()

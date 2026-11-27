@@ -22,14 +22,9 @@ from realtime.advanced_options_o1_gates import (
     O1_AGGRESSOR_COVERAGE_POLICY_SHA256,
     O1AggressorPrints,
     O1AggressorTally,
-    O1GateMode,
-    aggressor_coverage_record,
-    aggressor_side_evidence,
     classify_aggressor,
     coverage_verdict,
-    o1_aggressor_documents,
     o1_aggressor_side_policy,
-    o1_gate_entry,
     o1_min_dte_policy,
 )
 from realtime.advanced_options_o1_liquidity_floor import o1_liquidity_floor_policy
@@ -76,6 +71,7 @@ SETTINGS = (
     "REALTIME_V3_O1_AGGRESSOR_MIN_DOMINANCE_PCT", "REALTIME_V3_O1_AGGRESSOR_MIN_SIDE_PREMIUM",
     "REALTIME_V3_O1_AGGRESSOR_POLICY", "REALTIME_V3_O1_LIQUIDITY_FLOOR", "REALTIME_V3_O1_DEBIT_VERTICAL",
     "REALTIME_V3_O1_LIQUIDITY_FLOOR_MIN_OPEN_INTEREST", "REALTIME_V3_O1_LIQUIDITY_FLOOR_MIN_DAY_VOLUME",
+    "REALTIME_V3_O1_IDENTITY", "REALTIME_V3_O1_DIRECTION_GATE", "REALTIME_V3_OPTIONS_ALERT_CONTEXT",
 )
 CACHED = (os_participation_policy, o1_liquidity_floor_policy, o1_aggressor_side_policy, o1_min_dte_policy)
 
@@ -340,30 +336,14 @@ def test_flow20_strict_in_the_window_line_and_never_a_decision():
     assert window["flow20_strict_sha256"] == FLOW20_STRICT_SHA256 and window["flow20_sha256"] == FLOW20_SHA256
 
 
-# --- AL7 coverage ---------------------------------------------------------------------------------------------------------
-
-def _entry(tally, kind="CALL", recent=None, name="e"):
-    source = SimpleNamespace(underlyer="AAPL", contract_ticker="O:AAPL261127C00230000", contract_type=kind,
-                             expiration_date=date(2026, 11, 27), volume_session=date(2026, 11, 18), open_interest=1000,
-                             day_volume=5000)
-    invocation = SimpleNamespace(event_id=uuid5(NAMESPACE_URL, name), source=source, package=None)
-    finding = SimpleNamespace(disposition="DETECTED", decision_at=CUTOFF, volume_oi_ratio=Decimal(5))
-    return o1_gate_entry(invocation, finding, below_floor=None, minimum_dte=None, zero_dte_applied=False,
-                         aggressor=aggressor_side_evidence(tally, kind, AGGRESSOR_SIDE_POLICY), aggressor_recent=recent)
-
+# --- AL7 coverage (the verdict the O1 identity record uses; the AL7 gate and its record lines are retired) ----------------
 
 def test_one_percent_coverage_bought_reads_unclear_low_coverage():
     tally = O1AggressorTally(prints=101, ask_premium=Decimal("25000"), inside_premium=Decimal("2475000"))
     assert classify_aggressor(tally, AGGRESSOR_SIDE_POLICY) == ("BOUGHT", ())  # the rule: unchanged
-    window, (event,) = o1_aggressor_documents(mode=O1GateMode.RECORD, cutoff=CUTOFF, entries=[_entry(tally)],
-                                              policy=AGGRESSOR_SIDE_POLICY)
-    assert (event["aggressor_class"], event["with_gate"], event["coverage_share"]) == ("BOUGHT", "OBSERVATION", "0.0100")
-    assert event["coverage"] == {
-        "policy": "o1_aggressor_coverage_record_v1", "policy_sha256": O1_AGGRESSOR_COVERAGE_POLICY_SHA256,
-        "classified_share": "0.0100", "inside_share": "0.9900", "coverage_verdict": "UNCLEAR_LOW_COVERAGE",
-        "recent": None}
-    assert window["coverage"]["by_verdict"] == {"UNCLEAR_LOW_COVERAGE": 1}
-    assert window["by_class"] == {"BOUGHT": 1}  # existing fields unchanged
+    assert coverage_verdict("BOUGHT", tally.ask_premium + tally.bid_premium, tally.total_premium) == (
+        "UNCLEAR_LOW_COVERAGE")
+    assert O1_AGGRESSOR_COVERAGE_POLICY_SHA256 == RV_A_COVERAGE_SHA256
 
 
 def test_coverage_verdict_seed_edges():
@@ -380,41 +360,33 @@ def test_recent_window_comes_from_the_same_prints():
     out = scenarios.o1_outputs()["option_participation_aggressor_side_v1"]
     events = {event["contract_ticker"]: event for event in out["events"]}
     call = events[scenarios.O1_CALL]
-    assert call["aggressor_class"] == "SOLD" and call["coverage"]["coverage_verdict"] == "SOLD"
-    recent = call["coverage"]["recent"]
+    assert call["aggressor_class"] == "SOLD" and call["coverage_verdict"] == "SOLD"
+    recent = call["recent"]
     assert (recent["aggressor_class"], recent["coverage_verdict"], recent["prints"]) == ("BOUGHT", "BOUGHT", 3)
-    assert (recent["ask_premium"], recent["bid_premium"], recent["classified_share"]) == ("100000", "0", "0.8333")
+    assert (recent["ask_premium"], recent["bid_premium"]) == ("100000", "0")
     assert recent["window_end"] == (CUTOFF - timedelta(minutes=2)).isoformat()
     assert recent["window_start"] == (CUTOFF - timedelta(minutes=32)).isoformat()
     put_event = events[scenarios.O1_PUT]  # the review's 1%: BOUGHT -> UNCLEAR_LOW_COVERAGE; recent: inside only
-    assert (put_event["aggressor_class"], put_event["coverage"]["coverage_verdict"]) == ("BOUGHT", "UNCLEAR_LOW_COVERAGE")
-    assert put_event["coverage"]["recent"]["aggressor_class"] == "UNCLEAR"
-    assert put_event["coverage"]["recent"]["coverage_verdict"] == "UNCLEAR"
-    assert out["window"]["coverage"]["recent_by_verdict"] == {"BOUGHT": 1, "UNCLEAR": 3}
+    assert (put_event["aggressor_class"], put_event["coverage_verdict"]) == ("BOUGHT", "UNCLEAR_LOW_COVERAGE")
+    assert put_event["recent"]["aggressor_class"] == "UNCLEAR" and put_event["recent"]["coverage_verdict"] == "UNCLEAR"
     book = O1AggressorPrints(scenarios.O1_PRINTS)
     at = CUTOFF - timedelta(minutes=2)
     with_recent = book.tally(scenarios.O1_CALL, at)
     assert with_recent.recent is not None and with_recent == replace(with_recent, recent=None)
     assert set(with_recent.identity()) == {"prints", "ask", "bid", "low", "inside", "complex", "stale", "other",
                                            "inputs_reason"}
-    assert aggressor_coverage_record(aggressor_side_evidence(with_recent, "CALL", AGGRESSOR_SIDE_POLICY), None,
-                                     AGGRESSOR_SIDE_POLICY)["recent"] is None
 
 
-def test_coverage_through_the_loader_and_executor_record_changes_nothing(monkeypatch, capsys):
-    from test_o1_gates import CALL_LATE, _all_lines, _run
+def test_coverage_through_the_loader_changes_nothing_and_logs_no_aggressor_line(monkeypatch, capsys):
+    """The loader attaches the tallies (with `recent`) for the records that use them (here REALTIME_V3_O1_IDENTITY);
+    the evaluations are today's and no O1_AGGRESSOR_* line is written (the AL7 gate is retired, switch batch 2)."""
+    from test_o1_gates import CALL_LATE, _all_lines, _load, _run
 
     off = _run(monkeypatch)
     capsys.readouterr()
-    record = _run(monkeypatch, aggressor="RECORD")
+    record = _run(monkeypatch, aggressor="RECORD", identity="RECORD")
     assert record == off
-    lines = _all_lines(capsys)
-    events = [json.loads(doc) for event, doc in lines if event == "O1_AGGRESSOR_RECORD"]
-    # 3 of the 5 fixture events: since r189 the O1 liquidity floor and 0DTE gate (permanent ON) take the other two.
-    assert len(events) == 3 and all(e["coverage"]["recent"] is not None for e in events)
-    late = next(e for e in events if e["event_id"] == str(CALL_LATE))
-    assert (late["aggressor_class"], late["coverage"]["coverage_verdict"]) == ("BOUGHT", "BOUGHT")
-    assert late["coverage"]["recent"]["coverage_verdict"] == "BOUGHT"
-    window = json.loads(next(doc for event, doc in lines if event == "O1_AGGRESSOR_WINDOW"))
-    assert window["coverage"]["policy_sha256"] == O1_AGGRESSOR_COVERAGE_POLICY_SHA256
-    assert sum(window["coverage"]["by_verdict"].values()) == window["detected"] == 3
+    assert not any(event.startswith("O1_AGGRESSOR") for event, _ in _all_lines(capsys))
+    lane, _identity, _cursor = _load(monkeypatch, identity="RECORD")
+    late = next(row.aggressor for row in lane.invocations if row.event_id == CALL_LATE)
+    assert classify_aggressor(late, AGGRESSOR_SIDE_POLICY)[0] == "BOUGHT" and late.recent is not None

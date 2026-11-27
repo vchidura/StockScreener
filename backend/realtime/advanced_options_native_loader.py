@@ -58,11 +58,8 @@ from .advanced_options_o1_debit_vertical import (
 from .advanced_options_o1_gates import (
     O1AggressorPrint,
     O1AggressorPrints,
-    O1GateMode,
-    o1_aggressor_side_mode,
     o1_aggressor_side_policy,
 )
-from .advanced_options_o1_episodes import O1EpisodesMode, load_o1_episode_inputs_guarded, o1_episodes_mode
 from .advanced_options_o3_inputs import o3_inputs_enabled
 from .advanced_options_os_participation import (
     EXTENDED_5M_BARS,
@@ -996,24 +993,15 @@ def _load_o1(
     from .advanced_options_pkg_horizon import note_pkg_horizon_inputs
 
     note_pkg_horizon_inputs(plan, rows, vertical_inputs)
-    # G106 AL7: REALTIME_V3_O1_AGGRESSOR_SIDE (OFF = today: nothing read). An invalid value raises here, so the window
-    # fails loudly. RECORD/ON: one guarded read of the session's stored prints of the contracts at O1's ratio.
-    aggressor_mode = o1_aggressor_side_mode()
+    # G106 AL7 read: one guarded read of the session's stored prints of the contracts at O1's ratio, tallied per event
+    # for the O1 identity, direction gate and alert context records. It ran under REALTIME_V3_O1_AGGRESSOR_SIDE=RECORD;
+    # that lane (its gate and O1_AGGRESSOR_* lines) is retired in switch batch 2 and the key is no longer read. The read
+    # stays for those three records and runs whenever one of them is on (all three are RECORD live, so it runs every
+    # window as before). Never in an input identity here. The O1 episode read is retired with its lane (was
+    # REALTIME_V3_O1_EPISODES=RECORD).
     aggressor_prints = None
-    if aggressor_mode is not O1GateMode.OFF and rows:
+    if rows and _o1_aggressor_read_wanted():
         aggressor_prints = load_o1_aggressor_prints_guarded(cursor, plan, rows)
-    # G106 O1 episodes: REALTIME_V3_O1_EPISODES (OFF = today: nothing read). An invalid value raises here, so the window
-    # fails loudly. RECORD/ON: one guarded read for the executor's episode rule (the session's stored O1 alerts, the
-    # premium of their trades and of this window's, the 1m bars of their underlyings known by the cutoff); every window,
-    # with or without O1 events, so the window's line always says the session's episode state.
-    episodes_mode = o1_episodes_mode()
-    episode_inputs = None
-    if episodes_mode is not O1EpisodesMode.OFF:
-        episode_inputs = load_o1_episode_inputs_guarded(
-            cursor, session_date=plan.control_plane.session_date, cutoff=plan.cutoff,
-            window_event_ids=(str(row["event_id"]) for row in rows),
-            window_underlyers=(str(row["underlyer"]) for row in rows),
-        )
     calendar = OptionExchangeCalendar()
     invocations = []
     rejected: dict[str, int] = {}
@@ -1128,18 +1116,6 @@ def _load_o1(
         )
         for row in invocations
     )
-    if aggressor_mode is O1GateMode.ON:
-        # G106 AL7 ON: the tallies decide selection, so they join the input identity (OFF / RECORD: unchanged).
-        identity = tuple(
-            (*item, None if row.aggressor is None else row.aggressor.identity())
-            for item, row in zip(identity, invocations)
-        )
-    if episodes_mode is O1EpisodesMode.ON:
-        # G106 O1 episodes ON: the session's episode inputs decide selection, so they join the input identity (OFF /
-        # RECORD: unchanged).
-        identity = (*identity, ("O1_EPISODES", episode_inputs.identity()))
-    if episode_inputs is not None:
-        return AdvancedOptionsLaneInputs(tuple(invocations), o1_episodes=episode_inputs), identity
     return AdvancedOptionsLaneInputs(tuple(invocations)), identity
 
 
@@ -1155,11 +1131,27 @@ _O1_AGGRESSOR_PRINTS_SQL = (
 )
 
 
+def _o1_aggressor_read_wanted() -> bool:
+    """Whether a record that uses the AL7 tallies is on: REALTIME_V3_O1_IDENTITY, REALTIME_V3_O1_DIRECTION_GATE or
+    REALTIME_V3_OPTIONS_ALERT_CONTEXT not OFF. A value that cannot be read (the window service refuses to start with
+    one) counts as on: the read is guarded and changes no decision, so it never fails the window here."""
+    from .advanced_options_alert_context import AlertContextMode, options_alert_context_mode
+    from .advanced_options_o1_direction_gate import O1DirectionGateMode, o1_direction_gate_mode
+    from .advanced_options_o1_identity import O1IdentityMode, o1_identity_mode
+
+    try:
+        return (o1_identity_mode() is not O1IdentityMode.OFF
+                or o1_direction_gate_mode() is not O1DirectionGateMode.OFF
+                or options_alert_context_mode() is not AlertContextMode.OFF)
+    except ValueError:
+        return True
+
+
 def load_o1_aggressor_prints_guarded(cursor, plan, rows) -> O1AggressorPrints:
-    """G106 AL7 (RECORD/ON): the session's stored prints (INCLUDED, revision 1; the window's cohort, source flow and
-    committed offset, up to the cutoff) of the contracts whose O1 event reached O1's ratio (day volume >= 3x prior OI;
-    no other event can be detected). Index (cohort_id, contract_ticker, event_time). A failed read never fails the
-    window: every tally then says O1AG_INPUTS_UNAVAILABLE (RECORD records it; ON makes the events UNCLEAR: no package)."""
+    """G106 AL7 read: the session's stored prints (INCLUDED, revision 1; the window's cohort, source flow and committed
+    offset, up to the cutoff) of the contracts whose O1 event reached O1's ratio (day volume >= 3x prior OI; no other
+    event can be detected). Index (cohort_id, contract_ticker, event_time). A failed read never fails the window: every
+    tally then says O1AG_INPUTS_UNAVAILABLE (the records that use the tallies say so)."""
     tickers = sorted({
         str(row["contract_ticker"]) for row in rows
         if row["prior_open_interest"] and row["cumulative_volume_after"] is not None
@@ -1921,10 +1913,9 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         contract = vertical.by_ticker[ticker]
         return usable_mark(contract, vertical.marks, unmarked, plan.cutoff)
 
-    # G106 FU3: the stock-only arm (None = REALTIME_V3_OS_STOCK_ARM OFF and confirmation not STOCK_ONLY: nothing runs)
-    from .advanced_options_os_stock_arm import (
-        STOCK_ONLY_EVENT_KEY, attach_stock_arm, stock_arm_window, sticky_stock_outcome,
-    )
+    # G106 FU3: the stock-only arm (None unless the confirmation is STOCK_ONLY: nothing runs). Its RECORD lane is retired
+    # (switch batch 2; was REALTIME_V3_OS_STOCK_ARM=RECORD).
+    from .advanced_options_os_stock_arm import STOCK_ONLY_EVENT_KEY, stock_arm_window, sticky_stock_outcome
 
     # G106 RB5 (Nov 25): REALTIME_V3_OS_ACTIVITY_INPUT (OFF = returns at once: nothing read, the rows as they are).
     # RECORD: the scheduler's contract activity rows are read (savepoint, own timeout, the batches committed before
@@ -1986,7 +1977,7 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
             )
             for signal, first_window in live
         )
-        if stock is not None:  # STOCK_ONLY: the arm decides; RECORD: the outcomes unchanged (the same objects)
+        if stock is not None:  # STOCK_ONLY: the arm decides
             if invalid:  # G106 DQ1 ON: an invalid setup gets no stock-only expression either
                 valid_pairs = [pair for pair in live if str(pair[0].signal_id) not in invalid]
                 decided = iter(stock.apply(detector.value, valid_pairs,
@@ -2057,8 +2048,6 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         if stock_only:  # the record shows the outcomes the invocations carry (stored contracts kept)
             record = replace(record, outcomes=tuple(row.outcome for row in invocations))
         result.append((AdvancedOptionsLaneInputs(tuple(invocations), record=record), v2_identity))
-    if stock is not None:  # REALTIME_V3_OS_STOCK_ARM=RECORD: the arm's record rides on each lane's v2 record
-        result = [(attach_stock_arm(lane, stock), identity) for lane, identity in result]
     return result[0], result[1]
 
 
@@ -2146,16 +2135,12 @@ def assemble_advanced_options_native_inputs_cursor(
             cursor, plan, {DetectorFamily.OS1: os1, DetectorFamily.OS2: os2}, o1_vertical=o1_vertical,
         )
         os1, os2 = attached[DetectorFamily.OS1], attached[DetectorFamily.OS2]
-    # G106 DIRECTIONAL_DEBIT_SPREAD (Nov 23): REALTIME_V3_OS_CHAIN_VERTICAL (OFF = returns at once: nothing read, nothing
-    # kept). RECORD: each OS signal's chain debit vertical, kept for the window's OS_CHAIN_VERTICAL_RECORD line; the lanes
-    # and every identity are untouched; the DQ2 catalog read is shared (savepoint, own timeout); never raises.
-    from .advanced_options_os_chain_vertical import attach_os_chain_verticals
-
-    attach_os_chain_verticals(cursor, plan, {DetectorFamily.OS1: os1, DetectorFamily.OS2: os2})
+    # G106 DIRECTIONAL_DEBIT_SPREAD (the chain debit vertical, was REALTIME_V3_OS_CHAIN_VERTICAL=RECORD) is retired
+    # (switch batch 2).
     # G106 A2 (Nov 25): REALTIME_V3_OS_HORIZON_EXPRESSION (OFF = returns at once: nothing read, nothing kept). RECORD:
     # each new OS signal's debit vertical at NEAR / 1-3 week / MATCHED expiries, kept for the window's
     # OS_HORIZON_EXPRESSION_RECORD line; the lanes and every identity are untouched; the DQ2 rows above are shared (no
-    # read when the catalog / chain lanes ran); never raises.
+    # read when the catalog lane ran); never raises.
     from .advanced_options_os_horizon_expression import attach_os_horizon_expressions
 
     attach_os_horizon_expressions(cursor, plan, {DetectorFamily.OS1: os1, DetectorFamily.OS2: os2})

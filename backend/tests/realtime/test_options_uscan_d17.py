@@ -468,5 +468,5 @@ def test_the_service_in_record_starts_one_recorder(monkeypatch, capsys):
     monkeypatch.delenv("REALTIME_V3_OPTIONS_VSKEW", raising=False)
     calls = _service(monkeypatch, None)
     assert isinstance(calls[0]["uscan"], uscan.UscanRecorder) and "vskew" not in calls[0]
-    assert calls[0]["levels"] is None
+    assert calls[0]["levels"] is not None  # the levels recorder always runs since switch batch 2
     assert capsys.readouterr().err.count("OPTIONS_USCAN_SETTING ") == 1

@@ -11,15 +11,12 @@ the page's own functions (`options_exposure_read.build_exposure_chain` + `comput
 latest-capture rule), so a line equals the page for the same capture. No detector reads them yet: they are the evidence
 the regime / wall / flip / pin rules of the levels study need (`docs/g106`, D15), recorded live without look-ahead.
 
-`REALTIME_V3_OPTIONS_LEVELS`, read by the Options scheduler (`realtime-v3-options-scheduler`,
-`scripts/run_advanced_options_v3_scheduler.py`) at start:
-| OFF (default, unset, blank) | nothing: no SQL, no log line, no key in the cycle result (byte-identical) |
-| RECORD | after each window's chain capture: one short read-only transaction (statement timeout 20 s) on the pool's
-           second connection; `OPTIONS_LEVELS_RECORD` per name and one `OPTIONS_LEVELS_RECORD_WINDOW` line with timings;
-           nothing is written, nothing is subscribed, no detector reads it |
-| ON | accepted but behaves as RECORD (no consumer exists yet): `OPTIONS_LEVELS_ON_UNAVAILABLE {"reason":"NO_CONSUMER"}`
-       and one DEGRADED fault at start |
-Anything else (any case accepted for the three) and the scheduler refuses to start.
+The Options scheduler (`realtime-v3-options-scheduler`, `scripts/run_advanced_options_v3_scheduler.py`) always runs it,
+as RECORD (permanent since switch batch 2, Nov 27 2026; was `REALTIME_V3_OPTIONS_LEVELS=RECORD`; the key is ignored now,
+whatever its value, and the ON-only `OPTIONS_LEVELS_ON_UNAVAILABLE` fault is gone): after each window's chain capture,
+one short read-only transaction (statement timeout 20 s) on the pool's second connection; `OPTIONS_LEVELS_RECORD` per
+name and one `OPTIONS_LEVELS_RECORD_WINDOW` line with timings (`mode` "RECORD"); nothing is written, nothing is
+subscribed, no detector reads it.
 
 Two RECORD lanes ride on this recorder (each OFF by default, and then nothing here changes): the stable walls
 (`advanced_options_levels_stable`, `REALTIME_V3_OPTIONS_LEVELS_STABLE`: one more line per name and per window from the
@@ -35,7 +32,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -47,12 +43,9 @@ from .fault_journal import emit_fault
 
 UTC = timezone.utc
 
-LEVELS_SETTING = "REALTIME_V3_OPTIONS_LEVELS"
-LEVELS_SETTING_EVENT = "OPTIONS_LEVELS_SETTING"
 LEVELS_RECORD_EVENT = "OPTIONS_LEVELS_RECORD"
 LEVELS_WINDOW_EVENT = "OPTIONS_LEVELS_RECORD_WINDOW"
 LEVELS_RECORD_FAILED_EVENT = "OPTIONS_LEVELS_RECORD_FAILED"
-LEVELS_ON_UNAVAILABLE_EVENT = "OPTIONS_LEVELS_ON_UNAVAILABLE"
 FAULT_SERVICE = "options-scheduler"
 VERSION = "options-levels-record-v1"
 # The page's default view (`/api/options/exposure` greek=gamma|delta, weight=oi, scope=all).
@@ -83,29 +76,13 @@ def _rows_sql() -> str:
             "WHERE session_date=%s AND underlying=%s AND observed_at=%s")
 
 
-# ---- the switch -------------------------------------------------------------------------------------------------------
+# ---- the mode on the lines --------------------------------------------------------------------------------------------
 
 class LevelsMode(str, Enum):
-    OFF = "OFF"
+    """The `mode` / `levels_mode` the levels lines carry: always RECORD (permanent since switch batch 2; it was
+    REALTIME_V3_OPTIONS_LEVELS=RECORD, and that key is no longer read)."""
+
     RECORD = "RECORD"
-    ON = "ON"
-
-
-def options_levels_mode(environ: Mapping[str, str] | None = None) -> LevelsMode:
-    """`REALTIME_V3_OPTIONS_LEVELS`; unset or blank is OFF. Anything but OFF, RECORD or ON raises."""
-    return parse_options_levels_mode((os.environ if environ is None else environ).get(LEVELS_SETTING))
-
-
-def parse_options_levels_mode(raw: object) -> LevelsMode:
-    if isinstance(raw, LevelsMode):
-        return raw
-    if raw is not None and not isinstance(raw, str):
-        raise ValueError(f"{LEVELS_SETTING} must be OFF, RECORD or ON, not {raw!r}")
-    value = (raw or "").strip().upper() or LevelsMode.OFF.value
-    try:
-        return LevelsMode(value)
-    except ValueError:
-        raise ValueError(f"{LEVELS_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
 
 
 # ---- log lines --------------------------------------------------------------------------------------------------------
@@ -432,7 +409,6 @@ class OptionsLevelsRecorder:
 
     def __init__(
         self,
-        mode: LevelsMode | str,
         *,
         emit: Callable[[str, Mapping[str, object]], None] = _print_line,
         fault: Callable[..., object] = emit_fault,
@@ -440,45 +416,22 @@ class OptionsLevelsRecorder:
         stable=None,
         regime=None,
     ) -> None:
-        self.mode = parse_options_levels_mode(mode)
+        self.mode = LevelsMode.RECORD
         self._emit, self._fault, self._levels = emit, fault, levels
         # G106 D15 stable walls (`advanced_options_levels_stable.StableLevels`, REALTIME_V3_OPTIONS_LEVELS_STABLE) and
         # G106 D16 regime (`advanced_options_regime.RegimeRecorder`, REALTIME_V3_REGIME): None when their switch is OFF,
         # and then nothing below changes.
         self._stable = stable
         self._regime = regime
-        # G106 I-LEVEL (REALTIME_V3_ILEVEL, Nov 23): None unless the I-LEVEL recorder attached itself; then it receives
-        # each recorded window's levels documents, chains and regime document (no extra SQL, nothing else changes).
-        self._observer = None
-
-    def attach_observer(self, observer: Callable[..., object]) -> None:
-        """G106 I-LEVEL: `observer(head, documents, chains, regime)` after each recorded window (never fails it)."""
-        self._observer = observer
 
     def start(self) -> None:
-        """The start lines (RECORD and ON only). Never raises."""
-        if self.mode is LevelsMode.OFF:
-            return
+        """Loads the page's modules (no start line since switch batch 2: the recorder always runs). Never raises."""
         try:
             # The page's modules load here, not in the first window (~3.5 s measured on the r135 image).
             from options.analytics import gamma_exposure  # noqa: F401
             from . import options_exposure_read  # noqa: F401
         except Exception:  # noqa: BLE001 - the window then fails alone and says why
             pass
-        self._safe_emit(LEVELS_SETTING_EVENT, {
-            "mode": self.mode.value, "setting": LEVELS_SETTING, "version": VERSION, "weight": WEIGHT,
-            "scope": SCOPE, "applied": False,
-        })
-        if self.mode is LevelsMode.ON:
-            self._safe_emit(LEVELS_ON_UNAVAILABLE_EVENT, {
-                "reason": "NO_CONSUMER", "mode": self.mode.value, "behaves_as": "RECORD",
-            })
-            self._safe_fault(
-                kind="OPTIONS_LEVELS_ON_UNAVAILABLE", severity="DEGRADED", recoverable=True, action="RECORD_ONLY",
-                service=FAULT_SERVICE, key="NO_CONSUMER",
-                message=f"{LEVELS_SETTING}=ON has no consumer yet; recording only",
-                context={"mode": self.mode.value, "version": VERSION},
-            )
 
     def record_window(
         self,
@@ -489,10 +442,7 @@ class OptionsLevelsRecorder:
         window_id: str | None,
         breadth: Mapping[str, object] | None = None,
     ) -> dict[str, object] | None:
-        """OFF: None and nothing else. RECORD / ON: the window's levels, logged; a short summary for the cycle result.
-        Never raises."""
-        if self.mode is LevelsMode.OFF:
-            return None
+        """The window's levels, logged; a short summary for the cycle result. Never raises."""
         started = time.monotonic()
         try:
             return self._record(provider, session_date=session_date, equity_cutoff=_moment(equity_cutoff),
@@ -523,7 +473,6 @@ class OptionsLevelsRecorder:
         if self._stable is not None:
             self._stable_begin(session_date)
         regime_documents: dict[str, Mapping[str, object]] = {}
-        observed: dict[str, Mapping[str, object]] = {}
         for name in sorted(read.chains):
             name_started = time.monotonic()
             try:
@@ -541,8 +490,6 @@ class OptionsLevelsRecorder:
             else:
                 unavailable[name] = str(document.get("reason"))
             self._emit(LEVELS_RECORD_EVENT, document)
-            if self._observer is not None:
-                observed[name] = document
             if self._stable is not None:
                 self._record_stable(head, name, read.chains[name], document)
             if self._regime is not None:
@@ -566,14 +513,8 @@ class OptionsLevelsRecorder:
         self._emit(LEVELS_WINDOW_EVENT, summary)
         if self._stable is not None:
             self._record_stable_window(head)
-        regime_document = None
         if self._regime is not None:
-            regime_document = self._record_regime(provider, head, session_date, regime_documents, read.chains)
-        if self._observer is not None:
-            try:
-                self._observer(head, observed, dict(read.chains), regime_document)
-            except Exception:  # noqa: BLE001 - an observer never fails the levels lines or the window
-                pass
+            self._record_regime(provider, head, session_date, regime_documents, read.chains)
         if failed:
             self._safe_fault(
                 kind="OPTIONS_LEVELS_NAME_FAILED", severity="DEGRADED", recoverable=True, action="SKIP_NAME",
@@ -656,12 +597,8 @@ class OptionsLevelsRecorder:
             pass
 
 
-def start_options_levels(mode: LevelsMode | str | None = None, **kwargs) -> OptionsLevelsRecorder | None:
-    """The scheduler's start: None for OFF (nothing is logged, nothing runs); otherwise the recorder, after its start
-    lines."""
-    mode = options_levels_mode() if mode is None else parse_options_levels_mode(mode)
-    if mode is LevelsMode.OFF:
-        return None
-    recorder = OptionsLevelsRecorder(mode, **kwargs)
+def start_options_levels(**kwargs) -> OptionsLevelsRecorder:
+    """The scheduler's start: the recorder (always; a REALTIME_V3_OPTIONS_LEVELS value still set is ignored)."""
+    recorder = OptionsLevelsRecorder(**kwargs)
     recorder.start()
     return recorder

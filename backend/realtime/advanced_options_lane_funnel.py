@@ -39,12 +39,12 @@ O1 (unit event; alerts: unit alert = one contract and package variant, the proje
     ratio_qualified  volume / prior OI >= 3 (dropped REJECTED: PARTICIPATION_BELOW_BASELINE)
     liquidity_floor  REALTIME_V3_O1_LIQUIDITY_FLOOR (ON: applied; RECORD: would_drop; OFF: pass)
     zero_dte         REALTIME_V3_O1_ZERO_DTE, as above (a gate failure under ON: UNAVAILABLE O1GATE_FAILED)
-    aggressor        REALTIME_V3_O1_AGGRESSOR_SIDE, as above (O1AG_SOLD / O1AG_UNCLEAR; inputs missing: UNAVAILABLE)
+    aggressor        always OFF (pass): the AL7 gate is retired (switch batch 2; was REALTIME_V3_O1_AGGRESSOR_SIDE)
     packaged         a package (single / debit vertical; detail: the vertical rule's outcomes and rejection reasons)
     selected         REALTIME_V3_O1_PACKAGE_SELECTION (dropped REJECTED when DISABLED)
     alerts           the window's alerts (several events of one contract are one alert)
-    published        new session alerts after the episode rule (ZERO: already published this session; REJECTED:
-                     O1_EPISODE_FOLDED under REALTIME_V3_O1_EPISODES=ON; None when the session's alerts were not read)
+    published        None: the session's alerts are not read (the O1 episode read was retired with its lane in switch
+                     batch 2; was REALTIME_V3_O1_EPISODES); detail: the alerts after the window's rules
 OS1 / OS2, the live path (v1 pairing; unit signal):
     signals          this window's stock signals (needs the v2 record: REALTIME_V3_OS_PARTICIPATION RECORD or ON)
     paired           an O1 event of its name and type in the window (dropped ZERO: OS_NO_O1_EVENT_TO_PAIR)
@@ -369,7 +369,7 @@ def _alert_key(package) -> tuple[str, str]:
 def record_o1_lane_funnel(cutoff, inputs, evaluations, *, floor_mode=None, floor_policy=None, floor_entries=(),
                           floor_failures=None, gates=None, vertical_entries=(), selection_enabled: bool = True,
                           unavailable_reasons=None) -> None:
-    """At the end of the O1 executor (after the episode rule, before F0DTE joins the lane). OFF: returns at once.
+    """At the end of the O1 executor (after the O1 gates, before F0DTE joins the lane). OFF: returns at once.
     RECORD: one LANE_FUNNEL_RECORD line for O1. Never raises."""
     if _mode_or_invalid() is LaneFunnelMode.OFF:
         return
@@ -378,8 +378,7 @@ def record_o1_lane_funnel(cutoff, inputs, evaluations, *, floor_mode=None, floor
         cutoff, tuple(getattr(inputs, "invocations", ()) or ()), findings, tuple(evaluations or ()),
         floor_mode=floor_mode, floor_policy=floor_policy, floor_entries=tuple(floor_entries or ()),
         floor_failures=dict(floor_failures or {}), gates=gates, vertical_entries=tuple(vertical_entries or ()),
-        selection_enabled=selection_enabled, episode_inputs=getattr(inputs, "o1_episodes", None),
-        unavailable_reasons=unavailable_reasons))
+        selection_enabled=selection_enabled, unavailable_reasons=unavailable_reasons))
 
 
 def _gate_stage(name, ids, mode, judge, *, detail=None):
@@ -403,7 +402,7 @@ def _gate_stage(name, ids, mode, judge, *, detail=None):
 
 def o1_funnel_document(cutoff, invocations, findings, evaluations, *, floor_mode=None, floor_policy=None,
                        floor_entries=(), floor_failures=None, gates=None, vertical_entries=(),
-                       selection_enabled: bool = True, episode_inputs=None, unavailable_reasons=None) -> dict:
+                       selection_enabled: bool = True, unavailable_reasons=None) -> dict:
     by_id = {str(row.event_id): row for row in invocations}
     ids = list(by_id)
     stages = [_stage("events", "event", len(ids), zero=None if ids else "O1_NO_FLOW_EVENTS_IN_LOOKBACK", detail={
@@ -450,16 +449,17 @@ def o1_funnel_document(cutoff, invocations, findings, evaluations, *, floor_mode
                                  detail={"failures": dict(sorted((floor_failures or {}).items()))}
                                  if floor_failures else None)
     stages.append(stage)
-    # zero_dte and aggressor (the gates object: None when both are OFF)
+    # zero_dte (the gates object: None when it is OFF and print quality is not ON)
     gate_by_id = {str(entry.event_id): entry for entry in (getattr(gates, "entries", None) or ())}
     passed_gates = {str(row[0]) for row in vertical_entries}
     zero_value = _value(gates.zero_dte_mode) if gates is not None else "OFF"
-    aggressor_value = _value(gates.aggressor_mode) if gates is not None else "OFF"
+    # The AL7 aggressor-side gate is retired (switch batch 2): its stage is OFF (everything passes), as it was with
+    # REALTIME_V3_O1_AGGRESSOR_SIDE=OFF.
+    aggressor_value = "OFF"
     # G106 OP3 ON (Nov 21): the print-quality gate, after the 0DTE gate (its stage exists only when it is ON).
     print_quality_on = getattr(gates, "print_quality", None) is not None
     # A gate that raised leaves the event out only when a gate is ON (fail closed); counted at the first ON gate.
-    failed_at = ("zero_dte" if zero_value == "ON" else "print_quality" if print_quality_on
-                 else "aggressor" if aggressor_value == "ON" else None)
+    failed_at = "zero_dte" if zero_value == "ON" else "print_quality" if print_quality_on else None
 
     def gate_failed(event_id, stage):
         return failed_at == stage and event_id not in passed_gates
@@ -487,28 +487,7 @@ def o1_funnel_document(cutoff, invocations, findings, evaluations, *, floor_mode
 
         stage, current = _gate_stage("print_quality", current, "ON", print_judge)
         stages.append(stage)
-    side_policy = getattr(gates, "aggressor_side", None)
-    by_class: Counter = Counter()
-    for event_id in current:
-        evidence = getattr(gate_by_id.get(event_id), "aggressor", None)
-        if evidence is not None:
-            by_class[evidence.aggressor_class] += 1
-
-    def aggressor_judge(event_id):
-        if gate_failed(event_id, "aggressor"):
-            return UNAVAILABLE, "O1GATE_FAILED"
-        entry = gate_by_id.get(event_id)
-        evidence = getattr(entry, "aggressor", None)
-        if evidence is None or side_policy is None or side_policy.keeps(evidence.aggressor_class):
-            return None
-        reasons = tuple(evidence.reasons or ())
-        if any("INPUTS_UNAVAILABLE" in str(reason) for reason in reasons):
-            return UNAVAILABLE, f"O1AG_{evidence.aggressor_class}:INPUTS_UNAVAILABLE"
-        return REJECTED, f"O1AG_{evidence.aggressor_class}"
-
-    stage, current = _gate_stage("aggressor", current, aggressor_value, aggressor_judge,
-                                 detail={"by_class": dict(sorted(by_class.items())),
-                                         "status": getattr(gates, "aggressor_status", None)} if by_class else None)
+    stage, current = _gate_stage("aggressor", current, aggressor_value, lambda _event_id: None)
     stages.append(stage)
     # packaged
     drops = Counter()
@@ -562,42 +541,15 @@ def o1_funnel_document(cutoff, invocations, findings, evaluations, *, floor_mode
         alert_keys.setdefault(_alert_key(by_id[event_id].package), event_id)
     stages.append(_stage("alerts", "alert", len(alert_keys),
                          detail={"events": len(selected)} if len(selected) != len(alert_keys) else None))
-    # published: new session alerts after the episode rule
+    # published: unknown (the session's alerts are not read since the O1 episode read was retired, switch batch 2);
+    # the detail keeps the window's alerts after its rules
     after: dict[tuple[str, str], object] = {}
     for row in evaluations:
         if row.selection_status == "SELECTED" and row.package is not None and not _is_f0dte(row):
             after.setdefault(_alert_key(row.package), row)
-    drops = Counter()
-    folded = [key for key in alert_keys if key not in after]
-    if folded:
-        drops[(REJECTED, "O1_EPISODE_FOLDED")] += len(folded)
-    stored_reason = None
-    stored_ids: set[str] | None = None
-    if episode_inputs is None:
-        stored_reason = "O1_SESSION_ALERTS_NOT_READ"
-    elif getattr(episode_inputs, "inputs_reason", None):
-        stored_reason = f"O1_SESSION_ALERTS_UNAVAILABLE:{episode_inputs.inputs_reason}"
-    else:
-        stored_ids = {str(alert.alert_id) for alert in episode_inputs.alerts}
-    published = None
-    if stored_ids is not None:
-        try:
-            from .advanced_options_o1_episodes import _alert_identity
-
-            repeats = 0
-            for row in after.values():
-                identity = _alert_identity(row, episode_inputs.session_date)
-                repeats += identity is not None and identity[0] in stored_ids
-            published = len(after) - repeats
-            if repeats:
-                drops[(ZERO, "O1_ALERT_ALREADY_PUBLISHED")] += repeats
-        except Exception as error:  # noqa: BLE001 - the session alert key changed: say so, keep the line
-            stored_reason = f"O1_SESSION_ALERT_KEY_FAILED:{type(error).__name__}"
-    stages.append(_stage("published", "alert", published, dropped=drops if published is not None else None,
-                         detail={"alerts_after_episode_rule": len(after), "stored_alerts": stored_reason}
-                         if stored_reason else None))
-    policies = _o1_policies(floor_value, floor_policy, gates, zero_value, aggressor_value, episode_inputs,
-                            selection_enabled)
+    stages.append(_stage("published", "alert", None, dropped=None, detail={
+        "alerts_after_episode_rule": len(after), "stored_alerts": "O1_SESSION_ALERTS_NOT_READ"}))
+    policies = _o1_policies(floor_value, floor_policy, gates, zero_value, aggressor_value, selection_enabled)
     state = "COMPLETE"
     reasons = ()
     if unavailable_reasons is not None and not evaluations:
@@ -605,27 +557,20 @@ def o1_funnel_document(cutoff, invocations, findings, evaluations, *, floor_mode
     return lane_document("O1", cutoff, stages, lane_state=state, lane_reasons=reasons, policies=policies)
 
 
-def _o1_policies(floor_value, floor_policy, gates, zero_value, aggressor_value, episode_inputs, selection_enabled):
+def _o1_policies(floor_value, floor_policy, gates, zero_value, aggressor_value, selection_enabled):
     try:
         from options.dual_origin import ACTIVITY_POLICY
 
         activity = ACTIVITY_POLICY.sha256
     except Exception:  # noqa: BLE001
         activity = None
-    episodes = "OFF"
-    if episode_inputs is not None:
-        try:
-            from .advanced_options_o1_episodes import o1_episodes_mode
-
-            episodes = o1_episodes_mode().value
-        except Exception:  # noqa: BLE001
-            episodes = "UNKNOWN"
+    # The AL7 gate and the O1 episode lane are retired (switch batch 2): both are OFF on the line.
     return {
         "o1_activity_sha256": activity,
         "liquidity_floor": {"mode": floor_value, "sha256": _sha(floor_policy)},
         "zero_dte": {"mode": zero_value, "sha256": _sha(getattr(gates, "minimum_dte", None))},
-        "aggressor": {"mode": aggressor_value, "sha256": _sha(getattr(gates, "aggressor_side", None))},
-        "episodes": {"mode": episodes},
+        "aggressor": {"mode": aggressor_value, "sha256": None},
+        "episodes": {"mode": "OFF"},
         "package_selection": "ENABLED" if selection_enabled else "DISABLED",
         # G106 OP3 ON only (the key is absent otherwise, so the line is as before)
         **({"print_quality": {"mode": "ON", "sha256": _sha(gates.print_quality)}}

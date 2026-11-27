@@ -84,13 +84,12 @@ Readers never choose batches by time alone: the window role stores the batch ids
 (`rt.option_activity_selections`) and every later assembly and replay read by those ids
 (`advanced_options_activity_input`).
 
-`REALTIME_V3_OPTIONS_REST_TRADES` (Options scheduler, needs REALTIME_V3_OPTIONS_BROAD_SCAN=RECORD):
-| OFF (default, unset, blank) | nothing: no request, no SQL, no line |
-| RECORD | one pass per window after the broad scan, one `OPTIONS_REST_TRADES_RECORD` line; nothing reads the rows
-           for a decision. The line carries shadow gate counts (what the participation and activity gates of O1, OS
-           and O3 would see on these rows); they are estimates for the RECORD review, not lane results |
-ON runs the same pass; the value says a window-role lane reads the activity rows for decisions
-(`REALTIME_V3_OS_ACTIVITY_INPUT`). `REALTIME_V3_OPTIONS_REST_TRADES_SESSION_REQUEST_CEILING` (default 100,000; 1,000-500,000;
+The pass always runs in the Options scheduler (permanent since switch batch 2, Nov 27 2026; was
+`REALTIME_V3_OPTIONS_REST_TRADES=RECORD`, whose RECORD and ON ran the same pass; the key is ignored now, whatever its
+value): one pass per window after the broad scan, one `OPTIONS_REST_TRADES_RECORD` line (`mode` stays "RECORD"). The line
+carries shadow gate counts (what the participation and activity gates of O1, OS and O3 would see on these rows); they
+are estimates for the review, not lane results. A window-role lane reads the activity rows for decisions under its own
+switch (`REALTIME_V3_OS_ACTIVITY_INPUT`). `REALTIME_V3_OPTIONS_REST_TRADES_SESSION_REQUEST_CEILING` (default 100,000; 1,000-500,000;
 was 30,000 / 40,000 before Nov 26 2026, when the user confirmed the data package sets no API request limit) bounds the
 session's requests. What bounds a pass is time and `max_first_page_requests`, not this ceiling. The pass never fails the window or the cycle; it ends within `pass_seconds` of its start
 (fetching stops at `fetch_seconds`, the closing transaction's statement timeout is what is left).
@@ -126,6 +125,7 @@ from .provider_budget import (
 
 UTC = timezone.utc
 
+# The retired key's name, kept only as the label the start line has always carried (it is not read).
 REST_TRADES_SETTING = "REALTIME_V3_OPTIONS_REST_TRADES"
 REST_TRADES_SETTING_EVENT = "OPTIONS_REST_TRADES_SETTING"
 REST_TRADES_RECORD_EVENT = "OPTIONS_REST_TRADES_RECORD"
@@ -245,34 +245,10 @@ CANCEL_NETTING_POLICY_SHA256 = canonical_sha256(CANCEL_NETTING_POLICY)
 # ---- the switches -----------------------------------------------------------------------------------------------------
 
 class RestTradesMode(str, Enum):
-    OFF = "OFF"
+    """The `mode` the pass's lines carry: always RECORD (the pass is permanent since switch batch 2; it was
+    REALTIME_V3_OPTIONS_REST_TRADES=RECORD, and that key is no longer read)."""
+
     RECORD = "RECORD"
-    ON = "ON"
-
-
-def parse_rest_trades_mode(raw: object) -> RestTradesMode:
-    if isinstance(raw, RestTradesMode):
-        return raw
-    if raw is not None and not isinstance(raw, str):
-        raise ValueError(f"{REST_TRADES_SETTING} must be OFF, RECORD or ON, not {raw!r}")
-    value = (raw or "").strip().upper() or RestTradesMode.OFF.value
-    try:
-        return RestTradesMode(value)
-    except ValueError:
-        raise ValueError(f"{REST_TRADES_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
-
-
-def rest_trades_mode(environ: Mapping[str, str] | None = None) -> RestTradesMode:
-    """`REALTIME_V3_OPTIONS_REST_TRADES`; unset or blank is OFF. RECORD without the broad scan in RECORD raises: the
-    pass has no candidates without it."""
-    environment = os.environ if environ is None else environ
-    mode = parse_rest_trades_mode(environment.get(REST_TRADES_SETTING))
-    if mode is not RestTradesMode.OFF:
-        from .options_broad_scan import BROAD_SCAN_SETTING, BroadScanMode, broad_scan_mode
-
-        if broad_scan_mode(environment) is BroadScanMode.OFF:
-            raise ValueError(f"{REST_TRADES_SETTING}={mode.value} needs {BROAD_SCAN_SETTING}=RECORD or ON")
-    return mode
 
 
 class CancelNettingMode(str, Enum):
@@ -295,7 +271,7 @@ def parse_cancel_netting_mode(raw: object) -> CancelNettingMode:
 
 def cancel_netting_mode(environ: Mapping[str, str] | None = None) -> CancelNettingMode:
     """`REALTIME_V3_OPTIONS_REST_CANCEL_NETTING`; unset or blank is OFF, anything but OFF, RECORD or ON raises (the
-    scheduler validates it at start). It has no effect while the REST trade pass is OFF."""
+    scheduler validates it at start)."""
     return parse_cancel_netting_mode((os.environ if environ is None else environ).get(CANCEL_NETTING_SETTING))
 
 
@@ -1565,14 +1541,13 @@ class RestTradesRecorder:
 
     def __init__(
         self,
-        mode: RestTradesMode | str,
         *,
         emit: Callable[[str, Mapping[str, object]], None] = _print_line,
         fault: Callable[..., object] = emit_fault,
         classify: Callable[[tuple[int, ...]], str] | None = None,
         cancel_netting: CancelNettingMode | str | None = None,
     ) -> None:
-        self.mode = parse_rest_trades_mode(mode)
+        self.mode = RestTradesMode.RECORD
         # G106 RB3c: None reads REALTIME_V3_OPTIONS_REST_CANCEL_NETTING (validated at scheduler start).
         self.cancel_netting = (cancel_netting_mode() if cancel_netting is None
                                else parse_cancel_netting_mode(cancel_netting))
@@ -1587,8 +1562,7 @@ class RestTradesRecorder:
         self.restored: int | None = None
 
     def start(self) -> None:
-        if self.mode is RestTradesMode.OFF:
-            return
+        # The start line keeps its RECORD form (the pass policy, the ceilings and the RB3c netting it announces).
         try:
             ceiling = session_request_ceiling()
         except ValueError:
@@ -1933,12 +1907,10 @@ class RestTradesRecorder:
             pass
 
 
-def start_rest_trades(mode: RestTradesMode | str | None = None, **kwargs) -> RestTradesRecorder | None:
-    """The scheduler's start: None for OFF; otherwise the recorder, after its start line."""
-    mode = rest_trades_mode() if mode is None else parse_rest_trades_mode(mode)
-    if mode is RestTradesMode.OFF:
-        return None
-    recorder = RestTradesRecorder(mode, **kwargs)
+def start_rest_trades(**kwargs) -> RestTradesRecorder:
+    """The scheduler's start: the recorder, after its start line (always: the pass is permanent since switch batch 2;
+    a REALTIME_V3_OPTIONS_REST_TRADES value still set is ignored)."""
+    recorder = RestTradesRecorder(**kwargs)
     recorder.start()
     return recorder
 
@@ -1951,6 +1923,6 @@ __all__ = [
     "ActivityView", "Coverage", "FEATURE_REVISION", "FetchTask", "POLICY", "POLICY_SHA256",
     "REST_TRADES_RECORD_EVENT", "REST_TRADES_SETTING", "RestTrade", "RestTradesMode", "RestTradesRecorder",
     "TaskResult", "activity_row", "coverage_from_row", "fetch_tasks", "lane_shadow",
-    "load_contract_activity_cursor", "parse_trades_page", "plan_fetch", "rest_trades_budget", "rest_trades_mode",
+    "load_contract_activity_cursor", "parse_trades_page", "plan_fetch", "rest_trades_budget",
     "change_time", "restore_coverage_cursor", "session_request_ceiling", "start_rest_trades", "window_unknown_reason",
 ]

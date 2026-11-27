@@ -3,7 +3,6 @@ under 15,000 bytes instead of being cut (Nov 24: OS chain vertical cut to its su
 line `truncated`, the F0DTE line at 14,706 bytes with 16 underlyings and no bound). Docker splits a line over 16 KiB."""
 import json
 
-from realtime import advanced_options_os_chain_vertical as cv
 from realtime.advanced_options_levels import LINE_BYTE_LIMIT, record_parts, render_line
 
 EVENT = "TEST_RECORD"
@@ -75,37 +74,6 @@ def _signal(lane, index):
             "short": {"ticker": f"O:NVDA261202P{index + 1:08d}", "bid": 1.1, "ask": 1.2, "delta": -0.28, "oi": 980},
             "scenarios": {"target": {"vertical": 0.69, "single": 1.09}, "stop": {"vertical": -0.4, "single": -0.5}},
             "today": {"contract": "O:NVDA261202P00150000", "package_legs": 1}, "reason_detail": "r" * 300}
-
-
-def test_os_chain_vertical_window_parts_keep_every_build_visible():
-    lanes = {lane: {"detector": lane, "status": "OK", "signals_n": 60, "built": 60, "rejected": {"OSCV_X": 2},
-                    "signals": [_signal(lane, i) for i in range(60)], "truncated": False}
-             for lane in ("OS1", "OS2")}
-    document = cv.window_document(cv.datetime.fromisoformat("2026-11-25T15:00:00+00:00"), "w-1", lanes)
-    assert len(render_line(cv.OS_CHAIN_VERTICAL_RECORD_EVENT, document, cv.LINE_BYTE_LIMIT)) < 2_000  # the old cut
-    parts = cv.window_parts(document)
-    assert len(parts) > 1
-    signals = [entry for part in parts for entry in part["signals"]]
-    assert [(entry["lane"], entry["signal_id"]) for entry in signals] == [
-        (lane, f"{lane}-{i}") for lane in ("OS1", "OS2") for i in range(60)]
-    assert parts[0]["lanes"]["OS2"] == {key: value for key, value in lanes["OS2"].items() if key != "signals"}
-    assert parts[0]["built"] == 120 and all(part["detector_id"] == cv.DETECTOR_ID for part in parts)
-    for part in parts:
-        line = render_line(cv.OS_CHAIN_VERTICAL_RECORD_EVENT, part, cv.LINE_BYTE_LIMIT)
-        assert line == compact(cv.OS_CHAIN_VERTICAL_RECORD_EVENT, part) and len(line.encode()) <= cv.LINE_BYTE_LIMIT
-
-
-def test_os_chain_vertical_record_emits_every_part(monkeypatch):
-    monkeypatch.setenv(cv.OS_CHAIN_VERTICAL_SETTING, "RECORD")
-    cutoff = cv.datetime.fromisoformat("2026-11-25T15:00:00+00:00")
-    cv._MEMO.update(key=("c-1", cutoff.isoformat()), lanes={
-        "OS2": {"detector": "OS2", "status": "OK", "built": 60, "signals": [_signal("OS2", i) for i in range(60)]}})
-    lines = []
-    summary = cv.record_os_chain_verticals(cutoff=cutoff, window_id="w-1", emit=lambda e, d: lines.append((e, d)))
-    assert summary == {"built": 60} and len(lines) > 1
-    assert {event for event, _ in lines} == {cv.OS_CHAIN_VERTICAL_RECORD_EVENT}
-    assert sum(len(document["signals"]) for _, document in lines) == 60
-    assert [document["part"] for _, document in lines] == list(range(1, len(lines) + 1))
 
 
 def test_vcrush_like_names_split_without_truncation():

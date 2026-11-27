@@ -256,17 +256,17 @@ def test_the_recorder_reads_the_switch_and_only_a_set_value_adds_to_the_start_li
     monkeypatch.delenv(rest.CANCEL_NETTING_SETTING, raising=False)
     lines = []
     emit = lambda event, document: lines.append((event, document))  # noqa: E731
-    rest.RestTradesRecorder("RECORD", emit=emit).start()
-    assert rest.RestTradesRecorder("RECORD").cancel_netting is rest.CancelNettingMode.OFF
+    rest.RestTradesRecorder(emit=emit).start()
+    assert rest.RestTradesRecorder().cancel_netting is rest.CancelNettingMode.OFF
     assert "cancel_netting" not in lines[-1][1]                       # OFF: the start line as before
     monkeypatch.setenv(rest.CANCEL_NETTING_SETTING, "on")
-    recorder = rest.RestTradesRecorder("RECORD", emit=emit)
+    recorder = rest.RestTradesRecorder(emit=emit)
     recorder.start()
     assert recorder.cancel_netting is rest.CancelNettingMode.ON
     assert lines[-1][1]["cancel_netting"] == {
         "mode": "ON", "setting": rest.CANCEL_NETTING_SETTING, "version": rest.CANCEL_NETTING_VERSION,
         "policy": rest.CANCEL_NETTING_POLICY, "policy_sha256": rest.CANCEL_NETTING_POLICY_SHA256}
-    assert rest.RestTradesRecorder("RECORD", cancel_netting="RECORD").cancel_netting is rest.CancelNettingMode.RECORD
+    assert rest.RestTradesRecorder(cancel_netting="RECORD").cancel_netting is rest.CancelNettingMode.RECORD
 
 
 # ---- treatments ------------------------------------------------------------------------------------------------------
@@ -624,7 +624,7 @@ def _run_passes(monkeypatch, mode):
     monkeypatch.setattr(rest, "insert_batch_cursor", lambda _cursor, values: store.batches.append(values))
     monkeypatch.setattr(rest, "insert_activity_cursor", lambda _cursor, rows: store.activity.extend(rows))
     lines = []
-    recorder = rest.RestTradesRecorder("ON", emit=lambda event, document: lines.append((event, document)),
+    recorder = rest.RestTradesRecorder(emit=lambda event, document: lines.append((event, document)),
                                        fault=lambda **_k: None, classify=_classifier(), cancel_netting=mode)
     recorder._session, recorder._sequence = DAY, 26                     # the session's batches 1-26 are behind us
     tape = [_small(NVDA, _at(16, 40), 1, 50, price="13.00"), NVDA_ORIGINAL, NVDA_CANCEL,

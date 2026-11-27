@@ -178,14 +178,14 @@ def test_the_pacer_refuses_a_rate_that_is_not_positive():
 def test_the_recorder_reports_the_rate_in_its_start_line(monkeypatch):
     monkeypatch.setenv(rest.MAX_REQUESTS_PER_SECOND_ENV, "100")
     lines = []
-    rest.RestTradesRecorder("RECORD", emit=lambda event, doc: lines.append((event, doc))).start()
+    rest.RestTradesRecorder(emit=lambda event, doc: lines.append((event, doc))).start()
     ((event, doc),) = lines
     assert event == rest.REST_TRADES_SETTING_EVENT
     assert doc["policy"]["max_requests_per_second"] == 100 and doc["policy_sha256"] == rest.pass_policy()[1]
 
     monkeypatch.delenv(rest.MAX_REQUESTS_PER_SECOND_ENV)
     lines.clear()
-    rest.RestTradesRecorder("RECORD", emit=lambda event, doc: lines.append((event, doc))).start()
+    rest.RestTradesRecorder(emit=lambda event, doc: lines.append((event, doc))).start()
     ((_event, doc),) = lines
     assert "max_requests_per_second" not in doc["policy"] and doc["policy_sha256"] == rest.POLICY_SHA256
 

@@ -97,10 +97,7 @@ from .orchestration_repository import (
     CycleReceiptSpec,
 )
 from .runner_environment import RunnerEnvironment
-from .options_late_start import (
-    WARMING_LATE_START, consumer_start_from_first_frame_mode, options_checkpoint_stale, options_first_frame_start,
-    options_late_start_point,
-)
+from .options_late_start import WARMING_LATE_START, options_checkpoint_stale, options_late_start_point
 from .stage_orchestrator import StageCancelled, StageContext, StageOutcome, StageRunner
 from .stage_runners_equity import STAGE_CANCELLED
 from .stage_graph import STAGE_CATALOG_VERSION_V4, STAGE_CATALOG_VERSION_V5
@@ -892,7 +889,6 @@ def _start_session(environment: RunnerEnvironment, settings: OptionsFlowSettings
     start_offset = 0
     late_cutoff = None
     source_path = getattr(source, "path", None)
-    stale_set_aside = False
     # R67 late start: permanent since r189 (was REALTIME_V3_OPTIONS_LATE_START=ON on flow, live since Nov 13).
     if rows and source_path is not None:
         stored = min(row.committed_offset for row in rows)
@@ -902,23 +898,14 @@ def _start_session(environment: RunnerEnvironment, settings: OptionsFlowSettings
             logger.warning("options flow stale checkpoint offset=%s set aside for a late start", stored)
             rows = []
             store.must_write_full = True
-            stale_set_aside = True
     if not rows:
         warming = None if settings.initial_baseline is BaselineKind.SESSION_COMPLETE else WARMING_NO_CHECKPOINT
         late_start = source_path is not None
-        # G102 R67 follow-up (OP5 companion): with REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME=ON, no stored checkpoint
-        # (one set aside as stale still starts late) and a journal younger than five minutes, start at offset 0 (the
-        # stream's first frame) instead of the late point below. OFF reads nothing.
-        from_first_frame = False
-        if late_start and not stale_set_aside:
-            from_first_frame, journal_started_at = options_first_frame_start(
-                source_path, consumer_start_from_first_frame_mode())
-            if journal_started_at is not None:
-                logger.warning("options flow first-frame start from_first_frame=%s journal_started_at=%s",
-                               from_first_frame, journal_started_at.isoformat())
         # R67 (Nov 13): bound late with no checkpoint, start at the journal point two minutes before now (WARMING;
         # session volume baselines reconcile from the chain snapshot) instead of replaying from the stream's first frame.
-        if late_start and not from_first_frame:
+        # (The G102 R67 follow-up first-frame start, REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME, is removed in switch
+        # batch 2: it never applied live.)
+        if late_start:
             point = options_late_start_point(source_path)
             if point[1] > 0:
                 start_offset = point[1]

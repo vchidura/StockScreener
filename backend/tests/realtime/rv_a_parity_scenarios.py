@@ -1,6 +1,7 @@
 """G106 review RV-A (Nov 19): fixed synthetic inputs for the OFF-parity check of the OS expression refill, the flow20
-strict sub-verdict and the AL7 coverage record. Uses only APIs that exist at 38c890f (the live image r143's code), so the
-same file runs against that tree and this one; `test_g106_rv_a.py` pins the HEAD output's hash.
+strict sub-verdict and the AL7 coverage verdict. The OS part uses only APIs that exist at 38c890f (the live image r143's
+code), so it runs against that tree and this one; the O1 part reads the AL7 tally and verdicts the O1 identity record uses
+(its RECORD documents are retired with the AL7 gate in switch batch 2).
 
 `PYTHONPATH=. python tests/realtime/rv_a_parity_scenarios.py` (from backend/) prints the canonical JSON and its sha256."""
 from __future__ import annotations
@@ -9,7 +10,6 @@ import hashlib
 import json
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 from options.dual_origin import ActivityLiquidityFloorPolicy
@@ -18,9 +18,8 @@ from realtime.advanced_options_o1_gates import (
     AGGRESSOR_SIDE_POLICY,
     O1AggressorPrint,
     O1AggressorPrints,
-    O1GateMode,
-    O1GateRun,
-    o1_aggressor_documents,
+    classify_aggressor,
+    coverage_verdict,
 )
 from realtime.advanced_options_os_participation import (
     Flow20Tally,
@@ -41,8 +40,6 @@ FLOOR = ActivityLiquidityFloorPolicy(minimum_prior_open_interest=100, minimum_da
 NEW_LINE_KEYS = ("refill",)
 NEW_FLOW20_KEYS = ("strict",)
 NEW_WINDOW_KEYS = ("refill", "flow20_strict_sha256", "flow20_strict_confirmed")
-NEW_O1_EVENT_KEYS = ("coverage",)
-NEW_O1_WINDOW_KEYS = ("coverage",)
 
 
 def put(name, strike):
@@ -156,33 +153,38 @@ O1_EVENTS = (("call", O1_CALL, "CALL", 2), ("put", O1_PUT, "PUT", 1), ("thin", O
              ("none", "O:AAPL261127P00200000", "PUT", 1))
 
 
+def _verdict(tally, policy) -> dict:
+    aggressor_class, reasons = classify_aggressor(tally, policy)
+    return {"aggressor_class": aggressor_class, "reasons": list(reasons), "prints": tally.prints,
+            "ask_premium": str(tally.ask_premium), "bid_premium": str(tally.bid_premium),
+            "coverage_verdict": coverage_verdict(aggressor_class, tally.ask_premium + tally.bid_premium,
+                                                 tally.total_premium)}
+
+
 def o1_outputs() -> dict:
-    """The aggressor RECORD documents (STRICT and CONTRADICTION_ONLY) for fixed prints and events, through the
-    executor's gate run (O1GateRun.apply with the tally the loader attaches)."""
+    """The AL7 classification and coverage verdict (session and the 30 minutes before the event) for fixed prints and
+    events, from the tally the loader attaches (what the O1 identity record reads; the AL7 gate and its
+    O1_AGGRESSOR_RECORD lines are retired in switch batch 2)."""
     book = O1AggressorPrints(O1_PRINTS)
     result = {}
     for policy in (AGGRESSOR_SIDE_POLICY, AGGRESSOR_CONTRADICTION_POLICY):
-        run = O1GateRun(O1GateMode.OFF, O1GateMode.RECORD, None, policy)
-        for name, ticker, kind, minutes in O1_EVENTS:
+        events = []
+        for _name, ticker, _kind, minutes in O1_EVENTS:
             at = CUTOFF - timedelta(minutes=minutes)
-            source = SimpleNamespace(underlyer="AAPL", contract_ticker=ticker, contract_type=kind,
-                                     expiration_date=date(2026, 11, 27), volume_session=SESSION, open_interest=1000,
-                                     day_volume=5000, market_time=at)
-            invocation = SimpleNamespace(event_id=uuid5(NAMESPACE_URL, f"rv-a-o1:{name}"), source=source, package=None,
-                                         aggressor=book.tally(ticker, at, policy))
-            finding = SimpleNamespace(disposition="DETECTED", decision_at=at + timedelta(seconds=20),
-                                      volume_oi_ratio=Decimal(5))
-            run.apply(invocation, finding, None)
-        window, events = o1_aggressor_documents(mode=O1GateMode.RECORD, cutoff=CUTOFF, entries=run.entries,
-                                                policy=policy, selection_enabled=True)
-        result[policy.version] = {"window": window, "events": events}
+            tally = book.tally(ticker, at, policy)
+            recent = tally.recent
+            events.append({"contract_ticker": ticker, **_verdict(tally, policy), "recent": None if recent is None else {
+                "window_start": recent.start.isoformat(), "window_end": recent.end.isoformat(),
+                **_verdict(recent.tally, policy)}})
+        result[policy.version] = {"events": events}
     return result
 
 
 # --- comparison -------------------------------------------------------------------------------------------------------------
 
-def strip_new(outputs_os: dict, outputs_o1: dict) -> dict:
-    """The outputs without the keys RV-A adds (the HEAD shape)."""
+def strip_new(outputs_os: dict) -> dict:
+    """The OS outputs without the keys RV-A adds (the HEAD shape). The O1 part of the Nov 19 parity (the AL7 record
+    documents) is gone with the AL7 gate (switch batch 2)."""
     os_out = json.loads(json.dumps(outputs_os, default=str))
     for key, value in os_out.items():
         if key.endswith(":lines"):
@@ -197,14 +199,7 @@ def strip_new(outputs_os: dict, outputs_o1: dict) -> dict:
         else:
             for name in NEW_FLOW20_KEYS:
                 (value["outcome"].get("flow20") or {}).pop(name, None)
-    o1_out = json.loads(json.dumps(outputs_o1, default=str))
-    for value in o1_out.values():
-        for name in NEW_O1_WINDOW_KEYS:
-            value["window"].pop(name, None)
-        for event in value["events"]:
-            for name in NEW_O1_EVENT_KEYS:
-                event.pop(name, None)
-    return {"os": os_out, "o1": o1_out}
+    return {"os": os_out}
 
 
 def canonical(document) -> str:
@@ -216,6 +211,6 @@ def digest(document) -> str:
 
 
 if __name__ == "__main__":
-    stripped = strip_new(os_outputs(), o1_outputs())
+    stripped = strip_new(os_outputs())
     print(canonical(stripped))
     print("SHA256", digest(stripped))

@@ -288,7 +288,6 @@ def run_continuous_options_schedule_cycle(
     clock=lambda: datetime.now(UTC),
     transport_factory=SingleAttemptPolygonHttpTransport,
     skipped_receipts=frozenset(),
-    slot_rotation=None,
     levels=None,
     oi_change=None,
     uscan=None,
@@ -296,25 +295,23 @@ def run_continuous_options_schedule_cycle(
     stale_retry=None,
     snapshot_degrade=None,
     vcrush=None,
-    ilevel=None,
     broad_scan=None,
 ):
     """`broad_scan`: the G106 RB recorder (`options_broad_scan.start_broad_scan`: versioned chain observations, the
-    broad candidate selector and, when its own switch is RECORD, the targeted REST trade pass), None when its switch is
-    OFF, and then not passed on (the inner call is the same as before).
+    broad candidate selector and the targeted REST trade pass; the service always passes it since switch batch 2), None
+    (a caller without it) and then not passed on.
     `snapshot_degrade`: the G102 R106 per-underlying snapshot record
     (`advanced_options_snapshot_underlying_degrade.start_snapshot_underlying_degrade`), None when its switch is OFF.
     `skipped_receipts`: Equity INPUT_READY receipt ids this process already skipped as stale (G74); the cycle
-    waits for the next Equity window instead of replaying them. `slot_rotation`: the G106 AL10 recorder
-    (`advanced_options_slot_rotation.start_slot_rotation`), None when the switch is OFF. `levels`: the G106 levels
-    recorder (`advanced_options_levels.start_options_levels`), None when the switch is OFF. `oi_change`: the G106 D8
+    waits for the next Equity window instead of replaying them. `levels`: the G106 levels recorder
+    (`advanced_options_levels.start_options_levels`; the service always passes it since switch batch 2), None (a caller
+    without it). The AL10 slot rotation and I-LEVEL lanes are retired (switch batch 2). `oi_change`: the G106 D8
     matched open interest change recorder (`advanced_options_oi_change.start_oi_change`), None when the switch is OFF.
     `uscan` / `vskew`: the G106 D17 U-SCAN and D12 V-SKEW observation recorders (`advanced_options_uscan.start_uscan`,
     `advanced_options_vskew.start_vskew`), None when their switch is OFF. `stale_retry`: the G102 R107 wait after a
     stale snapshot attempt (`advanced_options_stale_snapshot_wait.StaleSnapshotRetryWait`), None when its switch is
     OFF. `vcrush`: the G106 V-CRUSH strategy recorder (`advanced_options_vcrush.start_vcrush`), None when its switch is
-    OFF, and then not passed on (the inner call is the same as before). `ilevel`: the G106 I-LEVEL recorder
-    (`advanced_options_ilevel.start_ilevel`, CR2 / CR3 / BF1), None when its switch is OFF, and then not passed on."""
+    OFF, and then not passed on (the inner call is the same as before)."""
     with provider.transaction(APP_ROLE) as unit:
         unit.cursor.execute(
             "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))",
@@ -325,12 +322,11 @@ def run_continuous_options_schedule_cycle(
         return _run_schedule_cycle(
             provider, session_date=session_date, api_key=api_key,
             clock=clock, transport_factory=transport_factory,
-            skipped_receipts=frozenset(skipped_receipts), slot_rotation=slot_rotation, levels=levels,
+            skipped_receipts=frozenset(skipped_receipts), levels=levels,
             oi_change=oi_change, uscan=uscan, vskew=vskew,
             **({} if stale_retry is None else {"stale_retry": stale_retry}),
             **({} if snapshot_degrade is None else {"snapshot_degrade": snapshot_degrade}),
             **({} if vcrush is None else {"vcrush": vcrush}),
-            **({} if ilevel is None else {"ilevel": ilevel}),
             **({} if broad_scan is None else {"broad_scan": broad_scan}),
         )
 
@@ -343,9 +339,9 @@ def _stale_skip(receipt, reason):
 
 
 def _run_schedule_cycle(
-    provider, *, session_date, api_key, clock, transport_factory, skipped_receipts=frozenset(), slot_rotation=None,
+    provider, *, session_date, api_key, clock, transport_factory, skipped_receipts=frozenset(),
     levels=None, oi_change=None, uscan=None, vskew=None, stale_retry=None, snapshot_degrade=None, vcrush=None,
-    ilevel=None, broad_scan=None,
+    broad_scan=None,
 ):
     from scripts.run_advanced_options_v3_production import _authorize_window
 
@@ -490,13 +486,6 @@ def _run_schedule_cycle(
         ),
         "breadth": breadth,
     }
-    if slot_rotation is not None:
-        rotation = _record_slot_rotation(
-            slot_rotation, provider, acquisition=acquisition, equity_cutoff=receipt[1],
-            window_id=target_window_id, breadth=breadth, clock=clock,
-        )
-        if rotation is not None:
-            result["slot_rotation"] = rotation
     if levels is not None:
         recorded = _record_levels(
             levels, provider, acquisition=acquisition, equity_cutoff=receipt[1], window_id=target_window_id,
@@ -532,13 +521,6 @@ def _run_schedule_cycle(
         )
         if crushed is not None:
             result["vcrush"] = crushed
-    if ilevel is not None:
-        located = _record_ilevel(
-            ilevel, provider, acquisition=acquisition, equity_cutoff=receipt[1], window_id=target_window_id,
-            breadth=breadth,
-        )
-        if located is not None:
-            result["ilevel"] = located
     if broad_scan is not None:
         scanned = _record_broad_scan(
             broad_scan, provider, package=package, acquisition=acquisition, equity_cutoff=receipt[1],
@@ -570,8 +552,8 @@ def _signal_context(recorder, *, binding, receipt, options_cutoff):
 def _record_broad_scan(recorder, provider, *, package, acquisition, equity_cutoff, window_id, api_key, clock,
                        transport_factory, signal_context=None):
     """G106 RB (RECORD only): after the chain capture and the other lanes, store the window's versioned chain
-    observations, select the broad candidates and, when REALTIME_V3_OPTIONS_REST_TRADES is RECORD, fetch their trades
-    and write the activity rows. It never changes the window and never fails the cycle. `signal_context`: the RB9
+    observations, select the broad candidates and fetch their trades (the targeted REST trade pass) and write the
+    activity rows. It never changes the window and never fails the cycle. `signal_context`: the RB9
     signal route's inputs, None (and not passed on) when that route is off."""
     try:
         return recorder.record_window(
@@ -584,19 +566,6 @@ def _record_broad_scan(recorder, provider, *, package, acquisition, equity_cutof
                 "authorized_until": acquisition.authority.acquisition_stop,
             },
             **({} if signal_context is None else {"signal_context": signal_context}),
-        )
-    except Exception as error:  # noqa: BLE001 - the recorder never raises; this only guards the call itself
-        return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
-
-
-def _record_slot_rotation(recorder, provider, *, acquisition, equity_cutoff, window_id, breadth, clock):
-    """G106 AL10 phase 1 (RECORD only): after the window is attached and the chain captured, the rotation policy reads
-    the chain it just stored (one short read-only transaction on the pool's other connection) and logs what it would
-    swap. It never changes the window or the watched set and never fails the cycle."""
-    try:
-        return recorder.record_window(
-            provider, session_date=acquisition.authority.session_date, equity_cutoff=equity_cutoff,
-            window_id=str(window_id), watched=acquisition.contract_tickers, breadth=breadth, clock=clock,
         )
     except Exception as error:  # noqa: BLE001 - the recorder never raises; this only guards the call itself
         return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
@@ -659,19 +628,6 @@ def _record_vcrush(recorder, provider, *, acquisition, equity_cutoff, window_id,
     option volume against its daily average and the earnings dates, from the capture just stored (one short read-only
     transaction; the session's first window also reads the session context), logged with a candidate iron condor. It
     never changes the window and never fails the cycle."""
-    try:
-        return recorder.record_window(
-            provider, session_date=acquisition.authority.session_date, equity_cutoff=equity_cutoff,
-            window_id=str(window_id), breadth=breadth,
-        )
-    except Exception as error:  # noqa: BLE001 - the recorder never raises; this only guards the call itself
-        return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
-
-
-def _record_ilevel(recorder, provider, *, acquisition, equity_cutoff, window_id, breadth):
-    """G106 I-LEVEL (RECORD only): CR2 credit verticals at the ex-0DTE walls, CR3 iron condors and BF1 butterflies from
-    this window's levels (observed, no extra SQL) and one bounded legs read; logged, never applied, never fails the
-    cycle."""
     try:
         return recorder.record_window(
             provider, session_date=acquisition.authority.session_date, equity_cutoff=equity_cutoff,

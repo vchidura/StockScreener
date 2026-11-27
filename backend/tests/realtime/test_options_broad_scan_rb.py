@@ -48,19 +48,25 @@ def _obs(ticker, at, *, volume, vwap="2.00", updated=TODAY, oi=1000, bid="1.95",
 A = _ticker("SPY", date(2026, 12, 18), "call", 700)
 
 
-# ---- the switch and the migration -------------------------------------------------------------------------------------
+# ---- permanent since switch batch 2 (no switch) and the migration -----------------------------------------------------
 
-@pytest.mark.parametrize("raw,expected", [(None, "OFF"), ("", "OFF"), (" off ", "OFF"), ("record", "RECORD"),
-                                          ("On", "ON")])
-def test_the_switch_is_off_unless_record_or_on(raw, expected):
-    assert scan.broad_scan_mode({} if raw is None else {scan.BROAD_SCAN_SETTING: raw}).value == expected
-    assert scan.start_broad_scan("OFF") is None
-
-
-@pytest.mark.parametrize("raw", ["1", "true", "RECORDING"])
-def test_any_other_value_is_refused(raw):
-    with pytest.raises(ValueError):
-        scan.broad_scan_mode({scan.BROAD_SCAN_SETTING: raw})
+@pytest.mark.parametrize("old", [None, "OFF", "RECORD", "ON", "junk"])
+def test_the_scan_always_starts_whatever_the_retired_key_says(monkeypatch, old):
+    """r189-style: the old key, still in the compose file until a later cleanup, is ignored (never refused)."""
+    if old is None:
+        monkeypatch.delenv("REALTIME_V3_OPTIONS_BROAD_SCAN", raising=False)
+    else:
+        monkeypatch.setenv("REALTIME_V3_OPTIONS_BROAD_SCAN", old)
+    lines = []
+    recorder = scan.start_broad_scan(selector="V1", emit=lambda event, document: lines.append((event, document)))
+    assert isinstance(recorder, scan.BroadScanRecorder) and recorder.mode is scan.BroadScanMode.RECORD
+    # the start line keeps its RECORD form (it also announces the selector and the trade pass)
+    ((event, document),) = lines
+    assert event == "OPTIONS_BROAD_SCAN_SETTING"
+    assert (document["mode"], document["setting"], document["applied"], document["rest_trades"]) == (
+        "RECORD", "REALTIME_V3_OPTIONS_BROAD_SCAN", False, None)
+    assert [member.value for member in scan.BroadScanMode] == ["RECORD"]
+    assert not hasattr(scan, "broad_scan_mode") and not hasattr(scan, "parse_broad_scan_mode")
 
 
 def test_migration_057_creates_the_four_relations_without_grants_and_the_registry_lists_them():
@@ -287,7 +293,7 @@ def test_the_recorder_stores_changed_rows_selects_and_logs_and_never_raises(monk
     stored, lines = [], []
     monkeypatch.setattr(scan, "persist_observations_cursor",
                         lambda _cursor, rows, **_k: stored.append(list(rows)) or len(rows))
-    recorder = scan.BroadScanRecorder("RECORD", emit=lambda event, document: lines.append((event, document)),
+    recorder = scan.BroadScanRecorder(emit=lambda event, document: lines.append((event, document)),
                                       fault=lambda **_k: None)
     # tables present; the resident candidates of a restart; the first window's restart seed (captures, rows); then
     # per window: slot members, streamed trades, monitored legs
@@ -304,7 +310,7 @@ def test_the_recorder_stores_changed_rows_selects_and_logs_and_never_raises(monk
     assert second["selected_after_caps"]["contracts"] == 1 and second["listed"][0][0] == A
     assert second["applied"] is False and result["candidates"] == 1
 
-    broken = scan.BroadScanRecorder("RECORD", emit=lambda *_a: None, fault=lambda **_k: None)
+    broken = scan.BroadScanRecorder(emit=lambda *_a: None, fault=lambda **_k: None)
     failing = MagicMock()
     failing.transaction.side_effect = RuntimeError("db down")
     assert broken.record_window(failing, session_date=SESSION, equity_cutoff=CUTOFF, window_id="w",
@@ -313,7 +319,7 @@ def test_the_recorder_stores_changed_rows_selects_and_logs_and_never_raises(monk
 
 def test_without_migration_057_record_does_nothing_and_says_so_once():
     lines = []
-    recorder = scan.BroadScanRecorder("RECORD", emit=lambda event, document: lines.append(event),
+    recorder = scan.BroadScanRecorder(emit=lambda event, document: lines.append(event),
                                       fault=lambda **_k: None)
     provider = _Provider([[("rt.option_rest_trades",)]])
     for _ in range(2):

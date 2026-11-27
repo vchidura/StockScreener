@@ -21,8 +21,9 @@ evaluations SELECTED or OBSERVATION (an event the floor or the 0DTE gate drops i
 The identities (policy `o1_identity_split_v1`, `O1_IDENTITY_POLICY_SHA256`; the thresholds are UNCALIBRATED SEEDS):
 - `O1_ACTIVITY` - every detected event. Direction UNKNOWN unless supported by the declared information set, which is the
   event's own aggressor flow: BULLISH / BEARISH only when `O1_FLOW_DIRECTIONAL` is. Never the contract type.
-- `O1_FLOW_DIRECTIONAL` - from the contract's stored prints (the AL7 read, `REALTIME_V3_O1_AGGRESSOR_SIDE` RECORD/ON;
-  OFF = no prints, UNKNOWN `O1ID_FLOW_NOT_LOADED`). The recent verdict = the AL7 rule (ask >= 2x bid and >= $25k, the
+- `O1_FLOW_DIRECTIONAL` - from the contract's stored prints (the AL7 read; since switch batch 2 retired the AL7 gate and
+  its switch, the loader makes it whenever this record, the direction gate or the alert context is on; no tally =
+  UNKNOWN `O1ID_FLOW_NOT_LOADED`). The recent verdict = the AL7 rule (ask >= 2x bid and >= $25k, the
   process's thresholds) over the 30 minutes before the event, BOUGHT / SOLD only with the coverage seed met (classified
   HIGH/MEDIUM ask + bid premium >= 30% of all premium: `coverage_verdict`, `o1_aggressor_coverage_record_v1`). BOUGHT ->
   the contract type's direction, SOLD -> the opposite. CONFLICT when the session verdict (same rule and seed, all prints

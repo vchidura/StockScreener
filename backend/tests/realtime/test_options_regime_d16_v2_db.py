@@ -79,7 +79,7 @@ def test_the_regime_reads_the_iv_summaries_as_the_app_role_and_writes_nothing():
                 cursor.execute("SELECT count(*) FROM rt.option_breadth_current")
                 before = cursor.fetchone()[0]
             # The scheduler's start loads the IV summary's modules (start_regime), not the first window.
-            assert start_regime("RECORD", levels_mode="RECORD", emit=lambda *_: None) is not None
+            assert start_regime("RECORD", emit=lambda *_: None) is not None
             document = RegimeRecorder().record(
                 provider, head={"window_id": "w-db"}, session_date=SESSION,
                 documents={"SPY": _level("NEGATIVE"), "QQQ": _level("NEGATIVE")}, chains={})

@@ -271,7 +271,10 @@ def test_the_hooks_are_wired_where_the_design_maps_them():
     hook = native.index("attach_o1_o3_activity_shadow(cursor, plan, o1)")
     # Right after the O3 lane's load (not in the gap after the OS hooks), before any identity is computed.
     loaded = native.index("_load_o3(\n        cursor,\n        plan,\n        evidence,\n    )\n    # --- G106 RB5b BEGIN")
-    assert native.index("attach_os_chain_verticals(cursor, plan, {") < loaded < hook < native.index("input_identity = {")
+    # (the chain vertical hook that came before it is retired, switch batch 2; the horizon expression hook is next)
+    assert "attach_os_chain_verticals" not in native
+    assert native.index("attach_os_horizon_expressions(cursor, plan, {") < loaded < hook < native.index(
+        "input_identity = {")
     producer = (Path(loader.__file__).parent / "advanced_options_o3_producer.py").read_text(encoding="utf-8")
     assert producer.index("def assemble_o3_inputs(") < producer.index("note_o3_activity_shadow_inputs(cohort_id=") \
         < producer.index("def oversample(underlying):")

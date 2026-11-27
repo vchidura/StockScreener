@@ -1,6 +1,6 @@
 """G106 D15 follow-up (Nov 19 2026): stable call and put walls, recorded beside the levels recorder's v1 walls.
 
-The levels recorder (`advanced_options_levels`, `REALTIME_V3_OPTIONS_LEVELS`) logs the OV1 page's walls per name per
+The levels recorder (`advanced_options_levels`, always on since switch batch 2) logs the OV1 page's walls per name per
 Options window: the call wall is the strike with the most call gamma and the put wall the strike with the most put gamma,
 anywhere in the chain. On Nov 18 (77 windows, EOD_ANALYSIS section 5) that rule flapped between near-equal adjacent
 strikes (AMZN put wall 25 changes, IWM call wall 24, AAPL put wall 12) and could put both walls on the same strike at or
@@ -19,11 +19,10 @@ The held walls live in the recorder's memory for the session (a restart starts F
 
 `REALTIME_V3_OPTIONS_LEVELS_STABLE`, read by the Options scheduler at start:
 | OFF (default, unset, blank) | nothing: no line, no computation; the levels lines and the cycle result are byte-identical |
-| RECORD | with `REALTIME_V3_OPTIONS_LEVELS` RECORD or ON: per name per window one `OPTIONS_LEVELS_STABLE_RECORD` line with
-           the v1 walls (and whether they sit on the wrong side or coincide) and the stable walls (with the reason each
-           was kept or changed, the best strike on its side, and change counts so far this session for both policies),
-           and one `OPTIONS_LEVELS_STABLE_WINDOW` line; no extra SQL (the levels read's chains are reused); nothing is
-           written or applied. With the levels switch OFF: one start line saying it is inactive, nothing else |
+| RECORD | per name per window one `OPTIONS_LEVELS_STABLE_RECORD` line with the v1 walls (and whether they sit on the
+           wrong side or coincide) and the stable walls (with the reason each was kept or changed, the best strike on
+           its side, and change counts so far this session for both policies), and one `OPTIONS_LEVELS_STABLE_WINDOW`
+           line; no extra SQL (the levels read's chains are reused); nothing is written or applied |
 Anything else (any case accepted for the two) and the scheduler refuses to start. A failure is that name's line only
 and never fails the levels line, the window or the cycle.
 """
@@ -362,23 +361,19 @@ class StableLevels:
                 "session_changes": totals}
 
 
-def start_levels_stable(mode: StableMode | str | None = None, *, levels_mode=None,
+def start_levels_stable(mode: StableMode | str | None = None, *,
                         emit: Callable[[str, Mapping[str, object]], None] | None = None) -> StableLevels | None:
-    """The scheduler's start: None for OFF (no line); RECORD logs its start line and returns the tracker, or None (with
-    an inactive start line) when the levels recorder itself is OFF."""
-    from .advanced_options_levels import LevelsMode, _print_line, options_levels_mode, parse_options_levels_mode
+    """The scheduler's start: None for OFF (no line); RECORD logs its start line and returns the tracker (the levels
+    recorder it rides on always runs since switch batch 2)."""
+    from .advanced_options_levels import _print_line
 
     mode = levels_stable_mode() if mode is None else parse_levels_stable_mode(mode)
     if mode is StableMode.OFF:
         return None
-    levels_mode = options_levels_mode() if levels_mode is None else parse_options_levels_mode(levels_mode)
-    active = levels_mode is not LevelsMode.OFF
     document = {"mode": mode.value, "setting": STABLE_SETTING, "version": VERSION, "margin": MARGIN, "band": BAND,
-                "active": active, "applied": False}
-    if not active:
-        document["reason"] = "LEVELS_OFF"
+                "active": True, "applied": False}
     try:
         (emit or _print_line)(STABLE_SETTING_EVENT, document)
     except Exception:  # noqa: BLE001 - a start line never stops the scheduler
         pass
-    return StableLevels() if active else None
+    return StableLevels()

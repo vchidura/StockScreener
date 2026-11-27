@@ -158,7 +158,7 @@ def _scenario(monkeypatch, *, selector="V1", signal=None, context=True, lines=No
     if signal is not None:
         extra["signal_route"] = signal
     rest_pass = _Rest()
-    recorder = scan.BroadScanRecorder("RECORD", rest_trades=rest_pass, emit=lambda e, d: lines.append((e, d)),
+    recorder = scan.BroadScanRecorder(rest_trades=rest_pass, emit=lambda e, d: lines.append((e, d)),
                                       fault=lambda **_k: None, **extra)
     provider = _Provider(_fetches())
     results = []
@@ -191,15 +191,14 @@ def _signal(mode, lines=None, **kwargs):
 
 @pytest.mark.parametrize("raw,expected", [(None, "OFF"), ("", "OFF"), (" off ", "OFF"), ("record", "RECORD"),
                                           ("On", "ON")])
-def test_the_switch_is_off_unless_record_or_on_and_needs_the_broad_scan(raw, expected):
-    environ = {scan.BROAD_SCAN_SETTING: "RECORD"} if raw is not None else {}
-    if raw is not None:
-        environ[route.SIGNAL_ROUTE_SETTING] = raw
+def test_the_switch_is_off_unless_record_or_on(raw, expected):
+    """The broad scan it runs inside always runs since switch batch 2: the route no longer looks at the retired
+    REALTIME_V3_OPTIONS_BROAD_SCAN key (absent, OFF or anything else)."""
+    environ = {} if raw is None else {route.SIGNAL_ROUTE_SETTING: raw}
     assert route.signal_route_mode(environ).value == expected
+    for old in ("OFF", "junk"):
+        assert route.signal_route_mode({**environ, "REALTIME_V3_OPTIONS_BROAD_SCAN": old}).value == expected
     assert route.start_signal_route("OFF") is None
-    if expected != "OFF":
-        with pytest.raises(ValueError, match="needs REALTIME_V3_OPTIONS_BROAD_SCAN=RECORD or ON"):
-            route.signal_route_mode({route.SIGNAL_ROUTE_SETTING: raw})
 
 
 @pytest.mark.parametrize("raw", ["1", "true", "RECORDING", "ONN"])
@@ -208,16 +207,19 @@ def test_any_other_value_stops_the_scheduler_at_start(monkeypatch, raw):
 
     script = importlib.import_module("scripts.run_advanced_options_v3_scheduler")
     monkeypatch.setattr(script, "validate_target_database_v2", lambda *a, **k: None)
-    monkeypatch.setenv(scan.BROAD_SCAN_SETTING, "RECORD")
     monkeypatch.setenv(route.SIGNAL_ROUTE_SETTING, raw)
     argv = ["--database", "stocks_realtime_v2", "--confirm-database-name", "stocks_realtime_v2", "--continuous",
             "--execute"]
     with pytest.raises(ValueError, match="REALTIME_V3_OPTIONS_SIGNAL_ROUTE must be OFF, RECORD or ON"):
         script.parse_args(argv)
-    monkeypatch.delenv(scan.BROAD_SCAN_SETTING)
+    # Switch batch 2: RECORD no longer needs the broad scan's (retired) key, whatever it says.
     monkeypatch.setenv(route.SIGNAL_ROUTE_SETTING, "RECORD")
-    with pytest.raises(ValueError, match="needs REALTIME_V3_OPTIONS_BROAD_SCAN"):
-        script.parse_args(argv)
+    for old in (None, "OFF", "junk"):
+        if old is None:
+            monkeypatch.delenv("REALTIME_V3_OPTIONS_BROAD_SCAN", raising=False)
+        else:
+            monkeypatch.setenv("REALTIME_V3_OPTIONS_BROAD_SCAN", old)
+        assert script.parse_args(argv).execute is True
     monkeypatch.delenv(route.SIGNAL_ROUTE_SETTING)
     assert script.parse_args(argv).execute is True
 
@@ -546,7 +548,6 @@ def test_the_cycle_builds_and_passes_a_signal_context_only_when_the_route_is_on(
 def test_the_service_with_the_route_off_starts_the_broad_scan_as_before(monkeypatch, capsys):
     from test_advanced_options_levels import _service
 
-    monkeypatch.setenv(scan.BROAD_SCAN_SETTING, "RECORD")
     monkeypatch.delenv(route.SIGNAL_ROUTE_SETTING, raising=False)
     calls = _service(monkeypatch, None)
     assert calls[0]["broad_scan"].signal_route is None
@@ -556,7 +557,6 @@ def test_the_service_with_the_route_off_starts_the_broad_scan_as_before(monkeypa
 def test_the_service_with_the_route_in_record_starts_one_route(monkeypatch, capsys):
     from test_advanced_options_levels import _service
 
-    monkeypatch.setenv(scan.BROAD_SCAN_SETTING, "RECORD")
     monkeypatch.setenv(route.SIGNAL_ROUTE_SETTING, "RECORD")
     calls = _service(monkeypatch, None)
     attached = calls[0]["broad_scan"].signal_route

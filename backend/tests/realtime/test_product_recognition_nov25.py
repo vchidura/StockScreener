@@ -2,8 +2,9 @@
 
 `v4_product_kind` needs 4 listed expiries in DTE 0..6; it counted the short-expiry evidence, which stops at DTE 5. On
 Tue / Wed before Thanksgiving DTE 0..5 holds 3 sessions, so SPY / QQQ / IWM became WEEKLY_EXPIRY (no SAME_DAY bucket).
-`REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION` (Options lifecycle): OFF = as before; RECORD = one line, nothing else; ON =
-the evidence carries the catalog's listing to DTE 6 (memory only: no payload or hash changes)."""
+Permanent since switch batch 2 (Nov 27 2026; was `REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION` on the Options lifecycle, the
+key is ignored now): the evidence carries the catalog's listing to DTE 6 (memory only: no payload or hash changes) and
+one record line names each name's product."""
 from __future__ import annotations
 
 import io
@@ -33,14 +34,9 @@ from realtime.advanced_options_activity_momentum_c6 import (
 )
 from realtime.advanced_options_automatic_preparation import PostgresAutomaticOptionsPreparationExecutor
 from realtime.advanced_options_product_recognition import (
+    PRODUCT_RECOGNITION_MODE,
     PRODUCT_RECOGNITION_RECORD_EVENT,
     PRODUCT_RECOGNITION_RECORD_FAILED_EVENT,
-    PRODUCT_RECOGNITION_SETTING,
-    PRODUCT_RECOGNITION_SETTING_EVENT,
-    ProductRecognitionMode,
-    log_product_recognition_setting,
-    parse_product_recognition_mode,
-    product_recognition_mode,
     record_product_recognition,
 )
 from realtime.advanced_options_same_day_admission import SAME_DAY_ADMISSION_SETTING, SameDayAdmissionMode
@@ -225,42 +221,31 @@ def test_with_the_window_spy_keeps_its_same_day_bucket_on_the_wednesday_before_t
     assert restored.allocation_sha256 == on_allocation.allocation_sha256
 
 
-# --- the switch ---------------------------------------------------------------------------------------------------------
+# --- permanent since switch batch 2 (Nov 27 2026): no switch, the retired key is ignored ------------------------------
 
-@pytest.mark.parametrize("raw, expected", [
-    (None, ProductRecognitionMode.OFF), ("", ProductRecognitionMode.OFF), ("  ", ProductRecognitionMode.OFF),
-    ("off", ProductRecognitionMode.OFF), ("record", ProductRecognitionMode.RECORD), (" ON ", ProductRecognitionMode.ON),
-    (ProductRecognitionMode.ON, ProductRecognitionMode.ON)])
-def test_mode_values(raw, expected):
-    assert parse_product_recognition_mode(raw) is expected
-    if raw is None or isinstance(raw, str):
-        assert product_recognition_mode({} if raw is None else {PRODUCT_RECOGNITION_SETTING: raw}) is expected
+OLD_KEY = "REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION"
+OLD_VALUES = [None, "OFF", "RECORD", "ON", "junk"]
 
 
-@pytest.mark.parametrize("raw", ["MAYBE", "1", "TRUE", 1])
-def test_invalid_mode_raises_naming_the_key(raw):
-    with pytest.raises(ValueError, match=PRODUCT_RECOGNITION_SETTING):
-        parse_product_recognition_mode(raw)
+def test_the_module_has_no_switch_any_more():
+    from realtime import advanced_options_product_recognition as module
+
+    for name in ("PRODUCT_RECOGNITION_SETTING", "PRODUCT_RECOGNITION_SETTING_EVENT", "ProductRecognitionMode",
+                 "parse_product_recognition_mode", "product_recognition_mode", "log_product_recognition_setting"):
+        assert not hasattr(module, name), name
+    assert PRODUCT_RECOGNITION_MODE == "ON"
 
 
-def test_setting_line(capsys):
-    log_product_recognition_setting(ProductRecognitionMode.RECORD)
-    event, _, body = capsys.readouterr().err.strip().partition(" ")
-    assert event == PRODUCT_RECOGNITION_SETTING_EVENT
-    assert json.loads(body) == {"mode": "RECORD", "policy_version": "options-product-recognition-v1",
-                                "setting": PRODUCT_RECOGNITION_SETTING}
-
-
-# --- the RECORD document ----------------------------------------------------------------------------------------------
+# --- the record document ----------------------------------------------------------------------------------------------
 
 def test_the_record_names_the_changed_products(thanksgiving_wednesday):
     session, rows, off, _on = thanksgiving_wednesday
     lines = []
     document = record_product_recognition(
-        mode=ProductRecognitionMode.RECORD, session_date=session, underlyings=("SPY", "AAPL"), candidates=rows,
+        session_date=session, underlyings=("SPY", "AAPL"), candidates=rows,
         short_expiry_evidence=off.short_expiry_evidence, emit=lambda event, body: lines.append((event, body)))
     assert lines == [(PRODUCT_RECOGNITION_RECORD_EVENT, document)]
-    assert document["changed"] == ["SPY"] and document["applied"] is False
+    assert document["changed"] == ["SPY"] and document["applied"] is True and document["mode"] == "ON"
     assert document["daily_expiry"] == {"evidence": [], "window": ["SPY"]}
     assert document["names"]["SPY"] == {
         "evidence": "WEEKLY_EXPIRY", "window": "DAILY_EXPIRY", "evidence_missing": False,
@@ -270,27 +255,23 @@ def test_the_record_names_the_changed_products(thanksgiving_wednesday):
     assert len(json.dumps(document)) < 4_000
 
 
-def test_record_reads_the_same_with_on_evidence(thanksgiving_wednesday):
+def test_the_record_reads_the_same_from_either_evidence(thanksgiving_wednesday):
+    """The line compares the DTE 0..5 evidence with the listing to DTE 6 itself, so it is the same whether the
+    evidence it is handed carries the listing (the preparation's, always since batch 2) or not."""
     session, rows, off, on = thanksgiving_wednesday
-    kwargs = dict(session_date=session, underlyings=("SPY",), candidates=rows)
-    record = record_product_recognition(mode=ProductRecognitionMode.RECORD, emit=lambda *_: None,
-                                        short_expiry_evidence=off.short_expiry_evidence, **kwargs)
-    applied = record_product_recognition(mode=ProductRecognitionMode.ON, emit=lambda *_: None,
-                                         short_expiry_evidence=on.short_expiry_evidence, **kwargs)
-    assert {**record, "applied": True, "mode": "ON"} == applied
+    kwargs = dict(session_date=session, underlyings=("SPY",), candidates=rows, emit=lambda *_: None)
+    assert record_product_recognition(short_expiry_evidence=off.short_expiry_evidence, **kwargs) == (
+        record_product_recognition(short_expiry_evidence=on.short_expiry_evidence, **kwargs))
 
 
-def test_off_logs_nothing_and_a_failure_never_raises(thanksgiving_wednesday):
-    session, rows, off, _on = thanksgiving_wednesday
+def test_a_record_failure_never_raises(thanksgiving_wednesday):
+    session, _rows, off, _on = thanksgiving_wednesday
     lines = []
-    assert record_product_recognition(mode=ProductRecognitionMode.OFF, session_date=session, underlyings=("SPY",),
-                                      candidates=rows, short_expiry_evidence=off.short_expiry_evidence,
-                                      emit=lambda *line: lines.append(line)) is None
-    assert lines == []
-    assert record_product_recognition(mode=ProductRecognitionMode.RECORD, session_date=session, underlyings=("SPY",),
-                                      candidates=None, short_expiry_evidence=off.short_expiry_evidence,
+    assert record_product_recognition(session_date=session, underlyings=("SPY",), candidates=None,
+                                      short_expiry_evidence=off.short_expiry_evidence,
                                       emit=lambda *line: lines.append(line)) is None
     assert [event for event, _ in lines] == [PRODUCT_RECOGNITION_RECORD_FAILED_EVENT]
+    assert lines[0][1]["mode"] == "ON"
 
 
 # --- the executor: _allocate_capture end to end with the live switch set (AL8 / D5 / 0DTE RECORD, AL11 ON) -------------
@@ -318,9 +299,8 @@ def _lines(text):
     return out
 
 
-def _run(capture, mode):
-    # mode None: the attribute is absent (an executor built before the switch existed) - read as OFF.
-    executor = _executor(capture, **LIVE, **({} if mode is None else {"_product_recognition": mode}))
+def _run(capture, **attributes):
+    executor = _executor(capture, **LIVE, **attributes)
     claim = SimpleNamespace(revision_id=REVISION_ID, session_date=WEDNESDAY, option_underlyings=("AAPL", "SPY"))
     stderr = io.StringIO()
     with redirect_stderr(stderr):
@@ -335,66 +315,50 @@ def _same_day(allocation, underlying):
 
 @pytest.fixture(scope="module")
 def executor_runs():
-    runs = {}
+    return {"normal": _run(_raw_capture()), "holiday": _run(_holiday_capture())}
+
+
+@pytest.mark.parametrize("old", OLD_VALUES)
+def test_the_executor_applies_it_whatever_the_retired_key_says(monkeypatch, executor_runs, old):
+    """A value still set (the compose file keeps the key until a later cleanup) is ignored, never refused. A stale
+    `_product_recognition` attribute (OFF) changes nothing either."""
+    if old is None:
+        monkeypatch.delenv(OLD_KEY, raising=False)
+    else:
+        monkeypatch.setenv(OLD_KEY, old)
     for label, capture in (("normal", _raw_capture()), ("holiday", _holiday_capture())):
-        for mode in ProductRecognitionMode:
-            runs[label, mode.value] = _run(capture, mode)
-        runs[label, "unset"] = _run(capture, None)
-    return runs
+        _filtered, allocation, lines = _run(capture, _product_recognition="OFF")
+        assert allocation.allocation_sha256 == executor_runs[label][1].allocation_sha256
+        assert [event for event, _ in lines].count(PRODUCT_RECOGNITION_RECORD_EVENT) == 1
 
 
-def test_executor_unset_is_off(executor_runs):
-    for label in ("normal", "holiday"):
-        assert executor_runs[label, "unset"][1].allocation_sha256 == executor_runs[label, "OFF"][1].allocation_sha256
-        assert executor_runs[label, "unset"][2] == executor_runs[label, "OFF"][2]
-
-
-def test_executor_off_and_record_store_the_same_allocation(executor_runs):
-    for label in ("normal", "holiday"):
-        off_filtered, off, off_lines = executor_runs[label, "OFF"]
-        record_filtered, record, record_lines = executor_runs[label, "RECORD"]
-        assert record.allocation_sha256 == off.allocation_sha256
-        assert record_filtered["semantic_sha256"] == off_filtered["semantic_sha256"]
-        assert [line for line in record_lines if line[0] != PRODUCT_RECOGNITION_RECORD_EVENT] == off_lines
-        assert [event for event, _ in record_lines].count(PRODUCT_RECOGNITION_RECORD_EVENT) == 1
-        assert PRODUCT_RECOGNITION_RECORD_EVENT not in [event for event, _ in off_lines]
-
-
-def test_executor_on_a_normal_wednesday_on_is_byte_identical(executor_runs):
-    off_filtered, off, _ = executor_runs["normal", "OFF"]
-    on_filtered, on, on_lines = executor_runs["normal", "ON"]
-    assert on.allocation_sha256 == off.allocation_sha256
-    assert on_filtered["semantic_sha256"] == off_filtered["semantic_sha256"]
-    (document,) = [body for event, body in on_lines if event == PRODUCT_RECOGNITION_RECORD_EVENT]
-    assert document["changed"] == [] and document["applied"] is True
+def test_executor_on_a_normal_wednesday_changes_no_product(executor_runs):
+    _filtered, normal, lines = executor_runs["normal"]
+    assert _same_day(normal, "SPY") > 0  # a normal Wednesday: SPY's SAME_DAY bucket
+    (document,) = [body for event, body in lines if event == PRODUCT_RECOGNITION_RECORD_EVENT]
+    assert document["changed"] == [] and document["applied"] is True and document["mode"] == "ON"
     assert document["daily_expiry"] == {"evidence": ["SPY"], "window": ["SPY"]}
 
 
-def test_executor_in_a_holiday_week_on_restores_spys_same_day_contracts(executor_runs):
-    _filtered, off, off_lines = executor_runs["holiday", "OFF"]
-    _filtered, on, on_lines = executor_runs["holiday", "ON"]
-    _filtered, normal, _ = executor_runs["normal", "OFF"]
-    assert _same_day(normal, "SPY") > 0  # a normal Wednesday: SPY's SAME_DAY bucket
-    assert _same_day(off, "SPY") < _same_day(on, "SPY")
-    assert _same_day(on, "SPY") == _same_day(normal, "SPY")
-    assert _same_day(on, "AAPL") == _same_day(off, "AAPL")  # Mon / Wed / Fri stays weekly
-    (document,) = [body for event, body in on_lines if event == PRODUCT_RECOGNITION_RECORD_EVENT]
+def test_executor_in_a_holiday_week_keeps_spys_same_day_contracts(executor_runs):
+    _filtered, holiday, lines = executor_runs["holiday"]
+    _filtered, normal, _ = executor_runs["normal"]
+    assert _same_day(holiday, "SPY") == _same_day(normal, "SPY") > 0
+    assert _same_day(holiday, "AAPL") == _same_day(normal, "AAPL")  # Mon / Wed / Fri stays weekly
+    (document,) = [body for event, body in lines if event == PRODUCT_RECOGNITION_RECORD_EVENT]
     assert document["changed"] == ["SPY"] and document["daily_expiry"]["window"] == ["SPY"]
-    side_balance = [body for event, body in on_lines
+    side_balance = [body for event, body in lines
                     if event == "OPTIONS_SLOT_SIDE_BALANCE_RECORD" and body.get("part") == "summary"]
     assert side_balance and any(key.startswith("DAILY_EXPIRY") for key in side_balance[0]["bucket_calls_puts"]["off"])
-    off_side = [body for event, body in off_lines
-                if event == "OPTIONS_SLOT_SIDE_BALANCE_RECORD" and body.get("part") == "summary"]
-    assert not any(key.startswith("DAILY_EXPIRY") for key in off_side[0]["bucket_calls_puts"]["off"])  # Nov 25
 
 
-def test_allocate_capture_routes_through_the_switch():
+def test_allocate_capture_always_applies_it():
     import inspect
 
     from realtime import advanced_options_automatic_preparation as preparation
 
     source = inspect.getsource(preparation.PostgresAutomaticOptionsPreparationExecutor._allocate_capture)
-    assert '"_product_recognition"' in source and "ProductRecognitionMode.OFF" in source
+    assert '"_product_recognition"' not in source and "ProductRecognitionMode" not in source
     assert source.index('"product_recognition_window": True') < source.index(
         "resolution = resolve_activity_momentum_selection(") < source.index("record_product_recognition(") < source.index(
         "def allocate_resolved(")
@@ -402,16 +366,10 @@ def test_allocate_capture_routes_through_the_switch():
 
 # --- service: constructor and lifecycle main --------------------------------------------------------------------------
 
-def test_executor_refuses_an_invalid_value_and_a_non_v4_profile():
-    with pytest.raises(ValueError, match=PRODUCT_RECOGNITION_SETTING):
-        PostgresAutomaticOptionsPreparationExecutor(
-            None, api_key="k", backend_image_id="i", admission_profile_version=V4_ACTIVITY_MOMENTUM_PROFILE_VERSION,
-            product_recognition="MAYBE")
-    for mode in ("RECORD", "ON"):
-        with pytest.raises(ValueError, match=f"{PRODUCT_RECOGNITION_SETTING} requires the v4"):
-            PostgresAutomaticOptionsPreparationExecutor(
-                None, api_key="k", backend_image_id="i",
-                admission_profile_version=SUCCESSOR_ACTIVITY_MOMENTUM_PROFILE_VERSION, product_recognition=mode)
+def test_the_executor_takes_no_product_recognition_argument():
+    import inspect
+
+    assert "product_recognition" not in inspect.signature(PostgresAutomaticOptionsPreparationExecutor).parameters
 
 
 class _Constructed(Exception):
@@ -432,9 +390,9 @@ def _lifecycle(monkeypatch, value):
     for key in (SLOT_SIDE_BALANCE_SETTING, STOCK_SAME_DAY_SETTING, SAME_DAY_ADMISSION_SETTING):
         monkeypatch.delenv(key, raising=False)
     if value is None:
-        monkeypatch.delenv(PRODUCT_RECOGNITION_SETTING, raising=False)
+        monkeypatch.delenv(OLD_KEY, raising=False)
     else:
-        monkeypatch.setenv(PRODUCT_RECOGNITION_SETTING, value)
+        monkeypatch.setenv(OLD_KEY, value)
     monkeypatch.setattr(resident, "dotenv_values", lambda *_: {})
     monkeypatch.setattr(resident, "_provider", lambda: (SimpleNamespace(), SimpleNamespace(closeall=lambda: None)))
     monkeypatch.setattr(resident, "PostgresAutomaticOptionsPreparationExecutor", executor)
@@ -443,19 +401,11 @@ def _lifecycle(monkeypatch, value):
     return resident, seen, args
 
 
-@pytest.mark.parametrize("value, expected", [
-    (None, ProductRecognitionMode.OFF), ("", ProductRecognitionMode.OFF), ("record", ProductRecognitionMode.RECORD),
-    (" ON ", ProductRecognitionMode.ON)])
-def test_lifecycle_service_passes_the_switch(monkeypatch, value, expected):
+@pytest.mark.parametrize("value", [*OLD_VALUES, "", " ON ", "WINDOW"])
+def test_the_lifecycle_service_ignores_the_retired_key(monkeypatch, capsys, value):
     resident, seen, args = _lifecycle(monkeypatch, value)
     with pytest.raises(_Constructed):
         resident.main(args)
-    assert seen["product_recognition"] is expected
+    assert "product_recognition" not in seen
     assert seen["same_day_admission"] is SameDayAdmissionMode.OFF
-
-
-def test_lifecycle_service_refuses_to_start_on_an_invalid_value(monkeypatch):
-    resident, seen, args = _lifecycle(monkeypatch, "WINDOW")
-    with pytest.raises(ValueError, match=PRODUCT_RECOGNITION_SETTING):
-        resident.main(args)
-    assert seen == {}
+    assert "OPTIONS_PRODUCT_RECOGNITION_SETTING" not in capsys.readouterr().err

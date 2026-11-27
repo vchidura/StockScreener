@@ -201,7 +201,7 @@ def test_the_scheduler_refuses_an_invalid_cap_at_start(monkeypatch):
 def test_the_recorder_uses_the_effective_policy(monkeypatch):
     monkeypatch.setenv(rest.FIRST_PAGE_CAP_ENV, "600")
     lines = []
-    recorder = rest.RestTradesRecorder("RECORD", emit=lambda event, doc: lines.append((event, doc)))
+    recorder = rest.RestTradesRecorder(emit=lambda event, doc: lines.append((event, doc)))
     recorder.start()
     ((event, doc),) = lines
     assert event == rest.REST_TRADES_SETTING_EVENT

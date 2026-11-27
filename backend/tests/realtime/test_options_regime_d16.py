@@ -66,13 +66,19 @@ def test_an_invalid_value_raises_and_the_scheduler_refuses_to_start(monkeypatch,
     assert script.parse_args(argv).continuous
 
 
-def test_start_off_is_silent_and_record_needs_the_levels_recorder():
+@pytest.mark.parametrize("old_levels", [None, "OFF", "RECORD", "ON", "junk"])
+def test_start_off_is_silent_and_record_is_always_active(monkeypatch, old_levels):
+    """The levels recorder always runs since switch batch 2: RECORD is active whatever the retired
+    REALTIME_V3_OPTIONS_LEVELS key says (the inactive LEVELS_OFF start is gone)."""
+    if old_levels is None:
+        monkeypatch.delenv("REALTIME_V3_OPTIONS_LEVELS", raising=False)
+    else:
+        monkeypatch.setenv("REALTIME_V3_OPTIONS_LEVELS", old_levels)
     lines = Lines()
-    assert regime.start_regime("OFF", levels_mode="RECORD", emit=lines.emit) is None and lines.lines == []
-    assert regime.start_regime("RECORD", levels_mode="OFF", emit=lines.emit) is None
-    assert lines.lines[0][1]["active"] is False and lines.lines[0][1]["reason"] == "LEVELS_OFF"
-    assert isinstance(regime.start_regime("record", levels_mode="ON", emit=lines.emit), regime.RegimeRecorder)
-    assert lines.lines[1][1]["active"] is True and lines.lines[1][1]["iv_names"] == ["SPY", "QQQ"]
+    assert regime.start_regime("OFF", emit=lines.emit) is None and lines.lines == []
+    assert isinstance(regime.start_regime("record", emit=lines.emit), regime.RegimeRecorder)
+    ((_event, document),) = lines.lines
+    assert document["active"] is True and document["iv_names"] == ["SPY", "QQQ"] and "reason" not in document
 
 
 # ---- the pure parts -------------------------------------------------------------------------------------------------------
@@ -199,14 +205,14 @@ def _stripped(lines):
 def test_with_a_regime_recorder_the_levels_lines_are_unchanged_and_one_regime_line_follows():
     chains = {"SPY": chain_rows("SPY"), "QQQ": chain_rows("QQQ")}
     plain, lines = Lines(), Lines()
-    plain_result, plain_provider = _window(recorder("RECORD", plain), chains)
+    plain_result, plain_provider = _window(recorder(plain), chains)
     read_calls = []
 
     def read(cursor, **kwargs):
         read_calls.append(kwargs["underlyer"])
         return summary(0.3, 0.25)
 
-    result, provider = _window(recorder("RECORD", lines, regime=regime.RegimeRecorder(read=read)), chains)
+    result, provider = _window(recorder(lines, regime=regime.RegimeRecorder(read=read)), chains)
     assert {key: value for key, value in result.items() if key != "seconds"} == {
         key: value for key, value in plain_result.items() if key != "seconds"}
     assert provider.transactions == plain_provider.transactions + [("app", {"read_only": True})]
@@ -224,7 +230,7 @@ def test_a_raising_regime_recorder_is_its_line_only():
             raise RuntimeError("boom")
 
     lines = Lines()
-    result, _provider = _window(recorder("RECORD", lines, regime=Broken()), {"SPY": chain_rows("SPY")})
+    result, _provider = _window(recorder(lines, regime=Broken()), {"SPY": chain_rows("SPY")})
     assert result["status"] == "RECORDED" and result["recorded"] == 1
     event, document = lines.lines[-1]
     assert event == regime.REGIME_RECORD_EVENT and document["status"] == "FAILED"
@@ -273,6 +279,6 @@ def test_the_service_with_all_three_new_switches(monkeypatch, capsys):
     assert calls[0]["levels"]._regime is not None and calls[0]["levels"]._stable is not None
     assert calls[0]["oi_change"] is not None
     err = capsys.readouterr().err
-    for line in ("OPTIONS_REGIME_SETTING ", "OPTIONS_LEVELS_STABLE_SETTING ", "OPTIONS_OI_CHANGE_SETTING ",
-                 "OPTIONS_LEVELS_SETTING "):
+    for line in ("OPTIONS_REGIME_SETTING ", "OPTIONS_LEVELS_STABLE_SETTING ", "OPTIONS_OI_CHANGE_SETTING "):
         assert err.count(line) == 1, line
+    assert "OPTIONS_LEVELS_SETTING " not in err  # the levels recorder has no start line since switch batch 2

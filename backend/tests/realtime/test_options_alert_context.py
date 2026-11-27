@@ -218,17 +218,18 @@ def test_record_notes_o1_selections_and_changes_nothing(monkeypatch, capsys):
             assert note.contract_ticker.startswith("O:") and note.dte >= 0
 
 
-def test_record_notes_o1_aggressor_class_when_the_gate_records(monkeypatch):
+@pytest.mark.parametrize("old", [None, "RECORD", "ON"])
+def test_record_notes_o1_aggressor_class_from_the_prints_read(monkeypatch, old):
+    """Switch batch 2: the AL7 gate is retired (its key is ignored); this record keeps classifying the tallies the
+    loader reads for it (the read runs because this record is on)."""
     monkeypatch.setenv(ALERT_CONTEXT_SETTING, "RECORD")
-    _run(monkeypatch, aggressor="RECORD")
-    classes = {note.detail.get("aggressor_class") for note in drain_alert_context_notes()}
-    # The permanent O1 liquidity floor and 0DTE gate (r189) take out the thin 0DTE events before the aggressor gate,
-    # the UNCLEAR one among them.
-    assert classes == {"BOUGHT", "SOLD"}
-    _run(monkeypatch, aggressor="ON")
+    _run(monkeypatch, aggressor=old)
     notes = drain_alert_context_notes()
-    assert {note.kind for note in notes} == {"SELECTED", "OBSERVATION"}
-    assert any(note.detail["gate_reasons"] == ["O1AG_SOLD"] for note in notes)
+    classes = {note.detail.get("aggressor_class") for note in notes}
+    # The permanent O1 liquidity floor and 0DTE gate (r189) take out the thin 0DTE events, the UNCLEAR one among them.
+    assert classes == {"BOUGHT", "SOLD"}
+    assert {note.kind for note in notes} == {"SELECTED"}  # no gate makes the SOLD one an observation any more
+    assert not any("gate_reasons" in note.detail and "O1AG_SOLD" in note.detail["gate_reasons"] for note in notes)
 
 
 def _os_evaluation(status, direction=-1, underlyer="SPY"):

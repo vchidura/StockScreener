@@ -45,7 +45,6 @@ from .advanced_options_o1_liquidity_floor import (
     o1_liquidity_floor_mode,
     o1_liquidity_floor_policy,
 )
-from .advanced_options_o1_episodes import O1EpisodeRun
 from .advanced_options_o1_gates import O1GateRun
 from .advanced_options_alert_context import note_o1_alert_context, note_os_alert_context  # G106 alert context
 from .advanced_options_os_debit_vertical import log_os_debit_vertical_record  # G106 D7 (Nov 18 night)
@@ -113,10 +112,6 @@ class AdvancedOptionsLaneInputs:
     # G106 O1 identity split (REALTIME_V3_O1_IDENTITY RECORD, Nov 19): the O1 names' 5m bars for the identity record
     # (`advanced_options_o1_identity.O1IdentityInputs`). Never compared, never in an identity; None when OFF.
     o1_identity: object | None = field(default=None, compare=False)
-    # G106 O1 episodes (REALTIME_V3_O1_EPISODES RECORD/ON, Nov 19): the session's episode inputs
-    # (`advanced_options_o1_episodes.O1EpisodeInputs`) for the O1 executor's rule. In the O1 input identity only under ON;
-    # never compared; None when the switch is OFF.
-    o1_episodes: object | None = field(default=None, compare=False)
     # G106 OP3 (REALTIME_V3_O1_PRINT_QUALITY RECORD, Nov 20): the stored multi-leg flags of the window's O1 events
     # (`advanced_options_o1_print_quality.O1PrintQualityInputs`) for the print-quality record. Never compared, never in
     # an identity; None when OFF. ON (Nov 21): also the print-quality gate's input, and then (only then) in the O1 input
@@ -145,8 +140,9 @@ class AdvancedO1Invocation:
     # G106 AL2 (REALTIME_V3_O1_DEBIT_VERTICAL RECORD/ON): what the debit-vertical rule decided for this event, logged
     # once per window (O1_DEBIT_VERTICAL_RECORD). Not part of any input identity; None when the switch is OFF.
     debit_vertical: object | None = None
-    # G106 AL7 (REALTIME_V3_O1_AGGRESSOR_SIDE RECORD/ON): the premium of the contract's stored prints this session at or
-    # before the event, by aggressor side (an O1AggressorTally). Never compared; in the input identity only under ON.
+    # G106 AL7 read: the premium of the contract's stored prints this session at or before the event, by aggressor side
+    # (an O1AggressorTally), for the O1 identity, direction gate and alert context records (the AL7 gate itself is
+    # retired, switch batch 2); None when none of them is on. Never compared.
     aggressor: object | None = field(default=None, compare=False)
 
 
@@ -561,8 +557,8 @@ def build_advanced_o1_executor(
         floor_policy = None if floor_mode is O1LiquidityFloorMode.OFF else o1_liquidity_floor_policy()
         floor_entries = []
         floor_failures: dict[str, int] = {}
-        # G106 AL6 / AL7: REALTIME_V3_O1_ZERO_DTE and REALTIME_V3_O1_AGGRESSOR_SIDE (both OFF = no object: today's path,
-        # byte for byte). Applied after the floor: floor, then the 0DTE gate, then the aggressor side. Invalid: raises.
+        # G106 AL6: the 0DTE gate (ON permanently since r189), applied after the floor. The AL7 aggressor-side gate is
+        # retired (switch batch 2; was REALTIME_V3_O1_AGGRESSOR_SIDE=RECORD).
         # G106 OP3 ON (Nov 21): REALTIME_V3_O1_PRINT_QUALITY=ON adds the print-quality gate after the 0DTE gate (the
         # lane's multi-leg flags); OFF / RECORD: as before (no gate, the flags are not passed on).
         gates = O1GateRun.for_window(getattr(inputs, "o1_print_quality", None))
@@ -618,7 +614,7 @@ def build_advanced_o1_executor(
                 O1_PACKAGE_SELECTION_ENABLED
                 and finding.disposition == "DETECTED"
                 and invocation.package is not None
-                and gate_permits  # G106 AL7 ON: a SOLD / UNCLEAR aggressor side is an observation, no package
+                and gate_permits  # an ON gate (0DTE, print quality) that drops the event leaves no package
             )
             evaluations.append(AdvancedOptionsNativeEvaluation(
                 invocation.event_id,
@@ -638,13 +634,7 @@ def build_advanced_o1_executor(
         _log_o1_liquidity_floor_record(context, floor_mode, floor_entries, floor_failures, floor_policy)
         if gates is not None:
             gates.log(context.cutoff, O1_PACKAGE_SELECTION_ENABLED)  # never raises
-        # --- G106 O1 episodes (Nov 19): REALTIME_V3_O1_EPISODES (OFF = no object: today's path, byte for byte). After
-        # every gate: RECORD logs one O1_EPISODES_RECORD line; ON also makes a new O1 alert the episode rule folds an
-        # OBSERVATION without a package. Never raises. ---
-        episodes = O1EpisodeRun.for_window(inputs.o1_episodes)
-        if episodes is not None:
-            evaluations = episodes.apply(evaluations, context.cutoff)
-        # --- end G106 O1 episodes ---
+        # G106 O1 episodes: retired (switch batch 2; was REALTIME_V3_O1_EPISODES=RECORD, which changed no evaluation).
         # --- G106 13.7 direction gate (Nov 20): REALTIME_V3_O1_DIRECTION_GATE (OFF = no object: today's path, byte for
         # byte). RECORD: one O1_DIRECTION_GATE_RECORD line, evaluations unchanged; ON: a SELECTED event whose direction
         # the stock thesis does not confirm becomes an OBSERVATION without a package (fail closed). Never raises; an

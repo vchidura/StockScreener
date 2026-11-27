@@ -105,10 +105,8 @@ def test_window_service_start_checks_the_switch(monkeypatch):
 
 # --- O1 through the real executor ----------------------------------------------------------------------------------------
 
-def _o1(monkeypatch, rows=o1g.ROWS, funnel_mode=None, episodes=None, **modes):
+def _o1(monkeypatch, rows=o1g.ROWS, funnel_mode=None, **modes):
     lane, _identity, _cursor = o1g._load(monkeypatch, rows, **modes)
-    if episodes is not None:
-        lane = replace(lane, o1_episodes=episodes)
     if funnel_mode is None:
         monkeypatch.delenv(LANE_FUNNEL_SETTING, raising=False)
     else:
@@ -134,8 +132,8 @@ def test_o1_off_is_today_byte_for_byte_and_record_changes_nothing(monkeypatch, c
         "events", "assessed", "ratio_qualified", "liquidity_floor", "zero_dte", "aggressor", "packaged", "selected",
         "alerts", "published"]
     # Five events, all detected; the floor (ON since r189) takes the thin put and the 0DTE gate (ON since r189) the 0DTE
-    # call; the aggressor gate is OFF (pass-through); three single-contract packages, all selected; the two LONG_CALL
-    # events are one alert; the session's alerts were not read (episodes OFF): published unknown.
+    # call; the aggressor gate is retired (OFF, pass-through); three single-contract packages, all selected; the two
+    # LONG_CALL events are one alert; the session's alerts are not read (the episode lane is retired): published unknown.
     assert _counts(line) == [("events", 5), ("assessed", 5), ("ratio_qualified", 5), ("liquidity_floor", 4),
                              ("zero_dte", 3), ("aggressor", 3), ("packaged", 3), ("selected", 3), ("alerts", 2),
                              ("published", None)]
@@ -149,29 +147,31 @@ def test_o1_off_is_today_byte_for_byte_and_record_changes_nothing(monkeypatch, c
     assert "unbalanced" not in line
 
 
-def test_o1_floor_and_0dte_on_aggressor_record_stage_ordering_and_reasons(monkeypatch, capsys):
-    off = _o1(monkeypatch, floor="ON", zero_dte="ON", aggressor="RECORD")
+@pytest.mark.parametrize("old", ["RECORD", "ON", "junk"])
+def test_o1_floor_and_0dte_on_stage_ordering_and_reasons_and_the_retired_aggressor_is_off(monkeypatch, capsys, old):
+    """Switch batch 2: the AL7 gate is retired, so its stage is OFF (it was RECORD live: `would_drop` and the classes
+    by aggressor side) and REALTIME_V3_O1_AGGRESSOR_SIDE is ignored whatever its value."""
+    off = _o1(monkeypatch, floor="ON", zero_dte="ON", aggressor=old)
     capsys.readouterr()
-    record = _o1(monkeypatch, funnel_mode="RECORD", floor="ON", zero_dte="ON", aggressor="RECORD")
+    record = _o1(monkeypatch, funnel_mode="RECORD", floor="ON", zero_dte="ON", aggressor=old)
     err = capsys.readouterr().err
     assert record == off
     assert _events(err)[-1] == FUNNEL and _events(err).count(FUNNEL) == 1  # after the lane's own record lines
     (line,) = _lines(err)
     stages = _stages(line)
     assert _counts(line)[:7] == [("events", 5), ("assessed", 5), ("ratio_qualified", 5), ("liquidity_floor", 4),
-                                 ("zero_dte", 3), ("aggressor", 2), ("packaged", 3)]
-    # ON gates drop (applied); the RECORD aggressor gate would drop the SOLD early call but drops nothing.
+                                 ("zero_dte", 3), ("aggressor", 3), ("packaged", 3)]
+    # ON gates drop (applied); the retired aggressor stage passes everything.
     assert stages["liquidity_floor"]["dropped"] == {"REJECTED": {"O1LF_OPEN_INTEREST_BELOW_POLICY": 1}}
     assert stages["zero_dte"]["dropped"] == {"REJECTED": {O1ZD_EXPIRES_TODAY: 1}}
-    assert stages["aggressor"]["applied"] is False and stages["aggressor"]["mode"] == "RECORD"
-    assert stages["aggressor"]["would_drop"] == {"REJECTED": {"O1AG_SOLD": 1}}
-    assert "dropped" not in stages["aggressor"]
-    assert stages["aggressor"]["detail"]["by_class"] == {"BOUGHT": 2, "SOLD": 1}
+    assert stages["aggressor"]["applied"] is False and stages["aggressor"]["mode"] == "OFF"
+    assert "dropped" not in stages["aggressor"] and "detail" not in stages["aggressor"]
     assert (stages["selected"]["count"], stages["alerts"]["count"]) == (3, 2)
     selected = {str(row.event_id) for row in record.evaluations if row.selection_status == "SELECTED"}
     assert len(selected) == stages["selected"]["count"]
     assert line["policies"]["liquidity_floor"]["mode"] == "ON" and line["policies"]["zero_dte"]["mode"] == "ON"
-    assert line["policies"]["aggressor"]["mode"] == "RECORD" and line["policies"]["zero_dte"]["sha256"]
+    assert line["policies"]["aggressor"] == {"mode": "OFF", "sha256": None} and line["policies"]["zero_dte"]["sha256"]
+    assert line["policies"]["episodes"] == {"mode": "OFF"}
     assert "unbalanced" not in line
 
 
@@ -198,30 +198,23 @@ def test_o1_unavailable_rejected_and_zero_are_kept_apart(monkeypatch, capsys):
     assert rejected["outcome"] == {"result": "STOPPED", "stage": "ratio_qualified", "class": "REJECTED"}
 
 
-def test_o1_published_splits_new_from_already_published_alerts(monkeypatch, capsys):
-    from realtime.advanced_options_o1_episodes import O1EpisodeInputs, StoredO1Alert, _alert_identity
-
+@pytest.mark.parametrize("old", [None, "OFF", "RECORD", "ON", "junk"])
+def test_o1_published_is_unknown_whatever_the_retired_episodes_key_says(monkeypatch, capsys, old):
+    """The episode lane (and its read of the session's alerts) is retired in switch batch 2: the published stage is
+    unknown, as it was with REALTIME_V3_O1_EPISODES=OFF, and the policies say episodes OFF."""
+    if old is None:
+        monkeypatch.delenv("REALTIME_V3_O1_EPISODES", raising=False)
+    else:
+        monkeypatch.setenv("REALTIME_V3_O1_EPISODES", old)
     today = _o1(monkeypatch)
-    call = next(row for row in today.evaluations
-                if row.selection_status == "SELECTED" and row.package.legs[0].contract_ticker == LONG_CALL.contract_ticker)
-    alert_id, contract_id, variant = _alert_identity(call, O1_SESSION)
-    stored = StoredO1Alert(alert_id=alert_id, underlyer="AAPL", direction=1, contract_id=contract_id, variant=variant,
-                           contract_ticker=LONG_CALL.contract_ticker, triggered_at=O1_CUTOFF - timedelta(minutes=30),
-                           first_cutoff=None, event_ids=())
-    inputs = O1EpisodeInputs(session_date=O1_SESSION, cutoff=O1_CUTOFF, alerts=(stored,))
     capsys.readouterr()
-    result = _o1(monkeypatch, funnel_mode="RECORD", episodes=inputs)
-    assert result == today  # the episode switch is OFF: the inputs change nothing
+    result = _o1(monkeypatch, funnel_mode="RECORD")
+    assert result == today
     (line,) = _lines(capsys.readouterr().err)
     published = _stages(line)["published"]
-    # Two alerts (the permanent floor and 0DTE gate take two of the five events); one was already published.
-    assert (published["count"], published["dropped"]) == (1, {"ZERO": {"O1_ALERT_ALREADY_PUBLISHED": 1}})
-    assert line["outcome"] == {"result": "PASSED", "stage": "published", "count": 1}
-    failed = O1EpisodeInputs(session_date=O1_SESSION, cutoff=O1_CUTOFF, inputs_reason="O1EP_READ_FAILED")
-    _o1(monkeypatch, funnel_mode="RECORD", episodes=failed)
-    (line,) = _lines(capsys.readouterr().err)
-    assert _stages(line)["published"]["count"] is None
-    assert _stages(line)["published"]["detail"]["stored_alerts"] == "O1_SESSION_ALERTS_UNAVAILABLE:O1EP_READ_FAILED"
+    assert published["count"] is None and "dropped" not in published
+    assert published["detail"] == {"alerts_after_episode_rule": 2, "stored_alerts": "O1_SESSION_ALERTS_NOT_READ"}
+    assert line["policies"]["episodes"] == {"mode": "OFF"}
 
 
 def test_o1_selection_disabled_is_a_rule_rejection(monkeypatch, capsys):

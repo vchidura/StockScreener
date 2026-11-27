@@ -90,8 +90,8 @@ def test_three_windows_end_to_end_as_the_app_role():
 
             lines = []
             emit = lambda event, document: lines.append((event, document))  # noqa: E731
-            passes = rest.RestTradesRecorder("RECORD", emit=emit, fault=lambda **_: None)
-            recorder = scan.BroadScanRecorder("RECORD", rest_trades=passes, emit=emit, fault=lambda **_: None)
+            passes = rest.RestTradesRecorder(emit=emit, fault=lambda **_: None)
+            recorder = scan.BroadScanRecorder(rest_trades=passes, emit=emit, fault=lambda **_: None)
             context = {"api_key": "k", "transport_factory": _Transport, "cohort_id": cohort,
                        "authorization_reference": "AUTH", "authorized_until": W1 + timedelta(hours=2)}
 
@@ -221,8 +221,8 @@ def test_three_windows_end_to_end_as_the_app_role():
             # 7. A restarted scheduler (new recorders): the batch sequence, A's coverage and A's residence come back
             # from the committed rows. A's volume is unchanged, so it is a candidate only because it is still
             # resident, and it is fetched only for its unsettled tail: no second 30-minute first fetch.
-            passes = rest.RestTradesRecorder("RECORD", emit=emit, fault=lambda **_: None)
-            recorder = scan.BroadScanRecorder("RECORD", rest_trades=passes, emit=emit, fault=lambda **_: None)
+            passes = rest.RestTradesRecorder(emit=emit, fault=lambda **_: None)
+            recorder = scan.BroadScanRecorder(rest_trades=passes, emit=emit, fault=lambda **_: None)
             pages[A] = {"results": []}
             fifth = window(W5, {A: 1800, B: 100})
             assert fifth["candidates"] == 1 and fifth["rest_trades"]["batch_sequence"] == 4

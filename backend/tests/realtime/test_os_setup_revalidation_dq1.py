@@ -62,7 +62,7 @@ POLICY_SHA256 = "352560464ad7583e036c5808da4133f7c4bc070bc909446c7134aec9c03d1ae
 SESSION = date(2026, 11, 16)
 T0 = datetime(2026, 11, 16, 14, 40, tzinfo=UTC)  # the signal bar's end
 CONFIRMATION = "REALTIME_V3_OS_PARTICIPATION_CONFIRMATION"
-STOCK_ARM = "REALTIME_V3_OS_STOCK_ARM"
+STOCK_ARM = "REALTIME_V3_OS_STOCK_ARM"  # retired in switch batch 2: ignored
 
 
 @pytest.fixture(autouse=True)
@@ -424,9 +424,10 @@ def test_on_stock_only_gives_an_invalid_setup_no_stock_expression_and_keeps_no_s
     (v2,) = on.invocations
     assert v2.outcome.confirmed_contract is None and v2.package is None  # no sticky re-confirmation either
     assert v2.outcome.reasons == (REASON_STOP_TOUCHED,) and v2.outcome.best is None
-    # The arm's RECORD line lists only the valid setups under ON (none here).
-    (rec, _), _ = apply(OSParticipationMode.ON, "ON", **{CONFIRMATION: "STOCK_ONLY", STOCK_ARM: "RECORD"})
-    assert rec.invocations == on.invocations and rec.record.stock_arm.entries == ()
+    # The retired stock arm RECORD lane's key (switch batch 2) changes nothing.
+    (rec, rec_identity), _ = apply(OSParticipationMode.ON, "ON", **{CONFIRMATION: "STOCK_ONLY", STOCK_ARM: "RECORD"})
+    assert rec.invocations == on.invocations and rec_identity == identity
+    assert "stock_arm" not in vars(type(rec.record)).get("__dataclass_fields__", {})
 
 
 def test_on_stock_only_valid_setup_is_unchanged(monkeypatch):

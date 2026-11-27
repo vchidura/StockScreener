@@ -11,22 +11,14 @@ barrier skips windows cut before that point (they were never consumed; they stay
 with later state). A consumer that has a checkpoint resumes from it as before. Permanent since r189 (Nov 26 2026; was
 REALTIME_V3_OPTIONS_LATE_START=ON on market-state and flow, the only roles that run it, live since Nov 13).
 
-G102 R67 follow-up (Nov 21, the OP5 companion; `evidence/consumer-start-20261120/RESULT.md`): with the fast preparation
-the stream starts minutes before the first window binding, so a fixed read-back of 120 s would skip the opening prints.
-`REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME` on market-state and flow refines the late start only:
-| OFF (default, unset, blank) | today, byte for byte (the journal's age is not read) |
-| ON | a consumer with NO stored checkpoint in a journal younger than five minutes (the earlier of its registration and
-       its first frame) starts at offset 0, the stream's first frame, instead of the late-start point; the resident
-       barrier then skips no window. An older journal still starts late, a stored checkpoint still resumes (a flow
-       checkpoint set aside as stale still starts late), and with the late start off nothing changes |
-Anything else and the role refuses to start (never silently OFF).
+G102 R67 follow-up (Nov 21, the OP5 companion): `REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME` (ON on market-state and
+flow from Nov 21) would have started a consumer without a checkpoint at offset 0 when the journal was younger than five
+minutes. It never applied live (`from_first_frame=False` every day: the first binding came 7-12 minutes after the
+journal start), so switch batch 2 (Nov 27 2026) removed it and kept the path that ran: the late start above, always.
+The key is no longer read (a value still set is ignored); the journal's age is not read either.
 """
 from __future__ import annotations
 
-import json
-import os
-import sys
-from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 
 from .journal import RawJournalReader
@@ -53,58 +45,3 @@ def options_late_start_point(path, *, now: datetime | None = None) -> tuple[date
     at = (now or datetime.now(timezone.utc)) - OPTIONS_LATE_START_LOOKBACK
     raw, event = RawJournalReader(path).offsets_at(at)
     return at, int(raw), int(event)
-
-
-CONSUMER_START_FROM_FIRST_FRAME_SETTING = "REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME"
-CONSUMER_START_FROM_FIRST_FRAME_SETTING_EVENT = "CONSUMER_START_FROM_FIRST_FRAME_SETTING"
-# A five-minute backlog reaches the first barrier in about two minutes (catch-up 0.35-0.45 s per second of stream,
-# Nov 19-20); ten minutes would take about 4-4.5 min, too close to a window's five-minute deadline.
-CONSUMER_START_FIRST_FRAME_MAX_JOURNAL_AGE = timedelta(minutes=5)
-_FIRST_FRAME_MODES = ("OFF", "ON")
-
-
-def consumer_start_from_first_frame_mode(environment: Mapping[str, str] | None = None) -> str:
-    """`REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME`: OFF (unset or blank) or ON; anything else raises. Read like the
-    late start: the role's environment, then the process environment when the role's has no such key."""
-    values = environment if isinstance(environment, Mapping) else os.environ
-    raw = values.get(CONSUMER_START_FROM_FIRST_FRAME_SETTING)
-    if raw is None and values is not os.environ:
-        raw = os.environ.get(CONSUMER_START_FROM_FIRST_FRAME_SETTING)
-    value = str(raw or "").strip().upper() or "OFF"
-    if value not in _FIRST_FRAME_MODES:
-        raise ValueError(f"{CONSUMER_START_FROM_FIRST_FRAME_SETTING} must be OFF or ON, not {raw!r}")
-    return value
-
-
-def options_first_frame_start(path, mode: str, *, now: datetime | None = None) -> tuple[bool, datetime | None]:
-    """(start at offset 0, the journal's start). OFF: (False, None) and the journal is not read. ON: True when the
-    journal began less than CONSUMER_START_FIRST_FRAME_MAX_JOURNAL_AGE ago; False (the late start applies as before)
-    for an older journal or one with no start recorded. Called only where the late start would apply."""
-    if mode not in _FIRST_FRAME_MODES:
-        raise ValueError(f"{CONSUMER_START_FROM_FIRST_FRAME_SETTING} must be OFF or ON, not {mode!r}")
-    if mode != "ON":
-        return False, None
-    started = RawJournalReader(path).started_at()
-    if started is None:
-        return False, None
-    at = now or datetime.now(timezone.utc)
-    return at - started < CONSUMER_START_FIRST_FRAME_MAX_JOURNAL_AGE, started
-
-
-def log_consumer_start_from_first_frame_setting(mode: str, role: str) -> None:
-    """One start line on the market-state and flow services (the operator's check right after the deploy)."""
-    try:
-        document = {
-            "max_journal_age_seconds": int(CONSUMER_START_FIRST_FRAME_MAX_JOURNAL_AGE.total_seconds()),
-            "mode": mode,
-            "role": role,
-            "setting": CONSUMER_START_FROM_FIRST_FRAME_SETTING,
-        }
-        print(
-            f"{CONSUMER_START_FROM_FIRST_FRAME_SETTING_EVENT} "
-            f"{json.dumps(document, sort_keys=True, separators=(',', ':'))}",
-            file=sys.stderr,
-            flush=True,
-        )
-    except Exception:  # noqa: BLE001 - a log line never stops the service
-        pass

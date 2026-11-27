@@ -373,7 +373,18 @@ def _bar_read(monkeypatch, bars):
 
 
 def _lane(monkeypatch, *, aggressor="RECORD", floor="ON", zero_dte="ON"):
-    lane, _identity, _cursor = _gate_load(monkeypatch, floor=floor, zero_dte=zero_dte, aggressor=aggressor)
+    """Switch batch 2: the AL7 gate is retired (its key is ignored); its prints read runs when a record that uses the
+    tallies is on, so `aggressor` (not None) loads the lane with this record on, as the live window does; the record's
+    own switch is then put back as the test had it."""
+    import os
+
+    previous = os.environ.get(O1_IDENTITY_SETTING)
+    lane, _identity, _cursor = _gate_load(monkeypatch, floor=floor, zero_dte=zero_dte, aggressor=aggressor,
+                                          identity=None if aggressor is None else "RECORD")
+    if previous is None:
+        monkeypatch.delenv(O1_IDENTITY_SETTING, raising=False)
+    else:
+        monkeypatch.setenv(O1_IDENTITY_SETTING, previous)
     return lane
 
 
@@ -480,7 +491,7 @@ def test_record_with_floor_and_0dte_record_classifies_what_today_detects(monkeyp
     assert line["detected"] == 3  # what the permanent floor and 0DTE gate leave: every one is classified
 
 
-def test_aggressor_off_means_flow_unknown_not_loaded(monkeypatch, capsys):
+def test_without_the_prints_read_flow_is_unknown_not_loaded(monkeypatch, capsys):
     lane = _lane(monkeypatch, aggressor=None)
     monkeypatch.setenv(O1_IDENTITY_SETTING, "RECORD")
     _bar_read(monkeypatch, _bars(RISING, prior_close=320))
@@ -561,8 +572,8 @@ def test_never_raises(monkeypatch, capsys):
     record_o1_identity(CUTOFF, [], broken)
     (failed,) = _lines(capsys.readouterr().err, "O1_IDENTITY_RECORD_FAILED")
     assert failed["status"] == "RECORD_FAILED" and failed["reason"].startswith("TypeError")
-    monkeypatch.setenv(O1_IDENTITY_SETTING, "MAYBE")  # cannot happen after the start check; still never raises
     lane = _lane(monkeypatch)
+    monkeypatch.setenv(O1_IDENTITY_SETTING, "MAYBE")  # cannot happen after the start check; still never raises
     assert attach_o1_identity_inputs(IdentityCursor(), _plan(), lane) is lane
     record_o1_identity(CUTOFF, [], lane)
     (failed,) = _lines(capsys.readouterr().err, "O1_IDENTITY_RECORD_FAILED")

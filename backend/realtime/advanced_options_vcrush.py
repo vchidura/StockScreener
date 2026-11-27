@@ -644,13 +644,6 @@ class VcrushRecorder:
         self._policy = policy_value or VcrushPolicy()
         self._bounds = bounds
         self._context: VcrushContext | None = None
-        # G106 I-LEVEL (Nov 23): None unless the I-LEVEL recorder attached itself; then it receives each recorded
-        # window's equity cutoff and name entries (nothing else changes).
-        self._observer = None
-
-    def attach_observer(self, observer: Callable[..., object]) -> None:
-        """G106 I-LEVEL: `observer(equity_cutoff, names)` after each recorded window (never fails it)."""
-        self._observer = observer
 
     def start(self) -> None:
         """The start line (RECORD only). Never raises."""
@@ -827,11 +820,6 @@ class VcrushRecorder:
         # Nov 25 (log-line bounds): `names` in numbered parts, nothing cut (at 25 names every line was `truncated`).
         for part in record_parts(document, "names", event=VCRUSH_RECORD_EVENT):
             self._emit(VCRUSH_RECORD_EVENT, part)
-        if self._observer is not None:
-            try:
-                self._observer(equity_cutoff, document["names"])
-            except Exception:  # noqa: BLE001 - an observer never fails the line or the cycle
-                pass
         return {"status": "RECORDED", "mode": self.mode.value, "applied": False, "complete": len(read.complete),
                 "crush_setup": len(verdicts[CRUSH_SETUP]), "rich_iv": len(verdicts[RICH_IV]),
                 "context": context.state, "seconds": document["seconds"]}

@@ -64,9 +64,9 @@ def test_two_windows_paced_and_unpaced_as_the_app_role(monkeypatch, rate):
 
             lines = []
             emit = lambda event, document: lines.append((event, document))  # noqa: E731
-            passes = rest.RestTradesRecorder("RECORD", emit=emit, fault=lambda **_: None)
+            passes = rest.RestTradesRecorder(emit=emit, fault=lambda **_: None)
             passes.start()                                   # what the scheduler does at start
-            recorder = scan.BroadScanRecorder("RECORD", rest_trades=passes, emit=emit, fault=lambda **_: None)
+            recorder = scan.BroadScanRecorder(rest_trades=passes, emit=emit, fault=lambda **_: None)
             context = {"api_key": "k", "transport_factory": _Transport, "cohort_id": cohort,
                        "authorization_reference": "AUTH", "authorized_until": W1 + timedelta(hours=2)}
 
