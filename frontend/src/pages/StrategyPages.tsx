@@ -132,7 +132,7 @@ function Rules({ title, children }: { title: string; children: ReactNode }) {
 
 type PageSpec<Scanners> = {
   page: StrategyBoardPage; title: string; eyebrow: string; detail: string; scanners: Record<string, string>
-  brief: (board: StrategyBoard<Scanners>) => ReactNode
+  brief: (board: StrategyBoard<Scanners>, params: URLSearchParams) => ReactNode
   controls: (frame: Frame<Scanners>) => ReactNode
   body: (frame: Frame<Scanners>) => ReactNode
   rules: (interval: Interval) => ReactNode
@@ -171,7 +171,7 @@ function StrategyPage<Scanners extends Record<string, StrategyBoardScanner<{ tic
         <Radio size={15} aria-hidden="true" />
         <div className="ov-brief__text">
           {board ? <>
-            <p>{spec.brief(board)}</p>
+            <p>{spec.brief(board, params)}</p>
             <p className="ov-brief__facts">
               {interval === '1h' ? 'Hourly' : 'Daily'} evaluation of {board.session ? formatSession(board.session, true) : '—'} · {board.members} tracked tickers
               {coverage.map(item => ` · ${item.label}: ${item.evaluated ?? '—'} evaluated`).join('')}
@@ -250,7 +250,10 @@ function gapZone(row: GapResult, index: number): Zone {
     event, fresh, opened: row.opening_gap_pct ?? null,
     ticker: row.ticker, id: `g${index}`, kind: 'Opening gap', long: up, group: fresh ? (within ? 'inside' : beside ? 'at' : 'far') : inside ? 'inside' : 'at', low: row.gap_low, high: row.gap_high, close: row.last_close,
     state: event ? (retraced || kind.startsWith('Same-Session') ? 'Fully retraced the same day' : 'Traded back into the prior range') : kind.startsWith('Same-Session') ? 'Faded the same session' : fresh ? 'New on the latest bar' : inside ? (retraced ? 'Inside, retraced before' : 'Price inside the zone') : crossed ? 'Closed through before, retest'
-      : (row as GapResult & { zone_entered?: boolean | null }).zone_entered ? 'Entered, not closed through' : 'Untested',
+      // Nov 27 (user, CRWD): a release written before the scanner recorded entries has no `zone_entered`; that is
+      // "not known", never "Untested".
+      : (row as GapResult & { zone_entered?: boolean | null }).zone_entered ? 'Entered, not closed through'
+        : (row as GapResult & { zone_entered?: boolean | null }).zone_entered === false ? 'Untested' : 'Not closed through',
     open: !crossed && !kind.startsWith('Same-Session'),
     distance: event || inside || within || !edge ? null : (row.last_close - edge) / edge * 100,
     position: (inside || (fresh && within)) && width > 0 ? clamp((row.last_close - row.gap_low) / width * 100, 0, 100) : null,
@@ -300,19 +303,28 @@ function ZoneStrip({ zone }: { zone: Zone }) {
   )
 }
 
-const zoneGroups = (today: boolean): Array<{ value: ZoneGroup | 'near'; label: string; title: string }> => [
-  { value: 'near', label: 'All in play', title: today ? 'Standing zones with price at or inside them. Zones formed today are under New today until the next session.' : 'Zones with price at or inside them, including those formed on the last session' },
-  { value: 'new', label: today ? 'New today' : 'New last session', title: 'Zones formed on the latest bar, and gaps that opened and traded back the same day' },
-  { value: 'at', label: 'At a zone', title: 'Price within 2% of a zone’s edge' },
-  { value: 'inside', label: 'Inside a zone', title: 'The last close is between the zone’s edges' },
+// Nov 27 (user): short button words; `long` is what the table heading says
+const zoneGroups = (today: boolean): Array<{ value: ZoneGroup | 'near'; label: string; long: string; title: string }> => [
+  { value: 'near', label: 'All', long: 'All in play', title: today ? 'Standing zones with price at or inside them. Zones formed today are under New today until the next session.' : 'Zones with price at or inside them, including those formed on the last session' },
+  { value: 'new', label: 'New', long: today ? 'New today' : 'New last session', title: 'Zones formed on the latest bar, and gaps that opened and traded back the same day' },
+  { value: 'at', label: 'At a zone', long: 'At a zone', title: 'Price within 2% of a zone’s edge' },
+  { value: 'inside', label: 'Inside a zone', long: 'Inside a zone', title: 'The last close is between the zone’s edges' },
 ]
+
+/* Nov 27 (user): too many small fair value gaps. A dollar floor cannot work across a $12 and a $600 stock, so the
+   floor is the zone's height in ATR(14) at formation. The scanners drop everything under 0.75 ATR, opening gaps and
+   fair value gaps alike; this control raises the floor to 1 or 1.5 ATR. */
+const SIZE_DEFAULT = '0.75'
+const minSize = (params: URLSearchParams) => Number(params.get('size') ?? SIZE_DEFAULT) || 0
+const bigEnough = (zone: Zone, floor: number) => zone.event || !isNumber(zone.atr) || zone.atr >= floor
 
 const GAP_SPEC: PageSpec<GapScanners> = {
   page: 'gaps', title: 'Gap & Imbalance', eyebrow: 'Strategies · price zones',
   detail: 'Opening gaps and three-bar fair value gaps, read as zones: where price is against each one, which side it sits on, and whether it has been tested.',
   scanners: { gaps: 'Opening gaps', fvg: 'Fair value gaps' },
-  brief: board => {
-    const zones = [...board.scanners.gaps.results.map(gapZone), ...board.scanners.fvg.results.map((row, index) => fvgZone(row, index, board.session))]
+  brief: (board, params) => {
+    const floor = minSize(params)
+    const zones = [...board.scanners.gaps.results.map(gapZone), ...board.scanners.fvg.results.map((row, index) => fvgZone(row, index, board.session))].filter(zone => bigEnough(zone, floor))
     // on the day it forms, a zone is not counted or listed with the standing zones (it is under New today)
     const today = marketToday() === board.session
     const formed = zones.filter(zone => zone.fresh && zone.open && !zone.event).length
@@ -328,10 +340,12 @@ const GAP_SPEC: PageSpec<GapScanners> = {
     return <>
       <Segmented label="Where price is" value={(params.get('group') ?? 'near') as ZoneGroup | 'near'} onChange={value => set({ group: value === 'near' ? '' : value })} options={zoneGroups(marketToday() === frame.board.session)} />
       <Segmented label="Zone" value={params.get('kind') ?? 'all'} onChange={value => set({ kind: value === 'all' ? '' : value })}
-        options={[{ value: 'all', label: 'Both' }, { value: 'gap', label: 'Opening gaps' }, { value: 'fvg', label: 'Fair value gaps' }]} />
+        options={[{ value: 'all', label: 'Both' }, { value: 'gap', label: 'Gaps', title: 'Opening gaps' }, { value: 'fvg', label: 'FVG', title: 'Fair value gaps' }]} />
       <Segmented label="Side" value={params.get('side') ?? 'both'} onChange={value => set({ side: value === 'both' ? '' : value })}
         options={[{ value: 'both', label: 'Both' }, { value: 'support', label: 'Support', title: 'Gap-up and bullish zones: demand below' }, { value: 'resistance', label: 'Resistance', title: 'Gap-down and bearish zones: supply above' }]} />
-      <label className="ov-control st-check" title="Also list zones already crossed or filled, and fair value gaps more than 2% from price"><span>Spent and far</span>
+      <Segmented label="Min size" value={params.get('size') ?? SIZE_DEFAULT} onChange={value => set({ size: value === SIZE_DEFAULT ? '' : value })}
+        options={[{ value: '0.75', label: '0.75', title: 'Every zone the scanners return: height at least 0.75 of the 14-bar average true range when it formed' }, { value: '1', label: '1', title: 'Zone height at least one full average true range' }, { value: '1.5', label: '1.5 ATR', title: 'At least one and a half average true ranges' }]} />
+      <label className="ov-control st-check" title="Also list zones already crossed or filled, and fair value gaps 2% to 10% from price. Fair value gaps further than 10% are not listed."><span>Spent and far</span>
         <input type="checkbox" aria-label="Show spent and far zones" checked={params.get('all') === '1'} onChange={event => set({ all: event.target.checked ? '1' : '' })} /></label>
     </>
   },
@@ -342,8 +356,9 @@ const GAP_SPEC: PageSpec<GapScanners> = {
     const wanted = params.get('side') ?? 'both'
     const every = params.get('all') === '1'
     const today = marketToday() === board.session
+    const floor = minSize(params)
     const zones = passes(frame, [...board.scanners.gaps.results.map(gapZone), ...board.scanners.fvg.results.map((row, index) => fvgZone(row, index, board.session))])
-      .filter(zone => (kind === 'all' || (kind === 'gap') === (zone.kind === 'Opening gap')) && (zone.event
+      .filter(zone => bigEnough(zone, floor) && (kind === 'all' || (kind === 'gap') === (zone.kind === 'Opening gap')) && (zone.event
         // an event has no side and is not a zone: only New today lists it
         ? group === 'new' && wanted === 'both'
         : (wanted === 'both' || (wanted === 'support') === zone.long)
@@ -370,21 +385,21 @@ const GAP_SPEC: PageSpec<GapScanners> = {
       // each row's own strategy: an opening gap reads the gap history, a fair value gap its own
       ...contextColumns<Zone>(frame, zone => (zone.kind === 'Opening gap' ? 'gaps' : 'fvg'), 'This kind of zone'),
     ]
-    const label = zoneGroups(today).find(item => item.value === group)?.label ?? 'All in play'
+    const label = zoneGroups(today).find(item => item.value === group)?.long ?? 'All in play'
     return (
       <Section icon={<Table2 size={17} />} title={`${plural(zones.length, 'zone')} on ${plural(new Set(zones.map(zone => zone.ticker)).size, 'ticker')} · ${label}`}
-        detail="One row per zone, nearest to price first. A zone counts as closed through only when a bar closes beyond its far edge; a wick into it does not. “Back to prior close” separately measures an opening gap’s retrace to the previous close.">
+        detail="One row per zone, nearest to price first. A zone counts as closed through only when a bar closes beyond its far edge by at least 0.1 ATR; a wick into it, or a close a few cents past the edge, does not. “Back to prior close” separately measures an opening gap’s retrace to the previous close.">
         <Table frame={frame} columns={columns} rows={zones} defaultSort="where" defaultDescending={false} rowKey={zone => `${zone.ticker}:${zone.id}`}
           empty={every ? 'No zone passes these filters.' : 'No open zone near price passes these filters. “Spent and far” lists the rest.'} />
       </Section>
     )
   },
   rules: interval => <>
-    <p><strong>Opening gap.</strong> The {interval === '1h' ? 'first bar of a session' : 'session'} opens at least 1% beyond the previous bar’s high (gap up) or low (gap down), and the zone left between them is at least half an average true range (14 bars). </p>
+    <p><strong>Opening gap.</strong> The {interval === '1h' ? 'first bar of a session' : 'session'} opens at least 1% beyond the previous bar’s high (gap up) or low (gap down), and the zone left between them is at least 0.75 of an average true range (14 bars). </p>
     <p><strong>Zone range.</strong> If the gap bar never trades back to the previous bar’s range, the zone is the untraded space: from the previous high to the gap bar’s low (gap up), or from the gap bar’s high to the previous low (gap down). If the gap bar does trade back into the previous range on its own day, there is no untraded space and no zone. That gap is listed under New today only, on the day it forms, as an event: how far it opened beyond the previous close and how much of that it retraced.</p>
     <p><strong>When a gap is listed.</strong> It formed on the last bar; or the last close is inside its zone; or the close is within 2% of the zone’s near edge on the far side from the gap (above a gap-up zone, below a gap-down zone). A zone is crossed only when a bar closes beyond its far edge (below a gap-up zone’s bottom, above a gap-down zone’s top); a wick through it that closes back does not cross it.</p>
     <p><strong>Character.</strong> From the 20 bars before the gap. Continuation: the gap is in the direction of a move of 3% or more. Exhaustion watch: the same, with price already 2 ATR from its 20-bar mean and climactic volume, at least 2× the 20-bar average. Breakaway: the open clears the 20-bar range against or without a prior trend (on 1.5× volume it has moderate evidence, otherwise limited). Common: everything else.</p>
-    <p><strong>Fair value gap.</strong> Three bars where the third bar’s low is above the first bar’s high (bullish) or its high is below the first bar’s low (bearish), at least 0.3 ATR tall, in the last 50 bars. Entered: a later bar’s wick has gone into it, shown with how deep. Filled: a later bar has closed through its far edge; a wick alone, however deep, does not fill it. Near: within 2% of an edge.</p>
+    <p><strong>Fair value gap.</strong> Three bars where the third bar’s low is above the first bar’s high (bullish) or its high is below the first bar’s low (bearish), at least 0.75 ATR tall, in the last 50 bars. Those more than 10% from the last close are not listed. Entered: a later bar’s wick has gone into it, shown with how deep. Filled: a later bar has closed through its far edge; a wick alone, however deep, does not fill it. Near: within 2% of an edge.</p>
     <p>Zones are descriptions of where price left space, not predictions that it will hold.</p>
   </>,
 }

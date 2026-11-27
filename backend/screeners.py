@@ -453,7 +453,11 @@ def _classify_gap(
     }
 
 
-def check_gap_status(df: pd.DataFrame, gap_ups: List[Dict], gap_downs: List[Dict], entry_threshold: float = 0.02) -> List[Dict]:
+CLOSE_THROUGH_ATR = 0.1
+
+
+def check_gap_status(df: pd.DataFrame, gap_ups: List[Dict], gap_downs: List[Dict], entry_threshold: float = 0.02,
+                     atr: Optional[np.ndarray] = None) -> List[Dict]:
     """
     Checks if the last close is near any unfilled gaps.
     Returns ALL relevant gap strategy signals as a list.
@@ -468,6 +472,9 @@ def check_gap_status(df: pd.DataFrame, gap_ups: List[Dict], gap_downs: List[Dict
     # Nov 27 (user): a zone is crossed ("Filled") only once a bar CLOSES beyond its far edge, as for fair value
     # gaps. A wick through the zone that closes back does not cross it (it used to).
     close_arr = df["close"].values
+    # Nov 27 (user, SMH): the close must clear the far edge by 0.1 ATR(14) of that bar. SMH closed $0.03 under its
+    # Apr 8 zone on Nov 20 and bounced; a few cents past the edge is not a close through. Without `atr`: no margin.
+    margin = np.zeros(len(df)) if atr is None else np.nan_to_num(np.asarray(atr, dtype=float), nan=0.0) * CLOSE_THROUGH_ATR
     signals = []
     seen = set()  # deduplicate by (gap_type, gap_date)
 
@@ -500,7 +507,7 @@ def check_gap_status(df: pd.DataFrame, gap_ups: List[Dict], gap_downs: List[Dict
             continue
 
         # Crossed: a close below the zone's bottom (the previous high)
-        gap_filled = close_arr[gi:].min() < gap_high
+        gap_filled = bool((close_arr[gi:] < gap_high - margin[gi:]).any())
 
         if not gap_filled:
             # Price sitting inside an unfilled gap-up zone
@@ -592,7 +599,7 @@ def check_gap_status(df: pd.DataFrame, gap_ups: List[Dict], gap_downs: List[Dict
             continue
 
         # Crossed: a close above the zone's top (the previous low)
-        gap_filled = close_arr[gi:].max() > gap_low_val
+        gap_filled = bool((close_arr[gi:] > gap_low_val + margin[gi:]).any())
 
         if not gap_filled:
             if last_close > gap_high_val and last_close < gap_low_val:
@@ -660,7 +667,8 @@ def check_gap_status(df: pd.DataFrame, gap_ups: List[Dict], gap_downs: List[Dict
 def scan_gap_strategies(
     ticker: str,
     df: pd.DataFrame = None,
-    min_atr_ratio: float = 0.5,
+    # Nov 27 (user): 0.75 ATR for opening gaps and fair value gaps alike (were 0.5 and 0.3); smaller zones are noise
+    min_atr_ratio: float = 0.75,
     *,
     interval: str = "1d",
 ) -> List[Dict]:
@@ -700,7 +708,7 @@ def scan_gap_strategies(
         df, gap_threshold=0.01, session_start_only=session_start_only
     )
     
-    signals = check_gap_status(df, gap_ups, gap_downs)
+    signals = check_gap_status(df, gap_ups, gap_downs, atr=atr_lookup)
 
     # Current bar O/H/L
     last_row = df.iloc[-1]
@@ -815,7 +823,7 @@ def scan_gap_strategies(
 
 
 def scan_fair_value_gaps(ticker: str, df: pd.DataFrame = None, lookback: int = 50,
-                         min_atr_ratio: float = 0.3) -> List[Dict]:
+                         min_atr_ratio: float = 0.75) -> List[Dict]:
     """
     Scan for Fair Value Gaps (FVGs) — 3-candle imbalance zones.
 

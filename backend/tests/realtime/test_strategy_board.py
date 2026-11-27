@@ -154,6 +154,11 @@ def test_a_close_below_a_gap_up_zone_is_no_longer_a_support_test():
     assert [row["gap_type"] for row in check_gap_status(df, [gap], [])] == ["At Support (Unfilled Gap Up)"]
     df.iloc[15, df.columns.get_loc("close")] = 100.0
     assert [row["gap_type"] for row in check_gap_status(df, [gap], [])] == ["At Support (Filled Gap Up)"]
+    # Nov 27 (SMH): with the bars' ATR, a close under the edge by less than 0.1 ATR is not a close through
+    atr = np.full(len(df), 6.0)
+    assert [row["gap_type"] for row in check_gap_status(df, [gap], [], atr=atr)] == ["At Support (Unfilled Gap Up)"]
+    df.iloc[15, df.columns.get_loc("close")] = 99.8
+    assert [row["gap_type"] for row in check_gap_status(df, [gap], [], atr=atr)] == ["At Support (Filled Gap Up)"]
 
 
 def test_gap_class_names_unconfirmed_breaks_and_counter_trend_gaps():
@@ -187,3 +192,13 @@ def test_fibonacci_near_band_scales_with_the_swing():
     near = abs(row["last_close"] - row["signal_level_price"]) <= row["swing_high"] * 0 + min(
         row["signal_level_price"] * 0.015, (row["swing_high"] - row["swing_low"]) * 0.03)
     assert row["signal"].startswith("Near Fib") == near
+
+
+def test_fair_value_gaps_more_than_ten_percent_from_price_are_not_sent():
+    from realtime.strategy_board import _kept
+    zone = {"fvg_low": 100.0, "fvg_high": 104.0, "last_close": 113.0}
+    assert _kept("fvg", zone)                                   # 8% above the zone
+    assert not _kept("fvg", {**zone, "last_close": 116.0})      # 10.3% above
+    assert _kept("fvg", {**zone, "last_close": 102.0})          # inside
+    assert not _kept("fvg", {**zone, "last_close": 88.0})       # 13.6% below
+    assert _kept("gaps", {"last_close": 500.0, "gap_low": 100.0, "gap_high": 104.0})

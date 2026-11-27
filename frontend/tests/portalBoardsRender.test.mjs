@@ -283,17 +283,23 @@ const tickerRows = html => (html.match(/class="at-ticker"/g) ?? []).length
 test('Gap & Imbalance lists opening gaps and fair value gaps as one kind of zone, open and near price first', () => {
   const board = strategies.gaps
   const html = render(StrategyPages.GapImbalancePage, strategyQuery)
-  for (const text of ['Where price is', 'All in play', 'New last session', 'At a zone', 'Inside a zone', 'Spent and far', 'Back to prior close', 'st-zone', 'How Gap &amp; Imbalance is computed',
+  for (const text of ['Where price is', 'All in play', '>All<', '>New<', 'At a zone', 'Inside a zone', 'Spent and far', 'Back to prior close', 'st-zone', 'How Gap &amp; Imbalance is computed',
     'Opening gaps: ', 'Fair value gaps: ', 'not evaluated: ', 'short history (90 of 210 bars)', 'What followed these setups', 'href="/stocks/research?ticker=']) {
     assert.ok(html.includes(text), text)
   }
   assert.ok(!html.includes('snapshot_id') && !html.includes('cohort_id'), 'no release pin in any link')
+  // Min size: the scanners' floor is 0.75 ATR (the fixture predates it, hence size=0 below); 1 and 1.5 ATR raise it for both kinds
+  assert.ok(html.includes('Min size') && html.includes('1.5 ATR'))
+  const big = row => !(row.atr_ratio < 1)
+  assert.equal(tickerRows(render(StrategyPages.GapImbalancePage, strategyQuery, 'all=1&kind=fvg&size=1')), board.scanners.fvg.results.filter(big).length)
+  assert.equal(tickerRows(render(StrategyPages.GapImbalancePage, strategyQuery, 'all=1&kind=gap&size=1')), board.scanners.gaps.results.filter(row => !(row.gap_atr_ratio < 1) || row.range_gap_survived === false && /^(New Gap|Same-Session)/.test(row.gap_type)).length)
+  assert.ok(board.scanners.fvg.results.some(row => !big(row)), 'the fixture has small fair value gaps')
   const open = board.scanners.fvg.results.filter(row => row.status !== 'Mitigated' && row.proximity !== 'Away').length
-  const shown = tickerRows(html)
+  const shown = tickerRows(render(StrategyPages.GapImbalancePage, strategyQuery, 'size=0'))
   assert.ok(shown >= open && shown < board.scanners.fvg.results.length, 'filled and far zones are held back by default')
-  const every = render(StrategyPages.GapImbalancePage, strategyQuery, 'all=1')
+  const every = render(StrategyPages.GapImbalancePage, strategyQuery, 'all=1&size=0')
   assert.equal(tickerRows(every), board.scanners.gaps.results.length + board.scanners.fvg.results.length)
-  assert.equal(tickerRows(render(StrategyPages.GapImbalancePage, strategyQuery, 'all=1&kind=gap')), board.scanners.gaps.results.length)
+  assert.equal(tickerRows(render(StrategyPages.GapImbalancePage, strategyQuery, 'all=1&size=0&kind=gap')), board.scanners.gaps.results.length)
   assert.equal(tickerRows(render(StrategyPages.GapImbalancePage, strategyQuery, 'all=1&q=ZZZZ')), 0)
   for (const page of [html, every]) assert.doesNotMatch(page, /NaN|undefined|Infinity/)
 })
@@ -360,7 +366,7 @@ const setups = [setupRow('JPM', 100.5, {}), setupRow('XOM', 61.25, { quality_sco
   setupRow('AAPL', 233.1, { quality_score: 88, quality_grade: 'A', stoch_k: 81, adx: 35, rsi: 66, rel_volume: 1.6, dist_to_ema21_pct: 0.2, stack_count: 3, weekly_stack: false })]
 const setupBoard = (page, key) => ({ ...strategies[page], scanners: { [key]: { ...strategies[page].scanners[key], results: setups } } })
 const SORTED_PAGES = [
-  { name: 'Gap & Imbalance', page: StrategyPages.GapImbalancePage, queries: strategyQuery, search: 'all=1', closeCell: 4,
+  { name: 'Gap & Imbalance', page: StrategyPages.GapImbalancePage, queries: strategyQuery, search: 'all=1&size=0', closeCell: 4,
     rows: [...strategies.gaps.scanners.gaps.results, ...strategies.gaps.scanners.fvg.results],
     columns: ['ticker', 'zone', 'where', 'state', 'close', 'range', 'width', 'size', 'formed', 'class', 'fill', 'trend', 'spy', 'history'] },
   { name: 'MA Crossover', page: StrategyPages.MaCrossoverPage, queries: strategyQuery, search: 'show=all', closeCell: 8, rows: strategies['ma-crossover'].scanners.ma.results,
@@ -441,14 +447,14 @@ test('a gap that traded back into the prior range the same day is an event under
   const held = { ...base, gap_type: 'At Support (Unfilled Gap Up)', gap_low: 359.57, gap_high: 402.04, gap_date: '2026-05-06', gap_pct: 13.88, gap_direction: 'UP', gap_lifecycle: 'PARTIALLY_FILLED',
     fill_pct: 72.08, gap_age_sessions: 141, opening_gap_pct: 15.26, range_gap_survived: true }
   const today = { ...base, gap_type: 'New Gap Down', gap_low: 382.89, gap_high: 413.27, gap_date: '2026-11-25', gap_pct: 3.31, gap_direction: 'DOWN', gap_lifecycle: 'PARTIALLY_FILLED',
-    fill_pct: 81.9, gap_age_sessions: 0, opening_gap_pct: 7.35, gap_atr_ratio: 0.65, range_gap_survived: false }
+    fill_pct: 81.9, gap_age_sessions: 0, opening_gap_pct: 7.35, gap_atr_ratio: 0.9, range_gap_survived: false }
   const heldToday = { ...today, ticker: 'NVDA', gap_low: 150, gap_high: 156, last_close: 149, range_gap_survived: true }
   const board = { ...strategies.gaps, session: '2026-11-25', context: {}, scanners: { gaps: { ...strategies.gaps.scanners.gaps, results: [held, today, heldToday] }, fvg: { ...strategies.gaps.scanners.fvg, results: [] } } }
   const query = { 'strategy-board': board }
   // the next day (Nov 27): what formed on Nov 25 is a standing zone; the gap that traded back is still not one
   const later = render(StrategyPages.GapImbalancePage, query)
   assert.equal(tickerRows(later), 2, 'the May 6 gap and the gap that held on the last session')
-  assert.ok(later.includes('$156.00 – $150.00') && later.includes('New last session') && !later.includes('$382.89'), 'a gap down is written high to low')
+  assert.ok(later.includes('$156.00 – $150.00') && render(StrategyPages.GapImbalancePage, query, 'group=new').includes('New last session') && !later.includes('$382.89'), 'a gap down is written high to low')
   assert.equal(tickerRows(render(StrategyPages.GapImbalancePage, query, 'group=at')), 2, 'a zone formed on the last session is placed by where price is')
   // on the day itself (Nov 25)
   globalThis.__marketToday = '2026-11-25'

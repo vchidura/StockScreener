@@ -52,6 +52,20 @@ _DROPPED = {
 }
 
 
+# Nov 27 (user): a fair value gap more than 10% from the last close is not sent to the page at all, open or filled.
+# On the Nov 25 close that was most of what "Spent and far" listed. The stored release still holds every row.
+FVG_FAR_PCT = 10.0
+
+
+def _kept(name, row):
+    if name != "fvg":
+        return True
+    close, low, high = row.get("last_close"), row.get("fvg_low"), row.get("fvg_high")
+    if not close or low is None or high is None or low <= close <= high:
+        return True
+    return min(abs(close - low), abs(close - high)) / close * 100 <= FVG_FAR_PCT
+
+
 def _row(name, row):
     dropped = _DROPPED.get(name)
     if not dropped:
@@ -115,7 +129,7 @@ def page_slices(release: dict, interval: str) -> dict:
             key = contract_key(contract, interval)
             scanner = release["scanners"][key]
             scanners[name] = {field: scanner[field] for field in _SCANNER_FIELDS if field in scanner} | {
-                "results": [_row(name, row) for row in scanner["results"]]}
+                "results": [_row(name, row) for row in scanner["results"] if _kept(name, row)]}
             coverage[name] = _coverage(release.get("analysis", {}).get(key, {}))
         pages[page] = {"contract": CONTRACT, "strategy": page, **head, "scanners": scanners, "coverage": coverage,
                        "provider_fetch_performed": False}

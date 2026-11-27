@@ -1,5 +1,13 @@
 /* Strategy pages (Nov 26): the five strategy tables on the frame of All Tickers and Stocks Research. */
-.st-page .ov-command { flex-wrap: wrap; }
+/* Nov 27 (user): the filters stay on one row; they wrap only on a narrow window. */
+.st-page .ov-command { flex-wrap: nowrap; gap: 8px 22px; }
+.st-page .ov-command .ov-segmented { flex-wrap: nowrap; }
+.st-page .ov-command .ov-segmented button { padding-inline: 7px; white-space: nowrap; }
+.st-page .ov-command .ov-control { min-width: 0; }
+.st-page .ov-command .ov-control--select { min-width: 0; flex: 0 1 132px; }
+.st-page .ov-command .ov-control--select select, .st-page .ov-command .sr-pick input { width: 100%; }
+.st-page .ov-command .sr-pick { flex: 0 1 84px; }
+@media (max-width: 1280px) { .st-page .ov-command { flex-wrap: wrap; } }
 .st-check { display: grid; gap: 4px; }
 .st-check input { width: 16px; height: 16px; margin: 7px 0; accent-color: var(--tm-accent); }
 .st-error { display: flex; align-items: center; gap: 8px; }
