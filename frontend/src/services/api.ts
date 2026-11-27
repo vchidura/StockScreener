@@ -2281,6 +2281,12 @@ export const getEquitySecurityProfile = async (
   return response.data
 }
 
+/** The security's name and identity only: the profile read without fundamental reports (about 0.7 KB). */
+export const getSecurityIdentity = async (ticker: string): Promise<EquitySecurityProfileResponse> => {
+  const response = await api.get(`/equity/security/${ticker}`, { params: { report_limit: 0 } })
+  return response.data
+}
+
 // Get Stock Prices from DB
 export const getStockPrices = async (ticker: string, days = 365, refresh = false) => {
   const params: Record<string, number | boolean> = { days }

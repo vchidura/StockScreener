@@ -171,10 +171,17 @@ test('Stocks Research draws one stock and the board from a backend-built read', 
   assert.ok(!html.includes('ov-stamp') && !html.includes('Sample page'))
   assert.match(html, /<input list="sr-tickers"[^>]*value="JPM"/)
   const row = research.board.rows.find(item => item.ticker === 'JPM')
-  assert.ok(html.includes('JPM price · last close') && html.includes(`<strong>$${row.close.toFixed(2)}</strong>`), 'without a quote the last close and its change are shown')
+  assert.ok(html.includes('title="JPM · price last close') && html.includes('<span class="sr-name">JPM</span>') && html.includes(`<strong>$${row.close.toFixed(2)}</strong>`),
+    'without a quote or a name the ticker heads the last close and its change')
   const live = render(StockResearch, { 'stock-research-board': research.board, 'stock-research': research.stock,
+    'security-identity': { ticker: 'JPM', security: { company_name: 'JPMorgan Chase & Co.' }, fundamental_reports: [] },
     'stock-research-quote': { ticker: 'JPM', price: 123.45, previous_close: 120, change: 3.45, change_percent: 2.875, as_of: '2026-11-24T15:35:00+00:00', trade_date: '2026-11-24', source: '5m' } }, 'ticker=JPM')
-  assert.ok(live.includes('JPM price · as of Nov 24, 10:35 AM ET') && live.includes('<strong>$123.45</strong>') && live.includes('+$3.45 (+2.88%)'), 'a stored quote is shown with its time')
+  // Nov 26 (user): the company name above the price; the price time is in the tooltip.
+  assert.ok(live.includes('<span class="sr-name">JPMorgan Chase &amp; Co.</span>') && live.includes('title="JPMorgan Chase &amp; Co. (JPM) · price as of Nov 24, 10:35 AM ET"'), 'the name heads the price, its time is in the tooltip')
+  assert.ok(live.includes('<strong>$123.45</strong>') && live.includes('+$3.45 (+2.88%)'), 'a stored quote is shown')
+  const other = render(StockResearch, { 'stock-research-board': research.board, 'stock-research': research.stock,
+    'security-identity': { ticker: 'MSFT', security: { company_name: 'Microsoft Corp' }, fundamental_reports: [] } }, 'ticker=JPM')
+  assert.ok(!other.includes('Microsoft') && other.includes('<span class="sr-name">JPM</span>'), 'a name read for another ticker is never shown')
   assert.equal((html.match(/<option value="/g) ?? []).length, research.board.rows.length)
   assert.ok((html.match(/<svg/g) ?? []).length >= 20, 'charts and strips are drawn')
   assert.match(html, /XLF · sector/)
@@ -213,6 +220,12 @@ test('All Tickers lists every stock with counted filters, and a filter brings th
   assert.match(html, new RegExp(`>Up<b>${stocks.filter(row => row.change > 0).length}</b>`))
   assert.match(html, /href="\/stocks\/research\?ticker=JPM"/)
   assert.doesNotMatch(html, /NaN|undefined|Infinity/)
+  // Nov 26 (user): shares and the multiple of the usual volume are two columns, each sorting by what it shows.
+  assert.ok(html.includes('>Volume</button>') && html.includes('>Volume vs usual</button>'), 'two volume columns')
+  const jpm = stocks.find(row => row.ticker === 'JPM')
+  assert.ok(html.includes(`>${jpm.relative_volume.toFixed(1)}×</span>`), 'the multiple has its own cell')
+  // The filter panel folds from its top-right corner.
+  assert.match(html, /aria-expanded="true" aria-controls="at-filter-groups"[^>]*>Hide filters/)
 
   const filtered = render(AllTickers, { 'stock-research-board': research.board }, 'chips=rsilow,above200w&view=trend&group=1&kind=all')
   assert.ok(filtered.includes('RSI 14') && filtered.includes('at-fromfilter'), 'the RSI filter adds its column to a view that lacks it')

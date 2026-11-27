@@ -1,7 +1,7 @@
-import { Fragment, Suspense, lazy, useMemo, type ReactNode } from 'react'
+import { Fragment, Suspense, lazy, useMemo, useState, type ReactNode } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
-import { AlertTriangle, Database, ListTree, Settings, Table2 } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronUp, Database, ListTree, Settings, Table2 } from 'lucide-react'
 import { getStockResearchBoard, type StockResearchBoardRow } from '../services/api'
 import { usePublishPageContext } from '../layout/pageContext'
 import { useSessionDate } from '../layout/sessionDate'
@@ -138,7 +138,7 @@ const CHIP_COLUMNS: Record<string, string[]> = {
 
 /** The Columns menu lists every column under the heading it belongs to. */
 const COLUMN_GROUPS: Array<{ label: string; has: (key: string) => boolean }> = [
-  { label: 'Price and range', has: key => ['close', 'change', 'spark', 'relvol', 'range', 'fromhigh', 'fromlow'].includes(key) },
+  { label: 'Price and range', has: key => ['close', 'change', 'spark', 'volume', 'relvol', 'range', 'fromhigh', 'fromlow'].includes(key) },
   { label: 'Trend and averages', has: key => ['trend', 'd20', 'd50', 'd200', 'w50', 'w200', 'slope', 'adx'].includes(key) },
   { label: 'Momentum', has: key => ['r5', 'r20', 'r60', 'rsi', 'macd', 'net'].includes(key) },
   { label: 'Volatility', has: key => ['hv', 'hvrank', 'state', 'atr', 'beta'].includes(key) },
@@ -169,8 +169,17 @@ export default function AllTickers() {
   return <AllTickersBoard />
 }
 
+// Nov 26 (user): the filter panel folds away from its top-right corner; the choice is kept in this browser.
+const FILTERS_FOLDED = 'all-tickers.filters-folded'
+const readFolded = () => { try { return window.localStorage.getItem(FILTERS_FOLDED) === '1' } catch { return false } }
+
 function AllTickersBoard() {
   const [params, setParams] = useSearchParams()
+  const [folded, setFoldedState] = useState(readFolded)
+  const setFolded = (value: boolean) => {
+    setFoldedState(value)
+    try { if (value) window.localStorage.setItem(FILTERS_FOLDED, '1'); else window.localStorage.removeItem(FILTERS_FOLDED) } catch { /* storage off: this visit only */ }
+  }
   // Every change of one control goes through ONE update: react-router hands the function form the parameters of the
   // current render, not an update queued just before, so two calls in a row keep only the second (Nov 26 review).
   const setParamsTo = (changes: Record<string, string>) => setParams(current => {
@@ -239,8 +248,12 @@ function AllTickersBoard() {
   const ret = (sessions: string): Column => ({ key: `r${sessions}`, label: `${sessions}-session return`, live: true, title: `Return over ${sessions} sessions`, value: row => row.returns?.[sessions] ?? null, cell: row => signed(row.returns?.[sessions]) })
   const RANGE: Column = { key: 'range', label: '52-week range', live: true, value: row => row.range_position, cell: row => <RangeBar position={row.range_position} /> }
   const SPARK: Column = { key: 'spark', label: '20-session line', live: true, title: 'Last 20 sessions of closes', value: row => row.returns?.['20'] ?? null, cell: row => <Sparkline values={row.spark ?? []} label={`${row.ticker} last 20 sessions`} /> }
-  const RELVOL: Column = { key: 'relvol', label: 'Volume', title: 'Volume of the last completed session, and against its 20-session average', value: row => row.relative_volume,
-    cell: row => <>{formatCompact(row.volume).replace(/^\+/, '')}<small className={`db-inline${num(row.relative_volume, 0) >= 1.5 ? ' at-hot' : ''}`}>{isNumber(row.relative_volume) ? `${row.relative_volume.toFixed(1)}×` : ''}</small></> }
+  // Nov 26 (user): one "Volume" column showed shares but sorted by the multiple of the average; two columns, each sorting
+  // by the number it shows.
+  const VOLUME: Column = { key: 'volume', label: 'Volume', title: 'Shares traded in the last completed session', value: row => (isNumber(row.volume) ? row.volume : null),
+    cell: row => (isNumber(row.volume) ? formatCompact(row.volume).replace(/^\+/, '') : dash) }
+  const RELVOL: Column = { key: 'relvol', label: 'Volume vs usual', title: 'Volume of the last completed session against its 20-session average; 1.5× or more is marked', value: row => row.relative_volume,
+    cell: row => (isNumber(row.relative_volume) ? <span className={row.relative_volume >= 1.5 ? 'at-hot' : ''}>{row.relative_volume.toFixed(1)}×</span> : dash) }
   const SETUPS: Column = { key: 'setups', label: 'Setups', title: 'Strategies with an active setup: long and short', value: row => row.active_long - row.active_short + (row.active_long + row.active_short) / 100,
     cell: row => (row.active_long + row.active_short === 0 ? dash : <><i className="mb-up">▲{row.active_long}</i> <i className="mb-down">▼{row.active_short}</i>{row.new_today.length > 0 && <small className="db-inline at-hot" title={`New this session: ${row.new_today.join(', ')}`}>new</small>}</>) }
   const strip = (key: string, label: string): Column => ({ key: `lane-${key}`, label, title: `${label}: last ${board.sessions.length} sessions; above the line long, below short; faint = context only`,
@@ -249,7 +262,7 @@ function AllTickersBoard() {
 
   const weekly = (length: string): Column => ({ key: `w${length}`, label: `From ${length}-week`, live: true, title: `Price against its ${length}-week average; empty when fewer than ${length} weekly bars are stored`, value: row => row.weekly?.[length] ?? null, cell: row => signed(row.weekly?.[length]) })
   const columns: Record<View, Column[]> = {
-    overview: [LAST, CHANGE, SPARK, RELVOL, TREND, NET, against('SPY', '20', true), RANGE, SETUPS],
+    overview: [LAST, CHANGE, SPARK, VOLUME, RELVOL, TREND, NET, against('SPY', '20', true), RANGE, SETUPS],
     trend: [LAST, CHANGE, TREND, distance('20'), distance('50'), distance('200'), weekly('50'), weekly('200'),
       { key: 'slope', label: '50-day slope', title: 'Change of the 50-day average over 20 sessions', value: row => row.slope50, cell: row => signed(row.slope50) },
       { key: 'adx', label: 'ADX', title: 'Trend strength: below 20 there is no trend to speak of', value: row => row.adx, cell: row => (isNumber(row.adx) ? <span className={row.adx < 20 ? 'mb-faint' : ''}>{row.adx.toFixed(0)}</span> : dash) }, RANGE],
@@ -262,7 +275,7 @@ function AllTickersBoard() {
       { key: 'hvrank', label: 'Rank in the year', title: 'Share of the stock’s stored sessions with lower volatility', value: row => row.hv_percentile, cell: row => formatShare(row.hv_percentile) },
       { key: 'state', label: 'State', left: true, title: 'Compressed = band width in the lowest fifth of the year; expanded = the highest fifth', value: row => row.band_rank, cell: row => row.volatility_state ?? dash },
       { key: 'atr', label: 'Typical day', title: 'Average daily range (ATR 14) as a share of price', value: row => row.atr_pct, cell: row => (isNumber(row.atr_pct) ? `±${formatShare(row.atr_pct, 1)}` : dash) },
-      { key: 'beta', label: 'Beta to SPY', value: row => row.beta, cell: row => row.beta?.toFixed(2) ?? dash }, RELVOL, RANGE],
+      { key: 'beta', label: 'Beta to SPY', value: row => row.beta, cell: row => row.beta?.toFixed(2) ?? dash }, VOLUME, RELVOL, RANGE],
     strength: [LAST, CHANGE, against('SPY', '20', true), against('QQQ', '20'), against('sector', '20'), against('SPY', '5'), against('SPY', '60'),
       { key: 'rank', label: '60-session rank', live: true, title: 'Share of tracked stocks it outperformed over 60 sessions', value: row => row.rank_60, cell: row => (row.kind === 'ETF' ? dash : formatShare(row.rank_60)) },
       { key: 'beta', label: 'Beta to SPY', value: row => row.beta, cell: row => row.beta?.toFixed(2) ?? dash }],
@@ -342,7 +355,18 @@ function AllTickersBoard() {
         </div>
       </section>
 
-      <section className="at-chips" aria-label="Filters: every selected filter must hold. The number is how many would be listed with it on.">
+      <section className={`at-chips${folded ? ' is-folded' : ''}`} aria-label="Filters: every selected filter must hold. The number is how many would be listed with it on.">
+        <button type="button" className="ov-link at-chips__toggle" aria-expanded={!folded} aria-controls="at-filter-groups" onClick={() => setFolded(!folded)}
+          title={folded ? 'Show the filters' : 'Fold the filters away; filters that are on stay on'}>
+          {folded ? <>Show filters<ChevronDown size={14} aria-hidden="true" /></> : <>Hide filters<ChevronUp size={14} aria-hidden="true" /></>}</button>
+        {folded ? (
+          <div className="at-chips__group at-chips__folded" id="at-filter-groups"><em>Filters</em>
+            {active.size === 0 ? <span>None on · {pool.length} {noun} listed</span>
+              : [...active].map(key => { const chip = CHIPS.find(item => item.key === key)!; return <button key={key} type="button" className="is-on" title={`${chip.title}. Select to switch it off.`} aria-pressed onClick={() => toggle(key)}>{chip.label} ×</button> })}
+            {idea && <span>{idea.label}</span>}
+            {(active.size > 0 || sector || search) && <button type="button" className="ov-link" onClick={() => setParams(current => { const next = new URLSearchParams(current); ['chips', 'sector', 'q'].forEach(name => next.delete(name)); return next }, { replace: true })}>Clear filters</button>}
+          </div>
+        ) : <div className="at-chips__body" id="at-filter-groups">
         {chipGroups.map(group => (
           <div key={group} className="at-chips__group"><em>{group}</em>
             {CHIPS.filter(chip => chip.group === group).map(chip => {
@@ -355,6 +379,7 @@ function AllTickersBoard() {
           {(active.size > 0 || sector || search) && <button type="button" className="ov-link" onClick={() => setParams(current => { const next = new URLSearchParams(current); ['chips', 'sector', 'q'].forEach(name => next.delete(name)); return next }, { replace: true })}>Clear filters</button>}
           {idea && <span>{idea.label}: {idea.title.toLowerCase()}.</span>}
         </div>
+        </div>}
       </section>
 
       <Section icon={<Table2 size={17} />} title={`${sorted.length} of ${pool.length} ${noun} · ${VIEWS.find(item => item.value === view)?.label}`}

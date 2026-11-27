@@ -68,3 +68,12 @@ tr:hover .at-research, .at-research:focus-visible { opacity: 1; }
 .at-table .sr-strip { margin-left: auto; }
 .at-group th { position: static !important; padding: 7px 9px; color: var(--tm-ink); background: var(--tm-surface-sunken) !important; font-size: 11px; font-weight: 800; text-align: left; text-transform: none; }
 .at-group th small { color: var(--tm-muted); font-size: 10px; font-weight: 600; }
+
+/* Nov 26 (user): the filter panel folds from its top-right corner. Folded, one line lists the filters that are on
+   (select one to switch it off), so a folded panel never hides why rows are missing. */
+.at-chips { position: relative; }
+.at-chips__body { display: grid; gap: 6px; }
+.at-chips__body > .at-chips__group:first-child { padding-right: 96px; }
+.at-chips__toggle { position: absolute; top: 8px; right: 11px; display: inline-flex; align-items: center; gap: 3px; font-size: 10px; font-weight: 700; }
+.at-chips__folded { padding-right: 96px; }
+.at-chips__folded > span { color: var(--tm-muted); font-size: 10px; }

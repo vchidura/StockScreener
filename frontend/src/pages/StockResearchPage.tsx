@@ -3,7 +3,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Activity, AlertTriangle, CalendarRange, Compass, Database, Gauge, Info, Layers, LineChart, ListOrdered, Radio, Ruler, Scale, Target } from 'lucide-react'
 import {
-  getLatestQuote, getStockResearch, getStockResearchBoard,
+  getLatestQuote, getSecurityIdentity, getStockResearch, getStockResearchBoard,
   type StockResearchBoardRow, type StockResearchCell, type StockResearchResponse, type StockResearchStats, type StockResearchStrategy,
 } from '../services/api'
 import { usePublishPageContext } from '../layout/pageContext'
@@ -240,6 +240,9 @@ export default function StockResearchPage() {
   // The price beside the picker: the portal's latest stored quote (today's price during a session); the last completed
   // close of the research read stands in when no quote can be read.
   const quote = useQuery({ queryKey: ['stock-research-quote', ticker], queryFn: () => getLatestQuote(ticker), enabled: Boolean(ticker), staleTime: 60_000, refetchInterval: 60_000, retry: false })
+  // Nov 26 (user): the company name above the price; the price time moves to the tooltip.
+  const identity = useQuery({ queryKey: ['security-identity', ticker], queryFn: () => getSecurityIdentity(ticker), enabled: Boolean(ticker), staleTime: 60 * 60_000, retry: false })
+  const companyName = identity.data?.ticker?.toUpperCase() === ticker ? identity.data.security?.company_name ?? null : null
   const range = RANGES.find(item => item.value === params.get('range'))?.value ?? '126'
 
   usePublishPageContext({
@@ -319,8 +322,8 @@ export default function StockResearchPage() {
           const when = live ? `${live.source === 'daily' ? 'close' : 'as of'} ${new Date(live.as_of).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', ...(live.source === 'daily' ? {} : { hour: 'numeric', minute: '2-digit' }) })}${live.source === 'daily' ? '' : ' ET'}`
             : own.live ? `today so far, ${formatSession(own.session)}` : `last close ${formatSession(own.session)}`
           return (
-            <div className="ov-control sr-quote" aria-label={`${ticker} price`}>
-              <span>{ticker} price · {when}</span>
+            <div className="ov-control sr-quote" aria-label={`${companyName ?? ticker} price, ${when}`} title={`${companyName ? `${companyName} (${ticker})` : ticker} · price ${when}`}>
+              <span className="sr-name">{companyName ?? ticker}</span>
               <div><strong>{formatPrice(price)}</strong>
                 <b className={polarity(change)}>{isNumber(amount) ? `${amount >= 0 ? '+' : '−'}${formatPrice(Math.abs(amount))}` : ''} ({formatPercent(change)})</b></div>
             </div>
