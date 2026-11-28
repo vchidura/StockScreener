@@ -135,6 +135,70 @@ Only after the INV-2 fix (the full winner tuple in the upsert) is live.
 3. Read the head back: it must name the new revision; if not, the correction lost on the tuple and nothing else changed.
 4. Republish affected pages by the next window; record the correction in the evidence file.
 
+## 8b. Republish a session close (partial close publication)
+
+Tool: `backend/scripts/republish_realtime_v2_session_close.py` (Nov 28 2026; first used on live for the Nov 27 close,
+release 90dc461a). Tests: `tests/realtime/test_republish_session_close_maint.py`.
+
+**When.** A close window ended COMPLETE but published only part of the cohort. Signs:
+- the completing attempt's report has `ticker_workspaces_unavailable`;
+- the Market Board shows fewer instruments or no SPY / QQQ / IWM;
+- `/api/tickers/workspace-publication` and `/api/chart-patterns/scan` answer 503 "Ticker Workspace summary is behind
+  current ticker publications";
+- the saved close in the date pickers lists fewer names.
+
+Nov 27: the early close ran before the week's 1wk rollover rows existed, giving 17 of 147.
+
+**Not when.**
+- **The close window is not COMPLETE.** The scheduler's completed-session recovery (R77) retries it; the tool refuses.
+- **Its inputs are still missing.** Choose `--known-by` after they exist: the rollover rows' `created_at`, or for a
+  daily-bar gap the repaired bar.
+- **Never re-run the window itself with a suffix.** Same rank means PORTAL_PUBLISH refuses it, and the failed attempt's
+  duplicate INPUT_READY / PORTAL_READY receipts stop the next PRE_OPEN daily products (P0-3, Nov 28).
+
+**What it does.** It recomputes the close at `--known-by`, one source generation above the cohort's current release,
+then publishes the workspaces, summary and Pattern Watch:
+- on the current release's receipt (the daily products' way);
+- plus the session-close release.
+
+No window, stage, plan or receipt row is written. The old snapshots stay in history, the newer release wins every read,
+and running it twice just stacks a higher generation.
+
+**There is no undo.** Rehearse on a copy first when the case differs from Nov 27.
+
+**Steps.** Outside protected hours (weekdays 14:00-21:10 UTC); the tool refuses them unless `--allow-protected-hours`.
+Never during a window.
+1. **Verify (read-only), and save the output.** It shows the current release, the receipts at the cutoff by kind, the
+   recovery cursor (must be COMPLETE) and the saved session-close summaries / Pattern Watch with member counts.
+2. **Dry run (read-only at the server).** The result must be `DRY_RUN_COMPLETE` with workspaces == members and 0
+   unavailable. It takes about 2.5 min and 5.2 GB for 147 members, so cap the container at 7 GB.
+3. **Execute.** `PUBLISHED` with `pointer_swapped: true`; any `warning` field means control rows changed during the run.
+4. **Verify again.**
+   - the pointer is the new release;
+   - the receipts at the cutoff are unchanged;
+   - a session-close summary / Pattern Watch exists at the new generation with every member.
+5. **Portal checks** (on the VM, 127.0.0.1:8002):
+   - `/api/tickers/workspace-publication` 200 with every member;
+   - `/api/chart-patterns/scan?interval=1d` 200 with `unavailable_tickers` empty;
+   - `/api/stocks/market-board` with `fallback_members` 0;
+   - `/api/tickers/sessions?cohort_id=...` names the new summary for the session.
+
+Run it on the VM as a one-off container of the live image, with the Equity scheduler's environment (no secrets in the
+file: `docker --context azure exec stock-screener-realtime-v2-advanced-scheduler env | grep -v -i -E
+"DSN|PASSWORD|SECRET|TOKEN|_KEY=|^HOSTNAME=|^HOME=|^PATH=" > scheduler.env`) and the scheduler's DSN secret. Own container
+name; nothing else on the host changes:
+
+    docker --context azure run --rm --name maint-republish --cpus 4 --memory 7g \
+      --network alpha-research-realtime-v2-application --env-file <scheduler env file> \
+      --mount type=bind,source=/data/runtime/docker-secrets/realtime_v2_app_dsn,target=/run/secrets/app_dsn,readonly \
+      --entrypoint python <live image id> -B scripts/republish_realtime_v2_session_close.py \
+      --cohort-id <cohort> --session-date <YYYY-MM-DD> --cutoff <cutoff ISO, UTC> --known-by <ISO, UTC> \
+      --dsn-file /run/secrets/app_dsn --confirm-database-name stocks_realtime_v2 [--verify | --execute]
+
+On an image older than the tool, mount the script at `/app/scripts/` read-only. Rehearsal on a copy: the same command on
+the local copy's network with that copy's app DSN file (`dbname=test_realtime_v2_*`; no confirmation needed). Make the
+copy with `CREATE DATABASE ... TEMPLATE`, never on the live Postgres.
+
 ## 9. Incidents
 
 **Docker Desktop wedge (Nov 9 23:57).** Signs: worker leases stop renewing while containers show Up; `docker` commands
