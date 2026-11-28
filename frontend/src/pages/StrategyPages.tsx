@@ -38,6 +38,11 @@ const price = (value: number | null | undefined) => (isNumber(value) ? formatPri
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
 const side = (long: boolean, text: string) => <span className={`st-side ${long ? 'st-side--long' : 'st-side--short'}`}>{text}</span>
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value))
+/** P1-2 (Nov 28): the API's answer when the cohort has no 1h strategy release at all (realtime/strategy_board.py
+    StrategyBoardReader.read; services/api.ts storedReadError keeps its status). Nov 27: every hourly read got it all
+    session, as no live job publishes 1h releases. Any other failure (timeout, 5xx, another 503) does not mean "none". */
+const hourlyReleaseMissing = (error: unknown) => (error as { status?: number } | null)?.status === 503
+  && /^No retained 1h strategy release\b/.test((error as Error | null)?.message ?? '')
 
 function TickerCell({ ticker, context }: { ticker: string; context?: StrategyBoardContext }) {
   return (
@@ -152,6 +157,14 @@ function StrategyPage<Scanners extends Record<string, StrategyBoardScanner<{ tic
     queryKey: ['strategy-board', spec.page, interval], queryFn: () => getStrategyBoard<Scanners>(spec.page, interval),
     placeholderData: keepPreviousData, refetchInterval: 60_000, retry: false,
   })
+  /* P1-2 (Nov 28): the Hourly button follows the data. While the API has no 1h release for the cohort (Nov 27: no live
+     job publishes one) it is disabled with a note; once a release exists the same read succeeds and the button turns on
+     by itself. The check shares the hourly board's cache entry, so choosing Hourly then needs no second read. */
+  const hourly = useQuery({
+    queryKey: ['strategy-board', spec.page, '1h'], queryFn: () => getStrategyBoard<Scanners>(spec.page, '1h'),
+    enabled: interval === '1d', staleTime: 300_000, refetchInterval: interval === '1d' ? 300_000 : false, retry: false,
+  })
+  const hourlyUnpublished = interval === '1d' && hourlyReleaseMissing(hourly.error)
   const board = query.data && query.data.interval === interval ? query.data : undefined
   const sectors = useMemo(() => [...new Set(Object.values(board?.context ?? {}).map(item => item.sector).filter((name): name is string => !!name))].sort(), [board])
   usePublishPageContext({
@@ -177,6 +190,7 @@ function StrategyPage<Scanners extends Record<string, StrategyBoardScanner<{ tic
               {coverage.map(item => ` · ${item.label}: ${item.evaluated ?? '—'} evaluated`).join('')}
               {skipped.length > 0 && ` · not evaluated: ${skipped.slice(0, 6).map(member => `${member.ticker} (${reason(member)})`).join(', ')}${skipped.length > 6 ? ` and ${skipped.length - 6} more` : ''}`}
               {board.status && board.status !== 'READY' ? ` · publication ${board.status.toLowerCase()}` : ''}
+              {hourlyUnpublished ? ' · no hourly evaluation is published yet' : ''}
               {pinned && board.session && pinned !== board.session ? ` · showing the latest evaluation, not ${formatSession(pinned)}: past sessions are on Stocks Research` : ''}
             </p>
           </> : <p>{query.isError ? (query.error as Error).message : `Loading the ${interval === '1h' ? 'hourly' : 'daily'} ${spec.title} evaluation…`}</p>}
@@ -185,7 +199,9 @@ function StrategyPage<Scanners extends Record<string, StrategyBoardScanner<{ tic
 
       <section className="ov-command" aria-label={`${spec.title} controls`}>
         <Segmented label="Bars" value={interval} onChange={value => set({ interval: value === '1h' ? '1h' : '', sort: '', dir: '' })}
-          options={[{ value: '1d', label: 'Daily' }, { value: '1h', label: 'Hourly', title: 'The hourly evaluation, when one is published. It carries no stored history.' }]} />
+          options={[{ value: '1d', label: 'Daily' }, hourlyUnpublished
+            ? { value: '1h', label: 'Hourly', disabled: true, title: 'No hourly evaluation is published yet. This turns on by itself once one is.' }
+            : { value: '1h', label: 'Hourly', title: 'The hourly evaluation, when one is published. It carries no stored history.' }]} />
         {frame && spec.controls(frame)}
         <label className="ov-control ov-control--select"><span>Sector</span>
           <select aria-label="Sector" value={params.get('sector') ?? ''} onChange={event => set({ sector: event.target.value })}><option value="">All sectors</option>{sectors.map(name => <option key={name} value={name}>{sectorName(name)}</option>)}</select></label>

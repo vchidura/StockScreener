@@ -197,3 +197,33 @@ def test_a_previous_sessions_open_stream_waits_for_the_next_registration():
     silent = [("OPTIONS", "x-0000", "LIVE", NOW - timedelta(minutes=10), NOW - timedelta(minutes=10))]
     (finding,) = self_heal.check_streams(_Cursor({"FROM rt.stream_sessions": silent}), NOW)
     assert finding.severity == "ERROR" and finding.action == "NONE"
+
+
+def test_a_failed_window_is_reported_once_across_passes_with_the_callers_set():
+    """P2-5 (fix session Nov 28): WINDOW_FAILED lists every failed window of the session on each pass; Nov 27's journal
+    counted 50 records for 5 failed windows. With the caller's set each window is reported by the first pass only, a
+    window that fails later is still reported, and other kinds are untouched. Without the set: every pass, as before."""
+    def failed(*keys):
+        return {"WHERE w.window_key LIKE %s OR": [(key, NOW, "FAILED", "EQUITY_INPUT_GATE:{ADVANCED_INPUT_NOT_READY}")
+                                                   for key in keys]}
+
+    def kinds(records):
+        return [row["context"]["window"] for row in records if row["kind"] == "WINDOW_FAILED"]
+
+    emit = lambda **kw: kw  # noqa: E731
+    reported: set = set()
+    first = self_heal.run_self_heal_pass(_Cursor(_answers(**failed("advanced-20261127T151500Z"))), now=NOW, emit=emit,
+                                         reported_failed_windows=reported)
+    assert kinds(first) == ["advanced-20261127T151500Z"] and reported == {"advanced-20261127T151500Z"}
+    second = self_heal.run_self_heal_pass(_Cursor(_answers(**failed("advanced-20261127T151500Z"))), now=NOW, emit=emit,
+                                          reported_failed_windows=reported)
+    assert kinds(second) == []
+    assert {row["kind"] for row in second} == {row["kind"] for row in first} - {"WINDOW_FAILED"}
+    third = self_heal.run_self_heal_pass(
+        _Cursor(_answers(**failed("advanced-20261127T151500Z", "advanced-20261127T153500Z"))), now=NOW, emit=emit,
+        reported_failed_windows=reported)
+    assert kinds(third) == ["advanced-20261127T153500Z"]
+    for _ in range(2):  # no set (--once, the host collector's run): every failed window on every pass
+        again = self_heal.run_self_heal_pass(
+            _Cursor(_answers(**failed("advanced-20261127T151500Z", "advanced-20261127T153500Z"))), now=NOW, emit=emit)
+        assert kinds(again) == ["advanced-20261127T151500Z", "advanced-20261127T153500Z"]

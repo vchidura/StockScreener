@@ -59,6 +59,7 @@ from realtime.advanced_scheduler import (  # noqa: E402
     discover_advanced_window_recovery_cursor,
 )
 from realtime.daily_products import window_builds_dashboard  # noqa: E402
+from realtime import window_memory  # noqa: E402
 from realtime.runner_environment import RunnerEnvironment  # noqa: E402
 from realtime.screening_delta_loader import ScreeningInputLoader  # noqa: E402
 from realtime.ticker_projection import TickerProjectionState  # noqa: E402
@@ -521,7 +522,11 @@ class _WarmProjection:
     from scratch (Nov 5, 9 tickers: about 33 s cold against 3.6 s warm, identical output). A window gets the
     warm pair only when its cutoff is newer than the last one this pair served, for the same cohort; a retry or
     recovery of an older or equal cutoff gets a fresh pair and leaves the warm one alone, as rehydration does.
-    A window that does not complete, or raises, drops the warm pair, so the next window starts cold."""
+    A window that does not complete, or raises, drops the warm pair, so the next window starts cold.
+
+    P0-5 (Nov 28, `realtime/window_memory.py`): REALTIME_V2_WARM_PAIR_KEEP=ON keeps the pair of a failed warm window
+    that never touched it (`untouched`: no bar load, no projection cycle - Nov 27 E:15:15 / 15:35 / 17:05 failed at
+    the input gate); RECORD records it and drops as before; unset / OFF drops as before."""
 
     def __init__(self):
         self.cohort_id = None
@@ -534,12 +539,19 @@ class _WarmProjection:
             return self.state, self.loader, True
         return TickerProjectionState(), ScreeningInputLoader(), False
 
-    def settle(self, cohort_id, cutoff, state, loader, *, warm, complete):
+    def settle(self, cohort_id, cutoff, state, loader, *, warm, complete, untouched=False):
         if warm:
             if complete:
                 self.cutoff = cutoff
             else:
-                self.drop()
+                mode = (window_memory.switch_mode(window_memory.WARM_PAIR_KEEP_SWITCH) if untouched
+                        else window_memory.OFF)
+                if mode != window_memory.OFF:
+                    window_memory.record_warm_pair_kept(
+                        mode, cohort_id=cohort_id, cutoff=cutoff, kept_cutoff=self.cutoff,
+                    )
+                if mode != window_memory.ON:
+                    self.drop()
             return
         # A fresh pair becomes the warm one only when it is now the newest for its cohort (first window after a
         # start, or a new cohort); an older or equal cutoff (retry, recovery) leaves the warm pair as it was.
@@ -578,19 +590,34 @@ def dashboard_due(cutoff, *, warm: bool) -> bool:
 def main(argv=None) -> int:
     args = parse_args(argv)
     ticker_state, screening_loader, warm = _WARM.take(args.cohort_id, args.cutoff)
-    complete = False
+    held = _WARM.state
+    token = window_memory.PairToken(ticker_state, screening_loader)
+    complete = returned = False
     try:
         code = _main(
             args, ticker_state=ticker_state, screening_loader=screening_loader,
             dashboard_due=dashboard_due(args.cutoff, warm=warm),
         )
         complete = code == 0
+        returned = True
         return code
     finally:
+        untouched = token.untouched(ticker_state, screening_loader)
         _WARM.settle(
             args.cohort_id, args.cutoff, ticker_state, screening_loader,
-            warm=warm, complete=complete,
+            warm=warm, complete=complete, untouched=warm and untouched,
         )
+        # P0-5 (REALTIME_V2_HEAP_RECLAIM): a pair released by this window (dropped warm, discarded fresh after use, or
+        # the held one replaced) holds frozen objects the cyclic collector no longer visits.
+        kept = _WARM.state
+        reason = None
+        if ticker_state is not kept and (warm or not untouched):
+            reason = "WARM_PAIR_DROPPED" if warm else "FRESH_PAIR_DISCARDED"
+        elif held is not None and held is not kept and held is not ticker_state:
+            reason = "HELD_PAIR_REPLACED"
+        del ticker_state, screening_loader, held, kept, token
+        if reason is not None and returned:
+            window_memory.reclaim_released_pair(cohort_id=args.cohort_id, cutoff=args.cutoff, reason=reason)
 
 
 def _main(args, *, ticker_state, screening_loader, dashboard_due=True) -> int:

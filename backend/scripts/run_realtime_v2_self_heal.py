@@ -32,7 +32,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from realtime.self_heal import configured_mode, run_self_heal_pass  # noqa: E402
+from realtime.self_heal import configured_mode, run_self_heal_pass, session_date_at  # noqa: E402
 from realtime.window_sweep import (  # noqa: E402
     DEFAULT_LIMIT as WINDOW_SWEEP_LIMIT,
     WindowSweepMode,
@@ -69,7 +69,9 @@ def _connect(dsn: str, *, read_only: bool):
     return connection
 
 
-def one_pass(dsn: str) -> dict:
+def one_pass(dsn: str, reported_failed_windows: set | None = None) -> dict:
+    """One read-only pass. `reported_failed_windows`: the long-lived loop's set of failed windows already reported
+    (P2-5, Nov 28: a failed window is reported once, not on every pass); None (`--once`) reports every one."""
     mode, actions = configured_mode()
     now = datetime.now(timezone.utc)
     reader = _connect(dsn, read_only=True)
@@ -91,6 +93,7 @@ def one_pass(dsn: str) -> dict:
         records = run_self_heal_pass(
             cursor, now=now, mode=mode, actions=actions,
             write_transaction=write_transaction if mode == "ACT" and actions else None,
+            reported_failed_windows=reported_failed_windows,
         )
         reader.rollback()
     finally:
@@ -159,9 +162,13 @@ def main(argv=None) -> int:
         one_pass(dsn)
         return 0
     stop = threading.Event()
+    reported = {"session": None, "windows": set()}  # P2-5: each failed window once per session
     while not stop.is_set():
         try:
-            one_pass(dsn)
+            session = session_date_at(datetime.now(timezone.utc))
+            if reported["session"] != session:
+                reported.update(session=session, windows=set())
+            one_pass(dsn, reported_failed_windows=reported["windows"])
         except Exception as error:  # noqa: BLE001 - the loop reports and goes on
             print(json.dumps({"contract": "realtime-self-heal-pass-v1", "error": f"{type(error).__name__}: {error}"}),
                   flush=True)

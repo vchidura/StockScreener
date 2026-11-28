@@ -563,7 +563,25 @@ export interface MaterializationStatus {
   ticker_count?: number
   serving_latest_available?: boolean
   retained_setup_generated_at?: string | null
+  /** Ticker pages: timeframes whose setup is withheld by design, with the backend reason (see `setupReasonNote`). */
+  interval_notes?: Record<string, string>
 }
+
+/* P1-2 (Nov 28 fix session): setup reasons the backend gives by design, not because data is late
+   (realtime/ticker_projection.py). The Nov 27 live portal showed "STALE DATA ... Behind within the current session" on
+   SNDK / APH / MNST / CRWV / GEV for these although every published timeframe was current. They are a note on the
+   timeframe; any other reason (for example RETAINED_INTERVAL_UNAVAILABLE: no retained bars at all) still marks the
+   ticker UNAVAILABLE. No switch: the frontend image is the unit (undo = the previous frontend image). */
+const SETUP_REASON_NOTES: Readonly<Record<string, string>> = {
+  // TP6 / G95: a split inside the raw intraday window mixes price scales, so the hourly and 30-minute setups are withheld.
+  RAW_SPLIT_WINDOW_REVIEW: 'Withheld by design: a stock split falls inside this timeframe’s intraday history, so its bars are on two price scales. The daily, weekly and monthly reads are split-adjusted.',
+  // Fewer than the 50 bars a setup needs (a recent listing or spin-off at the monthly timeframe).
+  SETUP_HISTORY_SHORT: 'Not computed by design: this timeframe has fewer than the 50 bars of history a setup needs.',
+}
+
+/** The plain-language note for a by-design setup reason, or null when the reason means missing or late data. */
+export const setupReasonNote = (reason: string | null | undefined): string | null =>
+  reason && Object.prototype.hasOwnProperty.call(SETUP_REASON_NOTES, reason) ? SETUP_REASON_NOTES[reason] : null
 
 export const fetchScreeningMaterializationStatus = async (): Promise<MaterializationStatus> => {
   const response = await api.get('/stocks/screening/status', {
@@ -675,10 +693,14 @@ export const fetchMaterializationStatus = async (snapshotId?: string, ticker?: s
       return severity[state] > severity[worst] ? state : worst
     }, 'READY')
     const stale = metrics.filter(([, metric]) => metric.status !== 'READY')
-    const unavailableIntervals = Object.keys(setup.errors ?? {})
+    // P1-2 (Nov 28): a timeframe withheld by design is a note on that timeframe, not staleness or unavailability.
+    const reasons = Object.entries(setup.errors ?? {})
+    const unavailableIntervals = reasons.filter(([, reason]) => setupReasonNote(reason) === null).map(([interval]) => interval)
+    const notes = reasons.filter(([, reason]) => setupReasonNote(reason) !== null)
     const oldest = stale.map(([, metric]) => metric.market_time).filter((value): value is string => !!value)
       .sort((left, right) => Date.parse(left) - Date.parse(right))[0]
     return {
+      ...(notes.length ? { interval_notes: Object.fromEntries(notes) } : {}),
       status: unavailableIntervals.length ? 'UNAVAILABLE' : status,
       checked_at: publication.read_at, source: 'TICKER_WORKSPACE_V1', ticker_count: 1,
       max_serveable_stale_sessions: Math.max(...metrics.map(([, metric]) => metric.max_serveable_stale_sessions ?? 0)),

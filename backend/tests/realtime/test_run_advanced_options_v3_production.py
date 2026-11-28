@@ -113,44 +113,11 @@ def test_prepare_waiting_cli_dispatches_receipt_free_command(
     assert json.loads(capsys.readouterr().out) == expected
 
 
-def test_activate_session_cli_dispatches_postgres_state(
-    monkeypatch,
-    tmp_path,
-    capsys,
-):
-    expected = {"status": "ACTIVATED"}
-    calls = _capture(monkeypatch, "_activate_session", expected)
-    paths = [
-        tmp_path / name
-        for name in (
-            "package.json",
-            "authority.json",
-            "acquisition.json",
-            "selection.json",
-        )
-    ]
-    for path in paths:
-        path.write_text("{}", encoding="utf-8")
-
-    assert cli.main([
-        "activate-session",
-        *_database_args(),
-        "--package-source",
-        str(paths[0]),
-        "--pre-session-authority",
-        str(paths[1]),
-        "--acquisition-binding",
-        str(paths[2]),
-        "--sealed-selection",
-        str(paths[3]),
-        "--maximum-contracts-per-logical-shard",
-        "100",
-        "--execute",
-    ]) == 0
-
-    assert len(calls) == 1
-    assert calls[0][0].command == "activate-session"
-    assert json.loads(capsys.readouterr().out) == expected
+def test_activate_session_is_retired(tmp_path):
+    # G102 C9 (Nov 28): the manual activation path is gone; the Options lifecycle service activates every session.
+    assert not hasattr(cli, "_activate_session")
+    with pytest.raises(SystemExit):
+        cli.parse_args(["activate-session", *_database_args(), "--execute"])
 
 
 def test_preopen_package_builder_contains_no_equity_receipt(

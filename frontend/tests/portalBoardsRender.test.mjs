@@ -90,6 +90,18 @@ test('Market Conditions draws every panel from a backend-built board', () => {
   assert.doesNotMatch(html, /NaN|undefined|Infinity/)
 })
 
+test('tide bars stay inside the plot and stay narrow early in the session (Nov 27 live)', () => {
+  // Nov 27: the first bar was centred on the plot's left edge (over the axis labels, out of the Options card) and three to
+  // six early-session bars were each a sixth of the plot wide. Measured width 960 -> plot from x=48 to x=868.
+  const html = render(MarketConditions, { 'market-board': board, 'market-board-intraday': key => bars(key[1] === 'SPY' ? 100 : 50), 'options-tide': key => tide(key[1]) })
+  const rects = [...html.matchAll(/<rect class="mb-bar[^"]*" x="([-\d.]+)" width="([\d.]+)"/g)].map(match => [Number(match[1]), Number(match[2])])
+  assert.ok(rects.length >= 6, `bars drawn: ${rects.length}`)
+  for (const [x, width] of rects) {
+    assert.ok(x >= 48 && x + width <= 868, `bar inside the plot: x=${x} width=${width}`)
+    assert.ok(width <= 24, `bar width capped: ${width}`)
+  }
+})
+
 test('Market Conditions holds up without intraday bars or option prints, and with a stock in focus', () => {
   const html = render(MarketConditions, { 'market-board': board, 'options-tide': new Error('Advanced Options stored reads are disabled') }, 'focus=JPM&bench=QQQ&range=21')
   assert.ok(html.includes('No 5-minute bars are stored for JPM yet.'))
@@ -339,6 +351,32 @@ test('Fibonacci opens on tickers at a level and draws where price is in the swin
   assert.equal(tickerRows(render(StrategyPages.FibonacciPage, strategyQuery)), rows.filter(row => row.signal.startsWith('Near')).length)
   for (const text of ['st-fib', '% retraced', 'Nearest level', 'Next support', 'Developing move', 'Swing failing', 'How Fibonacci is computed']) assert.ok(all.includes(text), text)
   assert.doesNotMatch(all, /NaN|undefined|Infinity/)
+})
+
+test('P1-2 (Nov 28): the Hourly button is off with a note while no 1h release exists, and turns on once one does', () => {
+  // The API's answer all of Nov 27 (no live job publishes 1h releases), as services/api.ts storedReadError hands it on.
+  const unpublished = Object.assign(new Error('No retained 1h strategy release for this cohort'), { status: 503 })
+  const hourlyButton = html => /<button[^>]*>Hourly<\/button>/.exec(html)?.[0]
+  for (const page of [StrategyPages.GapImbalancePage, StrategyPages.MaCrossoverPage, StrategyPages.MomentumPullbackPage, StrategyPages.BearishBouncePage, StrategyPages.FibonacciPage]) {
+    const html = render(page, { 'strategy-board': key => (key[2] === '1h' ? unpublished : strategies[key[1]]) })
+    assert.equal(hourlyButton(html), '<button type="button" class="" aria-pressed="false" disabled="" title="No hourly evaluation is published yet. This turns on by itself once one is.">Hourly</button>')
+    assert.ok(html.includes(' · no hourly evaluation is published yet'))
+    assert.ok(html.includes('class="active" aria-pressed="true"'), 'the daily evaluation stays on screen')
+  }
+  // Once a producer publishes, the same read succeeds and the button is on, with no note.
+  const published = render(StrategyPages.FibonacciPage, { 'strategy-board': key => ({ ...strategies[key[1]], interval: key[2] }) })
+  assert.equal(hourlyButton(published), '<button type="button" class="" aria-pressed="false" title="The hourly evaluation, when one is published. It carries no stored history.">Hourly</button>')
+  assert.ok(!published.includes('no hourly evaluation is published yet'))
+  // Any other failure is not taken as "no release": the button stays on.
+  for (const failure of [Object.assign(new Error('Request failed with status code 500'), { status: 500 }), new Error('timeout of 120000ms exceeded'),
+    Object.assign(new Error('Independent daily strategy repository is unavailable'), { status: 503 })]) {
+    const html = render(StrategyPages.FibonacciPage, { 'strategy-board': key => (key[2] === '1h' ? failure : strategies[key[1]]) })
+    assert.ok(!hourlyButton(html).includes('disabled'), failure.message)
+  }
+  // A saved hourly link still opens on Hourly and says the evaluation is missing (as the next test checks).
+  const saved = render(StrategyPages.FibonacciPage, { 'strategy-board': key => (key[2] === '1h' ? unpublished : strategies[key[1]]) }, 'interval=1h')
+  assert.ok(hourlyButton(saved).includes('aria-pressed="true"') && !hourlyButton(saved).includes('disabled'))
+  assert.ok(saved.includes('No hourly evaluation is available') && saved.includes('Show the daily evaluation'))
 })
 
 test('a strategy page says when the hourly evaluation is missing, and the retired pages redirect', () => {

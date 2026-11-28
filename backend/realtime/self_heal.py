@@ -358,10 +358,15 @@ def configured_mode(environment=None) -> tuple[str, frozenset]:
 
 
 def run_self_heal_pass(read_cursor, *, now: datetime, mode: str = "RECORD", actions=frozenset(),
-                       write_transaction=None, emit=emit_fault) -> list[dict]:
+                       write_transaction=None, emit=emit_fault, reported_failed_windows: set | None = None) -> list[dict]:
     """Run every check on `read_cursor` (a read-only snapshot), report each finding, and act only where `mode` is ACT,
     the action is switched on and `write_transaction` (a context manager yielding a cursor) is given. A check that
-    fails is itself reported and the others still run."""
+    fails is itself reported and the others still run.
+
+    `reported_failed_windows` (P2-5, fix session Nov 28): a set the caller keeps across passes. WINDOW_FAILED lists
+    every failed window of the session on each pass, so a journal fed every few minutes counted 50 records for 5 failed
+    windows on Nov 27. With the set, a failed window is reported by the first pass that sees it (and added); later
+    passes skip it. None (the default, and the one-shot `--once` run) reports every failed window, as before."""
     records = []
     for check in CHECKS:
         try:
@@ -375,6 +380,11 @@ def run_self_heal_pass(read_cursor, *, now: datetime, mode: str = "RECORD", acti
                 pass
             continue
         for finding in findings:
+            if finding.kind == "WINDOW_FAILED" and reported_failed_windows is not None:
+                window = finding.context.get("window")
+                if window in reported_failed_windows:
+                    continue
+                reported_failed_windows.add(window)
             severity, action = finding.severity, finding.action
             context = dict(finding.context)
             if action != "NONE":

@@ -166,7 +166,7 @@ def _run_market_state(monkeypatch, tmp_path, loop, mode, hold):
     return report, effects, list(_Controller.calls)
 
 
-@pytest.mark.parametrize("loop", ["P8", "V3"])
+@pytest.mark.parametrize("loop", ["V3"])  # G102 C9 (Nov 28): the V3 loop is the only one (P8 removed)
 @pytest.mark.parametrize("hold_event", [0, 1])  # 0: the consumer passes the applied hold; 1: it stops on it
 def test_market_state_loop_is_the_same_with_the_record_on(monkeypatch, tmp_path, capsys, loop, hold_event):
     hold = _hold(raw=1, event=hold_event)
@@ -273,7 +273,6 @@ def _run_flow(monkeypatch, tmp_path, mode, hold):
         "StageContext": lambda **kwargs: SimpleNamespace(**kwargs),
         "WindowRecord": lambda *args: args,
         "options_flow_runner": lambda *_a, **_k: runner,
-        "flow_loop_mode": lambda *_a, **_k: "V3",
         "_FlowVolumeBaselineReconciler": Reconciler,
         "PersistentRawJournalReader": KeptOpenReader,
         "RawJournalReader": lambda *_a, **_k: object(),

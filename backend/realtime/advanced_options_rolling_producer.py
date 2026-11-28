@@ -1526,9 +1526,11 @@ def _excluded_by_underlying(
     ticks_judged: bool,
     degrade_preview: bool | None = None,
     not_aligned: tuple = (),
+    set_aside_preview: bool | None = None,
 ) -> ExcludedByUnderlying:
     """G102 R104 / R106: the left-out contracts per underlying, named by the underlying's ticker (its security id when
-    the scope has no ticker for it). Reads nothing; the same limit as `_market_state`."""
+    the scope has no ticker for it). Reads nothing; the same limit as `_market_state`. `set_aside_preview`: P1-1
+    RECORD only (None otherwise)."""
     ticker_by_security = {
         str(row["security_id"]): str(row["ticker"])
         for row in equities
@@ -1555,6 +1557,7 @@ def _excluded_by_underlying(
         underlyings=len(contracts_by_underlying),
         degrade_preview=degrade_preview,
         not_aligned=tuple(sorted(not_aligned)),
+        set_aside_preview=set_aside_preview,
     )
 
 
@@ -1801,10 +1804,12 @@ def _market_state(
         )
     )
 
-    def judge_ticks(reasons, set_aside_ids, not_aligned_out=None):
+    def judge_ticks(reasons, set_aside_ids, not_aligned_out=None, own_clock_ids=()):
         """The underlying ticks (appends what blocks to `reasons`). `set_aside_ids` (G102 R106 degrade; () = today):
         a name set aside with no contract left to date its options takes its price's own clock. `not_aligned_out`
-        (Nov 25, diagnostics only): receives (ticker, detail) for each snapshot tick refused as not aligned."""
+        (Nov 25, diagnostics only): receives (ticker, detail) for each snapshot tick refused as not aligned.
+        `own_clock_ids` (P1-1 window set-aside; () = today): a snapshot name set aside as not aligned takes its price's
+        own clock whatever its contracts say (its contracts get no mark of this window)."""
         ticks: list[
             AdvancedOptionsUnderlyingTick | UnderlyingSnapshotTick
         ] = []
@@ -1836,7 +1841,7 @@ def _market_state(
                     str(equity["security_id"]) in set_aside_ids
                     and str(equity["security_id"])
                     not in option_time_by_security
-                ):
+                ) or str(equity["security_id"]) in own_clock_ids:
                     option_time_by_security[
                         str(equity["security_id"])
                     ] = min(snapshot.market_time, plan.known_at)
@@ -1948,8 +1953,69 @@ def _market_state(
         AdvancedOptionsUnderlyingTick | UnderlyingSnapshotTick
     ] = []
     not_aligned: list = []  # Nov 25: diagnostics only (the window's RECORD line), never hashed
+    window_aside_ids: tuple = ()  # P1-1: the names this window set aside as not aligned (ON only; () otherwise)
+    set_aside_preview = None  # P1-1: RECORD only, diagnostics
     if not reasons:
         ticks = judge_ticks(reasons, degraded_ids, not_aligned)
+        # --- P1-1 (Nov 28, REALTIME_V3_WINDOW_SET_ASIDE on the window; read only when the tick step refused one or more
+        # names as not aligned and nothing else, so every other window is the same in every mode). ON: the names the
+        # window loop set aside for this window (after its short wait, `advanced_options_member_set_aside`) take their
+        # price's own clock and the check goes on; their contracts get no mark (mark check). RECORD: a preview of that
+        # for the loop's line. OFF: nothing. Never R106's rule (REALTIME_V3_UNDERLYING_DEGRADE keeps its own). ---
+        if (
+            snapshot_based
+            and not_aligned
+            and set(reasons) == {OPTION_EVENT_UNDERLYING_NOT_ALIGNED}
+        ):
+            from .advanced_options_member_set_aside import (
+                window_set_aside_preview_wanted,
+                window_set_aside_tickers,
+            )
+
+            security_by_ticker = {
+                str(row["ticker"]): str(row["security_id"])
+                for row in equities
+            }
+            refused = {str(name) for name, _detail in not_aligned}
+            candidate = tuple(sorted(
+                security_by_ticker[name]
+                for name in refused
+                if name in security_by_ticker
+            ))
+            decided = set(window_set_aside_tickers(plan))
+            if (
+                decided
+                and refused <= decided
+                and len(candidate) == len(refused)
+                and degrade_within_cap(
+                    len(candidate) + len(degraded_ids),
+                    len(contracts_by_underlying),
+                )
+            ):
+                retry_reasons: list[str] = []
+                retried = judge_ticks(
+                    retry_reasons,
+                    degraded_ids,
+                    None,
+                    own_clock_ids=candidate,
+                )
+                if not retry_reasons:
+                    del reasons[:]
+                    ticks = retried
+                    window_aside_ids = candidate
+            elif not decided and window_set_aside_preview_wanted():
+                try:
+                    preview_reasons: list[str] = []
+                    judge_ticks(
+                        preview_reasons,
+                        degraded_ids,
+                        None,
+                        own_clock_ids=candidate,
+                    )
+                    set_aside_preview = not preview_reasons
+                except Exception:  # noqa: BLE001 - a preview never fails the check
+                    set_aside_preview = None
+        # --- end P1-1 ---
         if reasons and degraded_ids:
             # A tick blocks the window anyway: it blocks as today, with today's limit codes beside the tick's.
             reasons.extend(limit_reasons)
@@ -1972,6 +2038,7 @@ def _market_state(
             ticks_judged=ticks_judged,
             degrade_preview=degrade_preview,
             not_aligned=tuple(not_aligned),
+            set_aside_preview=set_aside_preview,
         ))
     if degraded_ids:
         ticker_by_security = {
@@ -2006,6 +2073,54 @@ def _market_state(
                     OPTION_UNDERLYING_UNAVAILABLE,
                     OPTION_CONTRACTS_EXCLUDED_ABOVE_LIMIT,
                     *reason_counts,
+                ),
+            ))
+            if degraded_out is not None:
+                degraded_out.append(member)
+    if window_aside_ids:
+        # P1-1 (ON only): each name set aside as not aligned, named like an R106 name (every contract of it left out
+        # of this window's marks), with OPTION_EVENT_UNDERLYING_NOT_ALIGNED and the refused condition as its reasons.
+        ticker_by_security = {
+            str(row["security_id"]): str(row["ticker"])
+            for row in equities
+        }
+        detail_by_ticker = {
+            str(name): dict(detail) for name, detail in not_aligned
+        }
+        for security_id in sorted(
+            window_aside_ids,
+            key=lambda value: ticker_by_security.get(value, value),
+        ):
+            ticker = ticker_by_security.get(security_id, security_id)
+            members = contracts_by_underlying.get(security_id, set())
+            conditions = tuple(sorted(
+                str(value)
+                for value in detail_by_ticker.get(ticker, {}).get(
+                    "conditions",
+                    (),
+                )
+            ))
+            member = (
+                ticker,
+                len(members),
+                len(members),
+                tuple(sorted({
+                    OPTION_EVENT_UNDERLYING_NOT_ALIGNED: len(members),
+                    **{condition: len(members) for condition in conditions},
+                }.items())),
+            )
+            evidence.append(_evidence(
+                "DEGRADED_UNDERLYING",
+                ticker,
+                RollingAvailability.READY,
+                member,
+                known_at=plan.known_at,
+                valid_until=plan.valid_until,
+                reasons=(
+                    OPTION_UNDERLYINGS_DEGRADED,
+                    OPTION_UNDERLYING_UNAVAILABLE,
+                    OPTION_EVENT_UNDERLYING_NOT_ALIGNED,
+                    *conditions,
                 ),
             ))
             if degraded_out is not None:

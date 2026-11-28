@@ -55,6 +55,7 @@ from realtime.daily_products_launcher import (  # noqa: E402
     discover_due_daily_products,
 )
 from realtime.database_access_v2 import APP_ROLE  # noqa: E402
+from realtime import window_memory  # noqa: E402
 from realtime.equity_pipeline_config import (  # noqa: E402
     RealtimeV2PipelineConfig,
     RealtimeV2Process,
@@ -511,6 +512,7 @@ def main(
     next_progress_check_at = None
     pending_retry_not_before = None
     completed_session_recovery = {}
+    superseded_retries: set = set()  # P0-5: (cohort, cutoff, mode) already recorded
     # R78 (Nov 14): the daily products job (REALTIME_V2_DAILY_PRODUCTS=STRATEGIES|JOB), a separate limited process
     # started between windows; unset, the launcher does nothing.
     daily_products = DailyProductsLauncher(report_directory=args.report_directory)
@@ -813,6 +815,39 @@ def main(
                     ):
                         # R74: a resumed window (stored receipts from a killed run) waits for the close as well.
                         continue
+                    # P0-5 (Nov 28, REALTIME_V2_SUPERSEDED_RETRY, realtime/window_memory.py): after the close, a retry
+                    # of an intraday window that a later COMPLETE window superseded is a cold projection next to the
+                    # warm pair (Nov 27 18:00-18:05: 8.76 GiB) that can only store a release behind the current
+                    # pointer. RECORD records it once and runs it; ON skips it. Never the session's close window.
+                    retry_mode = window_memory.switch_mode(window_memory.SUPERSEDED_RETRY_SWITCH)
+                    if (
+                        retry_mode != window_memory.OFF
+                        and (
+                            recovery.next_attempt > 0
+                            or recovery.input_receipt is not None
+                            or recovery.portal_receipt is not None
+                        )
+                        and window.cutoff < all_windows[-1].cutoff
+                    ):
+                        superseded_by = window_memory.superseding_complete_cutoff_cursor(
+                            unit.cursor,
+                            cohort_id=scope["cohort_id"],
+                            cutoff=window.cutoff,
+                            final_cutoff=all_windows[-1].cutoff,
+                        )
+                        if superseded_by is not None:
+                            superseded_key = (str(scope["cohort_id"]), window.cutoff, retry_mode)
+                            if superseded_key not in superseded_retries:
+                                superseded_retries.add(superseded_key)
+                                window_memory.record_superseded_retry(
+                                    retry_mode,
+                                    cohort_id=scope["cohort_id"],
+                                    cutoff=window.cutoff,
+                                    superseded_by=superseded_by,
+                                    attempt=recovery.next_attempt,
+                                )
+                            if retry_mode == window_memory.ON:
+                                continue
                     if now < recovery.retry_not_before:
                         pending_retry_not_before = (
                             recovery.retry_not_before

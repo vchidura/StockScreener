@@ -5,7 +5,7 @@ import json
 import sys
 from collections import Counter
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -94,6 +94,13 @@ from .advanced_options_os_debit_vertical import (  # G106 D7 (Nov 18 night)
 )
 from .advanced_options_reference_state import AdvancedOptionsReferenceState
 from .advanced_options_rolling_state import AdvancedOptionsRollingState
+from .advanced_options_native_replay_pin import (  # P0-4 (Nov 28): REALTIME_V3_NATIVE_REPLAY_PIN
+    NATIVE_REPLAY_DIVERGED_MESSAGE,
+    NativeReplayPinMode,
+    frozen_pin,
+    native_replay_pin_mode,
+    record_pin_difference,
+)
 from .contracts import canonical_sha256
 from .database_access_v2 import APP_ROLE, V2ConnectionProvider
 from .equity_bar_repository import load_known_bar_revisions_cursor
@@ -200,6 +207,10 @@ class AdvancedOptionsNativeInputPlan:
     provider_calls_authorized: bool = False
     runtime_actions_authorized: bool = False
     unmarked_instrument_ids: tuple[int, ...] = ()
+    # P0-4 (Nov 28, REALTIME_V3_NATIVE_REPLAY_PIN RECORD / ON): the keys of the live Equity context rows the PLAN read
+    # (see advanced_options_native_replay_pin). Not part of the PLAN identity or of equality: the frozen input identity
+    # already covers those rows. None under OFF.
+    equity_context_pin: tuple | None = field(default=None, compare=False, repr=False)
 
     @property
     def control_plane(self):
@@ -238,6 +249,8 @@ class AdvancedOptionsNativeInputPreflight:
     executor_membership_sha256: str
     bundle: AdvancedOptionsNativeInputBundle
     evidence: tuple[AdvancedOptionsNativeInputEvidence, ...]
+    # P0-4 (Nov 28): the keys of the live Equity context rows this assembly read (RECORD / ON; None under OFF).
+    equity_context_pin: tuple | None = field(default=None, compare=False, repr=False)
 
     @property
     def reason_codes(self) -> tuple[str, ...]:
@@ -444,6 +457,7 @@ def build_advanced_options_native_input_plan(
     ],
     expected_input_sha256: str | None = None,
     unmarked_instrument_ids: tuple[int, ...] = (),
+    equity_context_pin: tuple | None = None,
 ) -> AdvancedOptionsNativeInputPlan:
     normalized_cutoff = _utc(cutoff, "cutoff")
     identity = _plan_identity(
@@ -489,6 +503,7 @@ def build_advanced_options_native_input_plan(
         equity_context_requirements=equity_context_requirements,
         expected_input_sha256=expected_input_sha256,
         unmarked_instrument_ids=unmarked_instrument_ids,
+        equity_context_pin=equity_context_pin,
     )
     _validate_plan(plan)
     return plan
@@ -531,6 +546,8 @@ def freeze_advanced_options_native_input_plan(
         equity_context_requirements=plan.equity_context_requirements,
         expected_input_sha256=preflight.input_sha256,
         unmarked_instrument_ids=plan.unmarked_instrument_ids,
+        # P0-4: the PLAN read's live Equity context keys travel with the frozen PLAN (None under OFF).
+        equity_context_pin=preflight.equity_context_pin,
     )
 
 
@@ -1409,6 +1426,9 @@ def _load_equity_context(
     cursor,
     plan: AdvancedOptionsNativeInputPlan,
     evidence: list[AdvancedOptionsNativeInputEvidence],
+    *,
+    live_rows_pin: Mapping | None = None,
+    live_rows_out: dict | None = None,
 ) -> tuple[
     dict[DetectorFamily, tuple[str, ...]],
     object,
@@ -1423,6 +1443,11 @@ def _load_equity_context(
         underlyings=plan.control_plane.universe.option_underlyings,
         allow_shared_history_source=plan.control_plane.stored_identity is not None,
         equity_receipt_id=plan.equity_input_receipt_id,
+        **(
+            {}
+            if live_rows_pin is None and live_rows_out is None
+            else {"live_rows_pin": live_rows_pin, "live_rows_out": live_rows_out}
+        ),
     )
     reasons_by_lane = {}
     identities = []
@@ -2058,11 +2083,36 @@ def assemble_advanced_options_native_inputs_cursor(
     _validate_plan(plan)
     evidence: list[AdvancedOptionsNativeInputEvidence] = []
     _verify_scope(cursor, plan, evidence)
+    # --- P0-4 (Nov 28): REALTIME_V3_NATIVE_REPLAY_PIN (OFF = today: nothing kept, the known-by read). RECORD / ON keep
+    # the keys of the live Equity context rows read; ON: a replay of a frozen PLAN that carries them reads those rows
+    # by key (advanced_options_native_replay_pin); RECORD: the replay reads as today and one line names any difference.
+    # An invalid value raises (the window fails loudly; the service refuses to start with one). ---
+    pin_mode = native_replay_pin_mode()
+    live_rows_out = None if pin_mode is NativeReplayPinMode.OFF else {}
+    live_rows_pin = (
+        dict(plan.equity_context_pin)
+        if pin_mode is NativeReplayPinMode.ON
+        and plan.frozen
+        and plan.equity_context_pin is not None
+        else None
+    )
     equity_context, equity_context_identity, equity_contexts = _load_equity_context(
         cursor,
         plan,
         evidence,
+        **(
+            {}
+            if live_rows_out is None  # OFF: exactly the call of today
+            else {"live_rows_pin": live_rows_pin, "live_rows_out": live_rows_out}
+        ),
     )
+    if (
+        pin_mode is NativeReplayPinMode.RECORD
+        and plan.frozen
+        and plan.equity_context_pin is not None
+    ):
+        record_pin_difference(plan, live_rows_out)
+    # --- end P0-4 ---
     # G106 D7: REALTIME_V3_OS_DEBIT_VERTICAL (OFF = today: nothing captured, nothing read). Invalid value: raises.
     os_vertical_mode = os_debit_vertical_mode()
     o1_vertical: dict | None = None
@@ -2238,13 +2288,16 @@ def assemble_advanced_options_native_inputs_cursor(
         executor_membership_sha256=membership_sha256,
         bundle=bundle,
         evidence=tuple(evidence),
+        equity_context_pin=frozen_pin(live_rows_out),  # P0-4: None under OFF
     )
     if (
         plan.expected_input_sha256 is not None
         and result.status is NativeInputPlanStatus.READY
         and plan.expected_input_sha256 != input_sha256
     ):
-        raise ValueError("native input replay diverged from frozen PLAN")
+        # P0-4: the text is unchanged; before the window's claim the window role ends the window on it (FAILED,
+        # NATIVE_INPUT_REPLAY_DIVERGED) instead of ending the role.
+        raise ValueError(NATIVE_REPLAY_DIVERGED_MESSAGE)
     return result
 
 

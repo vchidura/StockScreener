@@ -235,7 +235,13 @@ test('ticker freshness uses the pinned ticker publication and preserves backend 
       ['/stock/AAPL/workspace-publication', { cohort_id: 'exact-cohort', snapshot_id: 'selected-release', read_mode: 'retained' }],
       ['/stock/AAPL/trade-setup/multi', { cohort_id: 'exact-cohort', snapshot_id: 'selected-release', read_mode: 'retained' }],
     ])
+    // P1-2 (Nov 28): a by-design reason is a note on its timeframe, not unavailability; a missing interval still is.
     setup = { ...setup, errors: { '1wk': 'SETUP_HISTORY_SHORT' } }
+    const notedInterval = await api.fetchMaterializationStatus('selected-release', 'AAPL')
+    assert.equal(notedInterval.status, 'STALE')
+    assert.deepEqual(notedInterval.stale_intervals, ['1h'])
+    assert.deepEqual(notedInterval.interval_notes, { '1wk': 'SETUP_HISTORY_SHORT' })
+    setup = { ...setup, errors: { '1wk': 'RETAINED_INTERVAL_UNAVAILABLE' } }
     const missingInterval = await api.fetchMaterializationStatus('selected-release', 'AAPL')
     assert.equal(missingInterval.status, 'UNAVAILABLE')
     assert.deepEqual(missingInterval.stale_intervals, ['1h', '1wk'])

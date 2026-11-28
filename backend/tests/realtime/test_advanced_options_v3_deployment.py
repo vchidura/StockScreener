@@ -86,13 +86,11 @@ def test_v3_release_identity_covers_lifecycle_remediation_sources():
         "backend/realtime/advanced_options_acquisition_runtime.py",
         "backend/realtime/advanced_options_p8_runtime.py",
         "backend/realtime/advanced_options_v3_history.py",
-        "backend/realtime/advanced_realtime_daily_supervisor.py",
         "backend/realtime/advanced_realtime_session_scheduler.py",
         "backend/scripts/qualify_advanced_options_v3_docker.py",
         "backend/scripts/prepare_advanced_options_v3_operations.py",
         "backend/scripts/register_advanced_realtime_v3_session_task.ps1",
         "backend/scripts/run_advanced_realtime_session_scheduler.py",
-        "backend/scripts/run_advanced_realtime_v3_daily_supervisor.py",
         "backend/scripts/validate_advanced_realtime_v3_local_holistic.py",
         "backend/scripts/validate_advanced_realtime_v3_post_close_replay.py",
     }

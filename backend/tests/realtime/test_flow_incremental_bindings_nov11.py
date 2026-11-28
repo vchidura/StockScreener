@@ -1,6 +1,7 @@
 """V3-1.F (Nov 11): the flow role re-read and re-decoded every downstream binding of the session twice a second
 (`_FlowVolumeBaselineReconciler._refresh`), so its CPU grew from 13% to 43% of a core over the session. With
-REALTIME_V3_FLOW_LOOP=V3 it reads only the bindings after the last one it saw, checked as a continuation of it."""
+the V3 flow loop it reads only the bindings after the last one it saw, checked as a continuation of it. G102 C9
+(Nov 28): the V3 flow loop is the only one; REALTIME_V3_FLOW_LOOP is gone."""
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -112,7 +113,7 @@ def test_the_reconciler_reads_only_new_bindings_in_v3_mode(monkeypatch):
             return tuple(row for row in rows if row.sequence > after_sequence)
 
     reconciler = roles._FlowVolumeBaselineReconciler(session_state=State(), bundle={}, source=SimpleNamespace(path=1),
-                                                     refresh_seconds=0, incremental=True)
+                                                     refresh_seconds=0)
     reconciler._refresh()
     rows.append(SimpleNamespace(**chain(4)[3]))
     reconciler._refresh()
@@ -120,11 +121,10 @@ def test_the_reconciler_reads_only_new_bindings_in_v3_mode(monkeypatch):
     assert (reconciler._seen_sequence, reconciler._seen_sha256) == (4, rows[3].binding_sha256)
 
 
-def test_the_switch_defaults_to_p8(monkeypatch):
+def test_no_switch_and_a_state_without_the_incremental_read_keeps_the_full_one(monkeypatch):
     monkeypatch.setattr(roles, "RawJournalReader", lambda _path: None)
-    assert roles.flow_loop_mode({}) == "P8" and roles.flow_loop_mode({"REALTIME_V3_FLOW_LOOP": "v3"}) == "V3"
-    assert roles.flow_loop_mode({"REALTIME_V3_FLOW_LOOP": "yes"}) == "P8"
+    assert not hasattr(roles, "flow_loop_mode") and not hasattr(roles, "FLOW_LOOP_ENVIRONMENT")
     full_only = roles._FlowVolumeBaselineReconciler(
         session_state=SimpleNamespace(load_preopen_session_binding=lambda _b: SESSION, load_downstream_bindings=lambda _s: ()),
-        bundle={}, source=SimpleNamespace(path=1), incremental=True)
+        bundle={}, source=SimpleNamespace(path=1))
     assert full_only._incremental is False  # a state without the incremental read keeps the full one

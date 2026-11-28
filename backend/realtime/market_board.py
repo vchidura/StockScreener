@@ -335,13 +335,23 @@ def _weekdays(closes, calendar, end):
     ]
 
 
-def build_market_board(summary, daily, monthly, unavailable=None):
+def build_market_board(summary, daily, monthly, unavailable=None, fallback=None):
     """The board for one retained summary. `daily` and `monthly` map a ticker to its chart points; a ticker with no
-    daily bars keeps its one-session values and is listed in `unavailable`."""
+    daily bars keeps its one-session values and is listed in `unavailable`. `fallback` (Nov 28, P1-2; None = the
+    board as before): the members the summary lacks, from the newest earlier publication that has each
+    (`RealtimeTickerWorkspaceRepository.summary_member_fallback`); see `MEMBER_FALLBACK_SWITCH`."""
     publication = summary["publication"]
     session = publication["session"]
     rows = {row["ticker"]: row for row in summary["overview"]}
+    fallback_rows = {}
+    if fallback:
+        fallback_rows = {ticker: item for ticker, item in fallback["rows"].items() if ticker not in rows}
+        rows = dict(sorted({**rows, **{ticker: item["row"] for ticker, item in fallback_rows.items()}}.items()))
     unavailable = dict(unavailable or {})
+    if fallback:
+        for ticker in fallback.get("missing", ()):
+            if ticker not in rows:
+                unavailable.setdefault(ticker, "NOT_IN_PUBLICATION")
     closes = {}
     for ticker, row in rows.items():
         series = _with_live(_closes(daily.get(ticker)), row)
@@ -397,6 +407,11 @@ def build_market_board(summary, daily, monthly, unavailable=None):
                 other = _number(rows.get(name, {}).get("chg_pct"))
                 if item["return1"] is not None and other is not None:
                     relative["1"] = _rounded(item["return1"] - other / 100)
+        if ticker in fallback_rows:
+            # Nov 28 (P1-2): this member is not in the summary; its values are from an earlier publication.
+            source = fallback_rows[ticker]
+            item["fallback"] = {key: source[key] for key in (
+                "reason", "as_of", "summary_snapshot_id", "workspace_snapshot_id")}
         instruments.append(item)
 
     for sector, members in sorted(groups.items()):
@@ -471,7 +486,45 @@ def build_market_board(summary, daily, monthly, unavailable=None):
         # Nov 25: running-close rows - `as_of` is the live price's time; the daily bars (open / high / low / volume,
         # relative volume) end with this completed session.
         board["bar_date"] = publication["bar_date"]
+    if fallback_rows:
+        board["fallback_members"] = sorted(fallback_rows)
     return board
+
+
+# Nov 28 2026 (fix session, item P1-2 backend). Nov 27 E:18:00 (the session close) published 17 of 147 Ticker
+# Workspaces (130 failed in the close projection, P0-2), and its summary - the one the board is built from until the
+# next session's first window - had rows for those 17 only: the "Session close" board showed 23 instruments and no
+# SPY / QQQ / IWM / sector ETFs ("Not tracked").
+# REALTIME_V2_API_MARKET_BOARD_MEMBER_FALLBACK (API role; read per board request):
+# - unset / blank / OFF: the board as before, byte for byte (members the summary lacks are not on it).
+# - RECORD: the board as before; the fallback is looked up and one `MARKET_BOARD_MEMBER_FALLBACK_RECORD` line per
+#   summary snapshot names how many members it would add (and the benchmarks among them).
+# - ON: each member the summary names unavailable is taken from the newest earlier summary of the same cohort and
+#   session that has it (the window before, whose row was built from that member's newest workspace - the one the
+#   release still points to), verified by its stored digests. Its instrument carries `fallback` {reason, as_of (that
+#   publication's cutoff), summary_snapshot_id, workspace_snapshot_id}; the board lists them in
+#   `fallback_members`, and a member found nowhere is in `unavailable` as NOT_IN_PUBLICATION. Benchmarks, sectors,
+#   breadth and rotation then include them. A board with nothing missing is unchanged.
+# Anything but OFF / RECORD / ON raises (the board answers 503).
+MEMBER_FALLBACK_SWITCH = "REALTIME_V2_API_MARKET_BOARD_MEMBER_FALLBACK"
+
+
+def member_fallback_mode(environ=None) -> str:
+    import os
+
+    raw = (os.environ if environ is None else environ).get(MEMBER_FALLBACK_SWITCH)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "RECORD", "ON"):
+        raise ValueError(f"{MEMBER_FALLBACK_SWITCH} must be OFF, RECORD or ON, not {raw!r}")
+    return value
+
+
+def fallback_signature(fallback):
+    """What a board built with `fallback` depends on beyond its summary (None without one)."""
+    if not fallback:
+        return None
+    return (tuple(sorted((ticker, item["summary_snapshot_id"], item["workspace_snapshot_id"])
+                         for ticker, item in fallback["rows"].items())), tuple(sorted(fallback.get("missing", ()))))
 
 
 class MarketBoardReader:
@@ -485,11 +538,16 @@ class MarketBoardReader:
         self._series = None
         self._board = None
 
-    def read(self, summary, load_series):
-        """`load_series()` returns interval -> ticker -> chart points for "1d" and "1mo" (one bulk read)."""
+    def read(self, summary, load_series, fallback=None):
+        """`load_series()` returns interval -> ticker -> chart points for "1d" and "1mo" (one bulk read).
+        `fallback`: see `build_market_board` (None = as before)."""
         publication = summary["publication"]
         tickers = tuple(row["ticker"] for row in summary["overview"])
         board_key = (publication.get("cohort_id"), publication["snapshot_id"], publication["status"])
+        signature = fallback_signature(fallback)
+        if signature is not None:
+            tickers += tuple(sorted(fallback["rows"]))
+            board_key += (signature,)
         with self._lock:
             if self._board is not None and self._board[0] == board_key:
                 return self._board[1]
@@ -500,6 +558,7 @@ class MarketBoardReader:
                 loaded = load_series()
                 self._series = (series_key, now, loaded.get("1d", {}), loaded.get("1mo", {}))
             _, _, daily, monthly = self._series
-            board = build_market_board(summary, daily, monthly)
+            board = (build_market_board(summary, daily, monthly) if signature is None
+                     else build_market_board(summary, daily, monthly, fallback=fallback))
             self._board = (board_key, board)
             return board

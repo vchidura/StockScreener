@@ -52,6 +52,11 @@ class OptionExchangeCalendar:
         )
         return session.date()
 
+    def first_session_date(self) -> date:
+        """The calendar's first session (exchange_calendars' default range starts about 20 years back): dates before
+        it raise in every method above (P0-2, Nov 27)."""
+        return self._calendar.first_session.date()
+
     def previous_session_date(self, session_date: date) -> date:
         session = self._calendar.date_to_session(
             pd.Timestamp(session_date), direction="none"

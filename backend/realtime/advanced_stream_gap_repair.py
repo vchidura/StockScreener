@@ -36,6 +36,7 @@ from .confirmed_empty_minutes import (
     MAX_CONFIRMED_EMPTY_MINUTES_PER_HOLE,
     MAX_MEMBER_HOLE_MEMBERS,
     confirmed_empty_minutes_enabled,
+    confirmed_empty_recheck_mode,
     load_confirmed_empty_minutes_cursor,
 )
 from .contracts import MarketFeed, canonical_sha256
@@ -53,6 +54,15 @@ REST_REPAIR_SHARD_ID = 32_767
 REST_REPAIR_FACT_SCHEMA = "advanced-stream-gap-rest-bar-v1"
 REST_REPAIR_PROVIDER = "massive"
 ONE_MINUTE = timedelta(minutes=1)
+# P0-1 (REALTIME_V2_CONFIRMED_EMPTY_RECHECK=ON): a member's result when its hole can only be proven empty later.
+PENDING_LATER_BAR = "PENDING_LATER_BAR"
+# RECORD: the same refusal as OFF, with this mark on the member's report detail where ON would wait.
+RECHECK_RECORD_MARK = "RECORD: no bar after the hole yet"
+
+
+class ConfirmedEmptyPending(ValueError):
+    """P0-1: the provider's answer lacks only no-trade minutes and holds no bar after the hole YET (switch ON).
+    A ValueError, so every caller that does not know it treats it as the old refusal."""
 
 
 def _utc(value: datetime, name: str) -> datetime:
@@ -255,18 +265,24 @@ def _supersede_unfinished_repairs_cursor(
     hole_start: datetime,
     hole_end: datetime,
 ) -> int:
-    """Retire interrupted attempts, returning the next attempt number."""
+    """Retire interrupted attempts, returning the next attempt number.
+
+    P0-1 (REALTIME_V2_CONFIRMED_EMPTY_RECHECK=ON): attempts are counted per hole START. The gap id holds the start
+    and the attempt number but not the end, so counting per start and end gave a hole that grew (15:11-15:12, then
+    15:11-15:13) the id of its own waived first attempt, and every plan after that conflicted with it."""
+    by_start = confirmed_empty_recheck_mode() == "ON"
     cursor.execute(
         "SELECT gap_id,recovery_status,repair_reference "
         "FROM rt.stream_gaps WHERE plan_id=%s AND instrument_id=%s "
-        "AND shard_id=%s AND gap_start=%s AND gap_end=%s "
-        "ORDER BY recorded_at FOR UPDATE",
+        "AND shard_id=%s AND gap_start=%s"
+        + ("" if by_start else " AND gap_end=%s")
+        + " ORDER BY recorded_at FOR UPDATE",
         (
             str(scope.plan_id),
             member.instrument_id,
             REST_REPAIR_SHARD_ID,
             hole_start,
-            hole_end,
+            *(() if by_start else (hole_end,)),
         ),
     )
     rows = cursor.fetchall()
@@ -368,6 +384,17 @@ def _repair_hole_facts(
     returned = {revision.bar_start for revision in selected}
     empty_starts = confirmed_empty_starts(revisions, returned, expected, hole_end=hole_end)
     if returned | set(empty_starts) != expected or not returned <= expected:
+        mode = confirmed_empty_recheck_mode()
+        if (
+            mode != "OFF"
+            and returned <= expected
+            and awaiting_later_bar(revisions, returned, expected, hole_end=hole_end)
+        ):
+            if mode == "ON":
+                raise ConfirmedEmptyPending(
+                    "provider did not return every missing minute; no bar after the hole yet"
+                )
+            raise ValueError(f"provider did not return every missing minute ({RECHECK_RECORD_MARK})")
         raise ValueError("provider did not return every missing minute")
     return (
         tuple(
@@ -434,6 +461,18 @@ def confirmed_empty_starts(revisions, returned, expected, *, hole_end: datetime)
     ):
         return ()
     return missing
+
+
+def awaiting_later_bar(revisions, returned, expected, *, hole_end: datetime) -> bool:
+    """P0-1: True when the rule above refuses ONLY because the answer holds no bar after the hole yet - the missing
+    stretch is short and the rule is on. Such a hole can be proven empty once the member trades again."""
+    missing = set(expected) - set(returned)
+    return (
+        bool(missing)
+        and confirmed_empty_minutes_enabled()
+        and len(missing) <= MAX_CONFIRMED_EMPTY_MINUTES_PER_HOLE
+        and not any(revision.bar_start >= hole_end for revision in revisions)
+    )
 
 
 def _record_repair_batch_cursor(
@@ -563,6 +602,9 @@ def _repair_member(
         requests, response_bytes = client.chunk_metrics()
         failed = _utc(clock(), "gap repair clock")
         detail = f"{type(error).__name__}:{str(error)[:120]}"
+        # P0-1: only raised with REALTIME_V2_CONFIRMED_EMPTY_RECHECK=ON. The controller plans the hole again after
+        # the next minute; the waived row (a new attempt gets a new row) needs no operator.
+        pending = isinstance(error, ConfirmedEmptyPending)
         with provider.transaction(APP_ROLE) as unit:
             finish_provider_request_cursor(
                 unit.cursor,
@@ -575,18 +617,23 @@ def _repair_member(
                     response_bytes=response_bytes,
                     pages_fetched=requests,
                     completeness=RequestCompleteness.INCOMPLETE,
-                    failure_code="STREAM_GAP_REPAIR_FAILED",
+                    failure_code=(
+                        "STREAM_GAP_REPAIR_PENDING_LATER_BAR"
+                        if pending
+                        else "STREAM_GAP_REPAIR_FAILED"
+                    ),
                 ),
             )
             unit.cursor.execute(
                 "UPDATE rt.stream_gaps SET recovery_status='WAIVED',"
-                "repair_status='BLOCKED',operator_alert_required=true "
-                "WHERE repair_id=%s",
+                "repair_status='BLOCKED',operator_alert_required="
+                + ("false" if pending else "true")
+                + " WHERE repair_id=%s",
                 (str(repair.repair_id),),
             )
         return StreamGapMemberResult(
             member.ticker,
-            "FAILED",
+            PENDING_LATER_BAR if pending else "FAILED",
             detail,
             requests,
             response_bytes,

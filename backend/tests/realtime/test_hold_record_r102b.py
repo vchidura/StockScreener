@@ -149,3 +149,29 @@ def test_recording_never_raises(capsys):
     assert recorder.observe(_hold()) is None
     assert recorder.check_consumer(_hold(), raw_offset=11_330_800) is False
     assert recorder.check_consumer(object(), raw_offset=1) is False
+
+
+def test_ahead_of_the_limit_before_the_cutoff_is_not_past_the_hold(capsys):
+    """P2-2 (fix session Nov 28): Nov 27 14:50:56, window 8dcbff02 (cutoff 14:52:06): the shard-process parent saw its
+    children at 959,176 against the 958,577 it applied - before the cutoff, where the limit follows the newest event.
+    That logged a CONSUMER_PAST_HOLD FAULT with after_cutoff false in every window (33 that day). Now nothing before
+    the cutoff, and the window's one report stays available for a real one after it."""
+    cutoff = datetime(2026, 11, 27, 14, 52, 6, 705434, tzinfo=UTC)
+    window = UUID("8dcbff02-ebb3-537a-8b32-960b4c27cab9")
+    hold = _hold(window=window, cutoff=cutoff, raw=37_091, event=958_577)
+    clock = _Clock(datetime(2026, 11, 27, 14, 50, 56, 592355, tzinfo=UTC))
+    recorder = ResidentHoldRecorder("MARKET_STATE", mode="RECORD", clock=clock)
+    assert recorder.check_consumer(hold, normalized_offset=959_176) is False
+    assert recorder.check_consumer(hold, normalized_offset=1_000_000) is False
+    flow = ResidentHoldRecorder("FLOW", mode="RECORD", clock=clock)
+    assert flow.check_consumer(hold, raw_offset=37_200) is False
+    assert capsys.readouterr().err == "" and recorder.lines == 0 and flow.lines == 0
+    clock.at = cutoff  # from the cutoff on the limit is the barrier: a consumer past it is reported, once
+    assert recorder.check_consumer(hold, normalized_offset=958_577) is False  # at the barrier
+    assert recorder.check_consumer(hold, normalized_offset=958_578) is True
+    assert recorder.check_consumer(hold, normalized_offset=958_600) is True
+    err = capsys.readouterr().err.splitlines()
+    faults = [parse_fault_line(line) for line in err if parse_fault_line(line)]
+    records = [json.loads(line.split(" ", 1)[1]) for line in err if line.startswith(RESIDENT_HOLD_RECORD_EVENT + " ")]
+    assert len(faults) == 1 and len(records) == 1 and records[0]["after_cutoff"] is True
+    assert faults[0]["kind"] == CONSUMER_PAST_HOLD and "958578 > 958577" in faults[0]["message"]

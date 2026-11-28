@@ -263,15 +263,15 @@ def test_market_state_a_stored_checkpoint_resumes(monkeypatch, tmp_path, first_f
     assert starts == {0: (33,), 1: (33,)}  # the stored states, as loaded
 
 
-def test_market_state_p8_loop_never_late_starts_and_reads_nothing(monkeypatch, tmp_path, capsys, caplog):
-    # R67 is V3-only: the P8 loop starts at 0 and never opens the journal (no journal file at all here)
-    off = _run_market_state(monkeypatch, tmp_path, first_frame=None, late_start=None, journal_age=None, loop="P8",
-                            router=True)
-    off_err, off_log = capsys.readouterr().err, _messages(caplog)
-    on = _run_market_state(monkeypatch, tmp_path, first_frame="ON", late_start="ON", journal_age=None, loop="P8",
-                           router=True)
-    assert on == off and capsys.readouterr().err == off_err and _messages(caplog) == off_log
-    assert off[2] == {0: None, 1: None} and off[3] == [None] and off[4] == []
+@pytest.mark.parametrize("retired_loop_key", ("P8", "junk", None))
+def test_market_state_retired_loop_key_is_ignored_and_the_late_start_runs(monkeypatch, tmp_path, retired_loop_key):
+    # G102 C9 (Nov 28): the P8 loop (which never late-started) is removed; REALTIME_V3_MARKET_STATE_LOOP is not read,
+    # so whatever it says the V3 loop runs and R67 late-starts exactly as with the key at V3.
+    reference = _run_market_state(monkeypatch, tmp_path, first_frame="OFF", late_start="ON", journal_age=YOUNG,
+                                  loop="V3", router=True)
+    other = _run_market_state(monkeypatch, tmp_path, first_frame="OFF", late_start="ON", journal_age=YOUNG,
+                              loop=retired_loop_key, router=True)
+    assert other == reference and reference[4]  # the late point was read: the late start ran
 
 
 @pytest.mark.parametrize("old_key", (None, "OFF", "ON", "junk"))

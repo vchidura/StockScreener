@@ -96,6 +96,19 @@ def corporate_action_drift_params(securities, since, until) -> tuple:
     return (securities, since, until, since, securities, since, until, since)
 
 
+def corporate_action_drift_member_sql(security: str, since: str, until: str) -> str:
+    """Nov 28 (P1-3): the single form's predicate for each row of a member set, without parameters: `security`,
+    `since` and `until` are SQL expressions (columns of the set) standing where the single form binds the security
+    id and the two clocks, in the order `corporate_action_drift_params` gives them. One query then answers the
+    single form's question for every member at once."""
+    text = _REVISION_CHANGED.format(scope="=" + security) + " OR " + _COVERAGE_CHANGED.format(scope="=" + security)
+    parts = text.split("%s")
+    clocks = (since, until, since, since, until, since)
+    if len(parts) != len(clocks) + 1:
+        raise AssertionError("corporate action drift predicate parameters changed")
+    return "".join(part + clock for part, clock in zip(parts, clocks)) + parts[-1]
+
+
 _ACTION_IDENTITY = ("security_id", "ticker", "source", "action_type", "source_key")
 _ACTION_FIELDS = ("effective_date", "ex_date", "pay_date", "cash_amount", "split_from", "split_to", "new_ticker")
 _PAYLOAD_FIELDS = ("currency", "distribution_type")

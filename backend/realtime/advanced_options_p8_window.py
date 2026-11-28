@@ -94,6 +94,7 @@ from .advanced_options_o1dv_mark_tolerance import (  # G106 AL2 follow-up (Nov 1
 )
 from .advanced_options_window_snapshot import window_input_reads  # G102 R93 (Nov 18 night)
 from .advanced_options_underlying_degrade import report_window_degraded  # G102 R106 degrade (Nov 22)
+from .advanced_options_member_set_aside import report_window_set_aside  # P1-1 (Nov 28)
 from .advanced_options_o3_inputs import o3_inputs_enabled
 from .advanced_options_o3_producer import produce_o3_inputs
 from .advanced_options_service import OPTIONS_V3_STAGE_ORDER
@@ -1151,6 +1152,18 @@ def build_and_run_p8_serial_window(
     # mark, so they are in `unmarked_instrument_ids` above and no lane packages them. Never raises. ---
     report_window_degraded(binding.window_id, cutoff, rolling, mark_preflight, cohort_id=control.cohort_id)
     # --- end G102 R106 degrade ---
+    # --- P1-1 (Nov 28, REALTIME_V3_WINDOW_SET_ASIDE=ON only; OFF / RECORD: nothing): MEMBER_SET_ASIDE / MEMBER_RECOVERED
+    # faults for the names this window set aside as not aligned (or takes again), and the names the lifecycle set
+    # aside for the day added to this window's unavailable names (its Alerts read lists them). Never raises. ---
+    report_window_set_aside(
+        binding.window_id,
+        cutoff,
+        rolling,
+        cohort_id=control.cohort_id,
+        provider=provider,
+        session_date=control.session_date,
+    )
+    # --- end P1-1 ---
     producer_plan = build_advanced_options_producer_plan(
         control_plane=control,
         discovery_scope=RealtimeOptionDiscoveryScope(

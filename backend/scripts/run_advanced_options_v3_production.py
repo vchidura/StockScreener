@@ -50,17 +50,11 @@ from realtime.advanced_options_p8_runtime import (  # noqa: E402
 from realtime.advanced_options_acquisition_runtime import (  # noqa: E402
     acquisition_binding_from_payload,
 )
-from realtime.advanced_options_activity_momentum_c6 import (  # noqa: E402
-    activity_momentum_allocation_from_payload,
-)
 from realtime.advanced_options_session_state import (  # noqa: E402
     LEGACY_DIAGNOSTIC_STATE_SOURCE,
     POSTGRES_STATE_SOURCE,
     PostgresContinuousSessionStateRepository,
     select_options_session_state,
-)
-from realtime.advanced_options_selection_c6 import (
-    C6ConnectionCapacity,
 )
 from realtime.advanced_options_resident_barrier import (  # noqa: E402
     advanced_options_v3_session_status_cursor,
@@ -156,59 +150,8 @@ def parse_args(argv=None):
     waiting.add_argument("--output-directory", type=Path, required=True)
     waiting.add_argument("--execute", action="store_true")
 
-    activate = subparsers.add_parser("activate-session")
-    _add_database_scope(activate)
-    activate.add_argument("--package-source", type=Path, required=True)
-    activate.add_argument(
-        "--pre-session-authority",
-        type=Path,
-        required=True,
-    )
-    activate.add_argument(
-        "--acquisition-binding",
-        type=Path,
-        required=True,
-    )
-    activate.add_argument(
-        "--sealed-selection",
-        type=Path,
-        required=True,
-    )
-    activate.add_argument(
-        "--package-path-reference",
-        default="/run/advanced-options-p8/package.json",
-    )
-    activate.add_argument(
-        "--configured-options-connection-limit",
-        type=int,
-        default=1,
-    )
-    activate.add_argument(
-        "--provider-options-connection-limit",
-        type=int,
-        default=1,
-    )
-    activate.add_argument(
-        "--active-options-connections",
-        type=int,
-        default=0,
-    )
-    activate.add_argument(
-        "--options-quote-contract-ceiling",
-        type=int,
-        default=1000,
-    )
-    activate.add_argument(
-        "--options-active-quote-contract-budget",
-        type=int,
-    )
-    activate.add_argument(
-        "--maximum-contracts-per-logical-shard",
-        type=int,
-        required=True,
-    )
-    activate.add_argument("--execute", action="store_true")
-
+    # G102 C9 (Nov 28): the manual "activate-session" path is retired; the Options lifecycle service activates every
+    # session (advanced_options_automatic_preparation).
     residents = subparsers.add_parser("start-residents")
     _add_artifacts(residents)
     residents.add_argument(
@@ -298,26 +241,10 @@ def parse_args(argv=None):
         and args.output_directory.exists()
     ):
         parser.error("--output-directory must be new")
-    if args.command == "activate-session" and (
-        not all(
-            path.is_file()
-            for path in (
-                args.package_source,
-                args.pre_session_authority,
-                args.acquisition_binding,
-                args.sealed_selection,
-            )
-        )
-        or not args.package_path_reference.strip()
-    ):
-        parser.error(
-            "activate-session requires exact sealed input documents"
-        )
     if (
         args.command in {
             "prepare",
             "prepare-waiting",
-            "activate-session",
             "start-residents",
             "authorize-window",
             "run-window",
@@ -651,6 +578,19 @@ def _docker_service_main(argv) -> int | None:
 
         underlying_alignment_record_mode()
         # --- end Nov 25 alignment record
+        # --- P1-1 (Nov 28): REALTIME_V3_WINDOW_SET_ASIDE (OFF / RECORD / ON) and
+        # REALTIME_V3_WINDOW_SET_ASIDE_WAIT_SECONDS (0..240, default 30): an invalid value stops the window service
+        # here (never silently OFF).
+        from realtime.advanced_options_member_set_aside import validate_window_set_aside_settings
+
+        validate_window_set_aside_settings()
+        # --- end P1-1
+        # --- P0-4 (Nov 28): REALTIME_V3_NATIVE_REPLAY_PIN (OFF / RECORD / ON): an invalid value stops the window
+        # service here (never silently OFF).
+        from realtime.advanced_options_native_replay_pin import native_replay_pin_mode
+
+        native_replay_pin_mode()
+        # --- end P0-4
     if kind in (AdvancedOptionsProcessKind.MARKET_STATE, AdvancedOptionsProcessKind.FLOW):
         # G102 R102 follow-up (Nov 19 night): REALTIME_V3_RESIDENT_HOLD_RECORD (OFF / RECORD) on the market-state and
         # flow roles: an invalid value stops the role service here (never silently OFF).
@@ -1101,135 +1041,6 @@ def _compose(args, kinds) -> dict[str, object]:
     })
 
 
-def _activate_session(args) -> dict[str, object]:
-    package = _load(args.package_source)
-    pre_session_authority = _load(args.pre_session_authority)
-    acquisition = acquisition_binding_from_payload(
-        _load(args.acquisition_binding)
-    )
-    sealed_selection = _load(args.sealed_selection)
-    allocation_value = sealed_selection.get(
-        "activity_momentum_allocation"
-    )
-    allocation = (
-        None
-        if allocation_value is None
-        else activity_momentum_allocation_from_payload(
-            allocation_value
-        )
-    )
-    effective_active_budget = (
-        900
-        if allocation is None
-        and args.options_active_quote_contract_budget is None
-        else (
-            allocation.active_contract_budget
-            if allocation is not None
-            else args.options_active_quote_contract_budget
-        )
-    )
-    if effective_active_budget is None:
-        raise ValueError(
-            "Options active quote contract budget is unavailable"
-        )
-    if (
-        allocation is not None
-        and (
-            args.options_quote_contract_ceiling
-            != allocation.quote_contract_ceiling
-            or (
-                args.options_active_quote_contract_budget is not None
-                and args.options_active_quote_contract_budget
-                != allocation.active_contract_budget
-            )
-        )
-    ):
-        raise ValueError(
-            "activation capacity diverges from frozen allocation"
-        )
-    provider, pool = _provider()
-    try:
-        repository = PostgresContinuousSessionStateRepository(
-            provider,
-            session_date=acquisition.authority.session_date,
-        )
-        session_binding = repository.activate_session_from_documents(
-            package=package,
-            pre_session_authority=pre_session_authority,
-            acquisition_binding=acquisition,
-            sealed_selection=sealed_selection,
-            written_at=acquisition.authority.prepared_at,
-            selection_capacity=C6ConnectionCapacity(
-                account_alias="MASSIVE_ADVANCED",
-                provider_cluster="OPTIONS",
-                configured_cluster_connection_limit=(
-                    args.configured_options_connection_limit
-                ),
-                provider_cluster_connection_limit=(
-                    args.provider_options_connection_limit
-                ),
-                active_cluster_connections=(
-                    args.active_options_connections
-                ),
-                proposed_physical_connections=1,
-                quote_contract_ceiling=(
-                    args.options_quote_contract_ceiling
-                ),
-                active_quote_contract_budget=(
-                    effective_active_budget
-                ),
-                quote_slot_reserve=(
-                    args.options_quote_contract_ceiling
-                    - effective_active_budget
-                ),
-                maximum_contracts_per_logical_shard=(
-                    args.maximum_contracts_per_logical_shard
-                ),
-            ),
-            package_path_reference=args.package_path_reference,
-        )
-        bundle = repository.load_execution_bundle()
-        selection_plan = repository.load_c6_selection_plan()
-    finally:
-        pool.closeall()
-    return _report({
-        "contract": (
-            "advanced-options-v3-postgres-session-activation-v1"
-        ),
-        "status": "ACTIVATED",
-        "session_date": acquisition.authority.session_date,
-        "package_sha256": package["package_sha256"],
-        "bundle_sha256": bundle["bundle_sha256"],
-        "acquisition_binding_sha256": (
-            acquisition.binding_sha256
-        ),
-        "session_binding_sha256": (
-            session_binding.binding_sha256
-        ),
-        "state_source": POSTGRES_STATE_SOURCE,
-        "selection_generation_sha256": (
-            None
-            if selection_plan is None
-            else selection_plan.generation_sha256
-        ),
-        "selection_underlying_count": (
-            0
-            if selection_plan is None
-            else len(selection_plan.broad_underlyings)
-        ),
-        "selection_shard_count": (
-            0
-            if selection_plan is None
-            else len(selection_plan.shards)
-        ),
-        "provider_effects": 0,
-        "publication_effects": 0,
-        "delivery_effects": 0,
-        "broker_effects": 0,
-        "trading_effects": 0,
-    })
-
-
 def _prepare_waiting(args) -> dict[str, object]:
     state = LegacyArtifactSessionStateAdapter(
         package_path=args.package_source,
@@ -1636,8 +1447,6 @@ def main(argv=None) -> int:
         result = _prepare(args)
     elif args.command == "prepare-waiting":
         result = _prepare_waiting(args)
-    elif args.command == "activate-session":
-        result = _activate_session(args)
     elif args.command == "start-residents":
         result = _compose(args, RESIDENT_KINDS)
     elif args.command == "authorize-window":

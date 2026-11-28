@@ -184,4 +184,4 @@ def test_role_reads_the_switch_and_keeps_the_per_shard_path():
     source = inspect.getsource(roles._run_market_state)
     assert "market_state_single_pass_mode(environment)" in source
     assert "plan_market_state_single_pass(" in source
-    assert "if single_pass and v3_loop and consumers:" in source
+    assert "if single_pass and consumers:" in source  # G102 C9 (Nov 28): the V3 loop is the only loop

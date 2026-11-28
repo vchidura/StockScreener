@@ -24,6 +24,7 @@ import {
   scanTickerChartPatterns,
   getLatestQuote, 
   getMultiTradeSetup,
+  setupReasonNote,
   getOptionDealerLevels,
   getOptionExposureNames,
   ChartDataPoint,
@@ -321,7 +322,9 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
   const tradeSetup = multiSetup?.setups[setupInterval as SetupTimeframe] ?? null
   // TP8: the chart's RSI pane and the RSI definition follow the method the setup reports (absent = simple averages).
   const rsiMethod = tradeSetup?.technicals.rsi_method
-  const tradeSetupError = multiSetup?.errors[setupInterval as SetupTimeframe] ?? null
+  // P1-2 (Nov 28): a by-design reason reads as a note on the timeframe instead of its raw code.
+  const tradeSetupReason = multiSetup?.errors[setupInterval as SetupTimeframe] ?? null
+  const tradeSetupError = setupReasonNote(tradeSetupReason) ?? tradeSetupReason
   const setupReadMetrics = multiSetup?.setup_read_metrics?.[setupInterval as SetupTimeframe]
   const setupTimeframes: SetupTimeframe[] = setups['30m']
     ? ['1mo', '1wk', '1d', '1h', '30m']
@@ -1837,10 +1840,11 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                       <tbody>
                         {setupTimeframes.map(timeframe => {
                           const setup = setups[timeframe]
+                          const note = setupReasonNote(multiSetup?.errors[timeframe])
                           if (!setup) return (
                             <tr key={timeframe}>
                               <td className="tk-matrix__tf">{timeframe}</td>
-                              <td colSpan={7} style={{ color: MUTED }}>Unavailable</td>
+                              <td colSpan={7} style={{ color: MUTED }}>{note ? `Unavailable · ${note}` : 'Unavailable'}</td>
                             </tr>
                           )
                           const side = sideOfBias(setup.direction.bias)

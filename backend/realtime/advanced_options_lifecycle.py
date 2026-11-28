@@ -37,6 +37,13 @@ from .acquisition_ledger import (
 )
 from .contracts import canonical_sha256
 from .database_access_v2 import APP_ROLE, V2ConnectionProvider
+# P1-1 (Nov 28, REALTIME_V3_OPEN_SET_ASIDE; OFF = nothing read, every statement as before): a name without usable
+# contracts at open + N min is set aside for the day, short retries before that, dependent rows wake on completion.
+from .advanced_options_member_set_aside import (
+    open_set_aside_cursor,
+    open_short_retry_at,
+    wake_dependents_after_completion,
+)
 from .transient_retry import retry_transient
 from .provider_budget import (
     ProviderBudgetExceeded,
@@ -1737,15 +1744,26 @@ def _finish_claimed_preparation(
                 "Options preparation fence was lost"
             ) from error
         attempts = _observed_provider_attempts(executor, claim)
+        failure_clock = _utc(
+            clock(),
+            "Options preparation failure clock",
+        )
         retry_at, _backoff_seconds = (
             advanced_options_preparation_retry_schedule(
                 session_date=claim.session_date,
-                requested_at=_utc(
-                    clock(),
-                    "Options preparation failure clock",
-                ),
+                requested_at=failure_clock,
                 attempt=claim.attempt,
             )
+        )
+        # P1-1 (REALTIME_V3_OPEN_SET_ASIDE; OFF / RECORD: the schedule above): ON retries a CATALOG_QUOTE
+        # NO_USABLE_CONTRACTS answer 30 s later until open + N min (the pre-open waits inflate the attempt count).
+        retry_at = open_short_retry_at(
+            ticker=claim.ticker,
+            stage=claim.stage,
+            reason=error.reason,
+            requested_at=failure_clock,
+            session_date=claim.session_date,
+            default_retry_at=retry_at,
         )
         with provider.transaction(APP_ROLE) as unit:
             fail_advanced_options_preparation_cursor(
@@ -1916,6 +1934,14 @@ def _finish_claimed_preparation(
             provider_request_ids=provider_request_ids,
             completed_at=completed_at,
         )
+    # P1-1 (REALTIME_V3_OPEN_SET_ASIDE; OFF: nothing, no transaction): after the completion committed, the rows waiting
+    # on this stage's evidence are due now (ON) or counted (RECORD), in their own transaction; never raises.
+    wake_dependents_after_completion(
+        provider,
+        revision_id=claim.revision_id,
+        stage=claim.stage,
+        completed_at=completed_at,
+    )
     return {
         "status": "COMPLETE",
         "stage": claim.stage,
@@ -2110,6 +2136,25 @@ def reconcile_advanced_options_lifecycle_cursor(
     candidates = work_tickers if frozen else (work_tickers | set(configured))
     effective = tuple(sorted(candidates & eligible))
     unavailable = tuple(sorted(set(configured) - set(effective)))
+    # P1-1 (Nov 28, REALTIME_V3_OPEN_SET_ASIDE; OFF: () and nothing read, everything below as before): the names set
+    # aside for the day (no usable contracts at open + N min, ON; or set aside earlier today) leave the session's list
+    # like a name whose Equity is not eligible, so the activation waits only on the others.
+    set_aside = open_set_aside_cursor(
+        cursor,
+        revision_id=revision.revision_id,
+        session_date=target_session_date,
+        underlyings=effective,
+        checked_at=checked,
+        calendar=exchange,
+    )
+    if set_aside:
+        effective = tuple(
+            ticker for ticker in effective if ticker not in set_aside
+        )
+        unavailable = tuple(sorted(set(configured) - set(effective)))
+    set_aside_codes = tuple(
+        f"UNDERLYING_SET_ASIDE:{ticker}" for ticker in set_aside
+    )
     missing_equity = () if effective else configured
     if effective:
         underlyings = effective
@@ -2148,7 +2193,7 @@ def reconcile_advanced_options_lifecycle_cursor(
             None if snapshot is None else snapshot.snapshot_sha256,
             None if snapshot is None else snapshot.cohort_id,
             session_binding_id,
-            (),
+            set_aside_codes,
         )
     if missing_equity:
         _upsert_session(
@@ -2203,13 +2248,24 @@ def reconcile_advanced_options_lifecycle_cursor(
         option_underlyings=underlyings,
         checked_at=checked,
     )
-    cursor.execute(
-        "SELECT stage,status,retry_reason,next_retry_at "
-        "FROM rt.advanced_options_preparation_work "
-        "WHERE revision_id=%s "
-        "ORDER BY stage_order,ticker",
-        (str(revision.revision_id),),
-    )
+    if set_aside:
+        # P1-1: the session's status reads its own names' work (and the one activation row, whatever its ticker).
+        cursor.execute(
+            "SELECT stage,status,retry_reason,next_retry_at "
+            "FROM rt.advanced_options_preparation_work "
+            "WHERE revision_id=%s "
+            "AND (ticker=ANY(%s) OR stage='SESSION_ACTIVATION') "
+            "ORDER BY stage_order,ticker",
+            (str(revision.revision_id), list(underlyings)),
+        )
+    else:
+        cursor.execute(
+            "SELECT stage,status,retry_reason,next_retry_at "
+            "FROM rt.advanced_options_preparation_work "
+            "WHERE revision_id=%s "
+            "ORDER BY stage_order,ticker",
+            (str(revision.revision_id),),
+        )
     work = tuple(cursor.fetchall())
     cursor.execute(
         "SELECT ticker,bool_and(status='COMPLETE') "
@@ -2219,6 +2275,11 @@ def reconcile_advanced_options_lifecycle_cursor(
         (str(revision.revision_id),),
     )
     readiness_rows = tuple(cursor.fetchall())
+    if set_aside:
+        # P1-1: a name set aside for the day never becomes READY; the desired snapshot waits only on the others.
+        readiness_rows = tuple(
+            row for row in readiness_rows if str(row[0]) not in set_aside
+        )
     for ticker, ready in readiness_rows:
         if ready:
             set_desired_member_preparation_cursor(
@@ -2367,7 +2428,7 @@ def reconcile_advanced_options_lifecycle_cursor(
             else tuple(f"FAILED_STAGE:{stage}" for stage in failed)
         ) + tuple(
             f"UNDERLYING_UNAVAILABLE:{ticker}" for ticker in unavailable
-        ),
+        ) + set_aside_codes,
     )
 
 

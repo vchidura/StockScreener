@@ -791,3 +791,28 @@ def load_known_bar_revisions_cursor(
             row = dict(zip(names, fetched))
         result[int(row["instrument_id"])].append(row)
     return result
+
+
+def load_bar_revisions_by_key_cursor(cursor, keys: Sequence[tuple]) -> tuple[dict, ...]:
+    """P0-4 (Nov 28, REALTIME_V3_NATIVE_REPLAY_PIN=ON): exactly the revisions named by their primary key
+    (bar_revision_id, observed_at) - every column, as `load_known_bar_revisions_cursor` returns them - ordered by bar
+    end. The table is append-only (UPDATE / DELETE / TRUNCATE are rejected), so the same keys always read the same rows.
+    Each key may carry more items after the two (ignored)."""
+    if not keys:
+        return ()
+    cursor.execute(
+        "SELECT revision.* FROM rt.bar_revisions AS revision "
+        "JOIN unnest(%s::uuid[],%s::timestamptz[]) AS member(bar_revision_id,observed_at) "
+        "ON revision.bar_revision_id=member.bar_revision_id AND revision.observed_at=member.observed_at "
+        "ORDER BY revision.bar_end,revision.bar_revision_id",
+        ([str(key[0]) for key in keys], [key[1] for key in keys]),
+    )
+    names = None
+    rows = []
+    for fetched in cursor.fetchall():
+        if isinstance(fetched, Mapping):
+            rows.append(dict(fetched))
+        else:
+            names = names or [column[0] for column in cursor.description]
+            rows.append(dict(zip(names, fetched)))
+    return tuple(rows)

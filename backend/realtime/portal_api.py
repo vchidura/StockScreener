@@ -8,6 +8,7 @@ from typing import Callable, Literal
 from uuid import UUID
 import logging
 import os
+import time
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -36,7 +37,7 @@ from .advanced_equity_preparation import (
 from .database_access import RealtimeDatabaseRole
 from .migrations import EXPECTED_DATABASE_NAME
 from .portal_identity import PortalIdentity, PortalIdentityRepository
-from .market_board import SERIES_LOOKBACKS, MarketBoardReader
+from .market_board import SERIES_LOOKBACKS, MarketBoardReader, member_fallback_mode
 from .stock_research import SERIES_LOOKBACKS_DAYS, StockResearchReader
 from .strategy_board import PAGES as STRATEGY_BOARD_PAGES, StrategyBoardReader, StrategyBoardUnavailable
 from .retained_market_context import (
@@ -55,6 +56,7 @@ from .portal_compatibility_repository import (
 )
 from .worker_database import RealtimeProcessDatabase
 from .ticker_repository import RealtimeTickerWorkspaceRepository, TickerPublicationUnavailable
+from .ticker_batch_reads import batch_set_reads_mode, record_line as record_batch_line
 from .portal_api_serving import install_serving
 from .stock_alert_repository import (
     RealtimeStockAlertViewRepository, StockAlertPublicationUnavailable, StockAlertQueryRejected,
@@ -1191,6 +1193,40 @@ def create_realtime_portal_app(
         return retained_market_conditions(retained_workspace_summary(cohort_id))
 
     market_board_reader = MarketBoardReader()
+    member_fallbacks: dict = {}  # (cohort, summary snapshot, mode) -> fallback; a summary never changes
+
+    def market_board_member_fallback(summary, available_by, cohort_id):
+        """Nov 28 (P1-2): REALTIME_V2_API_MARKET_BOARD_MEMBER_FALLBACK (market_board). OFF (unset): None, nothing is
+        read. RECORD: looked up once per summary and logged; None. ON: the members the summary lacks, or None when
+        it lacks none. A failed lookup leaves the board as it is today."""
+        try:
+            mode = member_fallback_mode()
+        except ValueError as error:
+            raise unavailable(error) from error
+        reader = getattr(repositories.ticker_workspace, "summary_member_fallback", None)
+        if mode == "OFF" or reader is None:
+            return None
+        publication = summary["publication"]
+        cohort = cohort_id or UUID(str(publication["cohort_id"]))
+        key = (str(cohort), str(publication["snapshot_id"]), mode)
+        if key not in member_fallbacks:
+            try:
+                found = reader(available_by=available_by, cohort_id=cohort, summary=summary)
+            except PortalReadCapacityTimeout as error:
+                raise unavailable(error) from error
+            except Exception:  # noqa: BLE001 - the board answers as before
+                logging.getLogger(__name__).exception("Realtime market board member fallback read failed")
+                return None
+            if mode == "RECORD":
+                rows = (found or {}).get("rows", {})
+                logging.getLogger(__name__).warning(
+                    "MARKET_BOARD_MEMBER_FALLBACK_RECORD snapshot=%s overview=%s would_add=%s not_found=%s "
+                    "benchmarks_added=%s", publication["snapshot_id"], len(summary["overview"]), len(rows),
+                    len((found or {}).get("missing", ())), sorted(set(rows) & {"SPY", "QQQ", "IWM", "DIA"}))
+            while len(member_fallbacks) >= 8:
+                member_fallbacks.pop(next(iter(member_fallbacks)))
+            member_fallbacks[key] = found
+        return member_fallbacks[key] if mode == "ON" else None
 
     @app.get("/api/stocks/market-board")
     def market_board(cohort_id: UUID | None = None):
@@ -1199,15 +1235,21 @@ def create_realtime_portal_app(
         (one bulk read per cohort and session)."""
         summary = retained_workspace_summary(cohort_id)
         available_by = cutoff()
+        fallback = market_board_member_fallback(summary, available_by, cohort_id)
 
         def load_series():
+            snapshot_ids = [item["snapshot_id"] for item in summary["workspaces"]]
+            if fallback is not None:  # Nov 28 (P1-2): the fallback members' bars come with the others'
+                snapshot_ids += [item["workspace_snapshot_id"] for item in fallback["rows"].values()]
             return repositories.ticker_workspace.cohort_chart_series(
                 available_by=available_by, cohort_id=cohort_id or summary["publication"]["cohort_id"],
-                snapshot_ids=[item["snapshot_id"] for item in summary["workspaces"]],
+                snapshot_ids=snapshot_ids,
                 lookbacks=SERIES_LOOKBACKS,
             )
 
         try:
+            if fallback is not None:
+                return market_board_reader.read(summary, load_series, fallback)
             return market_board_reader.read(summary, load_series)
         except PortalReadCapacityTimeout as error:
             raise unavailable(error) from error
@@ -1589,16 +1631,54 @@ def create_realtime_portal_app(
         except Exception as error:
             logging.getLogger(__name__).exception("Realtime ticker batch catalog read failed")
             raise unavailable(error) from error
-        values, failed = {}, {}
-        for ticker in tickers:
+        def per_member():
+            values, failed = {}, {}
+            for ticker in tickers:
+                try:
+                    values[ticker] = repositories.ticker_workspace.read(
+                        ticker, contract, available_by=available_by, cohort_id=cohort_id, read_mode=read_mode, **params,
+                    )
+                except PortalReadCapacityTimeout as error:
+                    raise unavailable(error) from error
+                except Exception as error:  # noqa: BLE001 - one member never fails the others
+                    failed[ticker] = type(error).__name__
+            return values, failed
+
+        def set_based():
             try:
-                values[ticker] = repositories.ticker_workspace.read(
-                    ticker, contract, available_by=available_by, cohort_id=cohort_id, read_mode=read_mode, **params,
-                )
+                return read_batch(tickers, contract, available_by=available_by, cohort_id=cohort_id,
+                                  read_mode=read_mode, **params)
             except PortalReadCapacityTimeout as error:
                 raise unavailable(error) from error
-            except Exception as error:  # noqa: BLE001 - one member never fails the others
-                failed[ticker] = type(error).__name__
+            except Exception as error:
+                logging.getLogger(__name__).exception("Realtime ticker batch set-based read failed")
+                raise unavailable(error) from error
+
+        # Nov 28 (P1-3): REALTIME_V2_API_BATCH_SET_READS (ticker_batch_reads), read per request. OFF (unset) = the
+        # per-member reads, as before; RECORD = they answer and the set-based read is logged against them; ON = the
+        # set-based read answers. A repository without it, or a read it does not cover, is read per member.
+        try:
+            mode = batch_set_reads_mode()
+        except ValueError as error:
+            raise unavailable(error) from error
+        read_batch = getattr(repositories.ticker_workspace, "read_batch", None)
+        answer = set_based() if mode == "ON" and read_batch is not None else None
+        if answer is None:
+            started = time.perf_counter()
+            values, failed = per_member()
+            if mode == "RECORD" and read_batch is not None:
+                today_seconds = time.perf_counter() - started
+                try:
+                    started = time.perf_counter()
+                    recorded = set_based()
+                    if recorded is not None:
+                        logging.getLogger(__name__).warning(record_batch_line(
+                            contract, read_mode, tickers, (values, failed), recorded, today_seconds,
+                            time.perf_counter() - started))
+                except Exception:  # noqa: BLE001 - RECORD never changes today's answer
+                    logging.getLogger(__name__).warning("API_BATCH_SET_READS_RECORD unavailable", exc_info=True)
+        else:
+            values, failed = answer
         if tickers and not values:
             raise HTTPException(503, "Realtime ticker batch read has no available member")
         return tickers, values, failed, available_by

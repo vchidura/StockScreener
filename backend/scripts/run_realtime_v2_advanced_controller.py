@@ -54,10 +54,15 @@ from realtime.advanced_stream_gap_repair import (  # noqa: E402
     load_stored_minutes_cursor,
     load_stream_gap_repair_scope_cursor,
     member_only_hole,
+    PENDING_LATER_BAR,
+    RECHECK_RECORD_MARK,
 )
 from realtime.confirmed_empty_minutes import (  # noqa: E402
+    MAX_CONFIRMED_EMPTY_RECHECKS,
+    confirmed_empty_recheck_mode,
     load_confirmed_empty_minutes_cursor,
     member_hole_grace_seconds,
+    repair_terminal_hole_skip_mode,
 )
 from realtime.advanced_realtime_desired_state_repository import (  # noqa: E402
     load_effective_desired_state_reconciliation_cursor,
@@ -966,6 +971,17 @@ def _load_hybrid_window_cursor(
     )
 
 
+def _skip_minutes(skip_holes, instrument_ids):
+    """P0-1 (REALTIME_V2_REPAIR_TERMINAL_HOLE_SKIP): the member minutes of holes the planner skips, counted as stored
+    so the planner and the member-hole path look past them."""
+    return {
+        (instrument_id, start + timedelta(minutes=index))
+        for start, end in skip_holes
+        for index in range(int((end - start).total_seconds() // 60))
+        for instrument_id in instrument_ids
+    }
+
+
 def _load_hybrid_progress_cursor(
     cursor,
     plan_id,
@@ -973,6 +989,7 @@ def _load_hybrid_progress_cursor(
     *,
     session_open,
     through,
+    skip_holes=(),
 ):
     cursor.execute(
         "SELECT min(started_at) FROM rt.stream_sessions "
@@ -1002,7 +1019,7 @@ def _load_hybrid_progress_cursor(
                 start=session_open,
                 end=through,
                 confirmed_empty_plan_id=plan_id,
-            ),
+            ) | _skip_minutes(skip_holes, instrument_ids),
             instrument_ids=instrument_ids,
             start=session_open,
             end=through,
@@ -1308,6 +1325,13 @@ class _HybridRepairCoordinator:
             NAMESPACE_URL,
             f"stockscreener:advanced-hybrid-owner:{runtime_scope.plan_id}",
         )
+        # P0-1 (Nov 27): the hole the current window repairs; holes whose repair ended blocked, by start ->
+        # [end, retry_at, blocks] (REALTIME_V2_REPAIR_TERMINAL_HOLE_SKIP); re-checks per hole start of a hole that waits
+        # for a later provider bar (REALTIME_V2_CONFIRMED_EMPTY_RECHECK); RECORD lines already printed.
+        self.planned_hole = None
+        self.terminal_holes = {}
+        self.recheck_counts = {}
+        self.record_lines = set()
         self.window = None
         self.instrument_ids = ()
         self.process = None
@@ -1322,7 +1346,7 @@ class _HybridRepairCoordinator:
     def unresolved(self):
         return self.process is not None or self.window is not None
 
-    def _block_repair(self, now, reason):
+    def _block_repair(self, now, reason, detail=None):
         # A repair that cannot finish must never end the session: the feed is
         # still live, and the input gate keeps the affected windows blocked.
         if reason != self.repair_blocked:
@@ -1331,11 +1355,62 @@ class _HybridRepairCoordinator:
                 file=sys.stderr,
                 flush=True,
             )
+        if detail:
+            # P0-1 (c): Nov 27 printed BLOCKED_CONFIGURATION once and nothing about why (the child's
+            # "gap repair plan conflicts with durable gap state" was only in the report file).
+            hole = self.planned_hole
+            print(
+                "Advanced hybrid repair failure detail"
+                + (f" (hole {hole[0].isoformat()} - {hole[1].isoformat()})" if hole else "")
+                + f": {detail}",
+                file=sys.stderr,
+                flush=True,
+            )
         self.repair_blocked = reason
         self.window = None
         self.next_plan_at = now + timedelta(
             seconds=REPAIR_BLOCKED_RETRY_SECONDS
         )
+        self._note_terminal_hole(now, reason)
+
+    def _record_once(self, line):
+        if line not in self.record_lines:
+            self.record_lines.add(line)
+            print(line, file=sys.stderr, flush=True)
+
+    def _note_terminal_hole(self, now, reason):
+        """P0-1 (b): remember the hole whose repair just ended blocked, so the planner can look past it (ON) or say it
+        would (RECORD). A budget block is not about the hole."""
+        mode = repair_terminal_hole_skip_mode()
+        hole = self.planned_hole
+        if mode == "OFF" or hole is None or reason == "AUTHORIZATION_EXHAUSTED":
+            return
+        end, _retry_at, blocks = self.terminal_holes.get(hole[0], (hole[1], None, 0))
+        self.terminal_holes[hole[0]] = [
+            max(end, hole[1]),
+            now + timedelta(seconds=REPAIR_BLOCKED_RETRY_SECONDS),
+            blocks + 1,
+        ]
+        if mode == "ON":
+            # newer holes need not wait out the back-off; a short pause keeps a failing plan from spinning
+            self.next_plan_at = now + timedelta(seconds=5)
+
+    def _skip_holes(self, now):
+        """P0-1 (b): (start, end) of the terminal holes the planner looks past now: in back-off, or out of tries."""
+        return tuple(
+            (start, end)
+            for start, (end, retry_at, blocks) in sorted(self.terminal_holes.items())
+            if now < retry_at or blocks >= REPAIR_MAXIMUM_RETRIES
+        )
+
+    @staticmethod
+    def _child_failure_detail(report, stderr):
+        """P0-1 (c): the child's own reason - a failed member's detail, else the last line of its stderr."""
+        for member in (report or {}).get("members") or ():
+            if member.get("status") not in {"REPAIRED", None} and member.get("detail"):
+                return f"{member.get('ticker')}: {member['detail']}"[:240]
+        lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+        return lines[-1][:240] if lines else None
 
     def _reload_window(self):
         with self.provider.transaction(APP_ROLE, read_only=True) as unit:
@@ -1389,6 +1464,8 @@ class _HybridRepairCoordinator:
             ).replace(second=0, microsecond=0),
             self.runtime_scope.authorized_end_at,
         )
+        skip_mode = repair_terminal_hole_skip_mode()
+        skip_holes = self._skip_holes(now) if skip_mode == "ON" else ()
         with self.provider.transaction(APP_ROLE, read_only=True) as unit:
             (
                 stream_started_at,
@@ -1401,15 +1478,24 @@ class _HybridRepairCoordinator:
                 self.runtime_scope.cohort_id,
                 session_open=self.session_open,
                 through=through,
+                skip_holes=skip_holes,
             )
         if stream_started_at is None:
             return
         self.stream_started_at = stream_started_at
         if hole_start is None:
-            hole_start, hole_end = self._member_hole(now, through, instrument_ids)
+            hole_start, hole_end = self._member_hole(now, through, instrument_ids, skip_holes=skip_holes)
+        if skip_mode == "RECORD" and hole_start is not None:
+            for start, end in self._skip_holes(now):
+                if start <= hole_start < end:
+                    self._record_once(
+                        "Advanced hybrid repair RECORD: would skip terminal hole "
+                        f"{start.isoformat()} - {end.isoformat()} and plan a newer hole"
+                    )
         self.first_missing_minute = hole_start
         if hole_start is None:
             return
+        self.planned_hole = (hole_start, hole_end)
         startup = plan_hybrid_startup(
             session_open=self.session_open,
             stream_started_at=hole_end,
@@ -1483,9 +1569,10 @@ class _HybridRepairCoordinator:
             return
         self.instrument_ids = instrument_ids
 
-    def _member_hole(self, now, through, instrument_ids):
+    def _member_hole(self, now, through, instrument_ids, skip_holes=()):
         """Nov 24 (REALTIME_V2_MEMBER_HOLE_GRACE_SECONDS; unset = no read, as before): no hole is older than the
-        storage grace, so look at the minutes younger than it for a hole that only a few members have."""
+        storage grace, so look at the minutes younger than it for a hole that only a few members have.
+        `skip_holes` (P0-1, REALTIME_V2_REPAIR_TERMINAL_HOLE_SKIP=ON): terminal holes it looks past."""
         grace = member_hole_grace_seconds()
         if grace is None:
             return None, None
@@ -1505,6 +1592,8 @@ class _HybridRepairCoordinator:
                 end=end,
                 confirmed_empty_plan_id=self.runtime_scope.plan_id,
             )
+        if skip_holes:
+            present = present | _skip_minutes(skip_holes, instrument_ids)
         hole = member_only_hole(present, instrument_ids=instrument_ids, start=start, end=end)
         if hole is None:
             return None, None
@@ -1574,6 +1663,9 @@ class _HybridRepairCoordinator:
         self.repair_blocked = None
         self.repaired_through = through
         self.window = None
+        if self.planned_hole is not None:
+            self.terminal_holes.pop(self.planned_hole[0], None)
+            self.recheck_counts.pop(self.planned_hole[0], None)
 
     def _durable_closure_complete(self):
         identity = self.window.identity
@@ -1612,6 +1704,8 @@ class _HybridRepairCoordinator:
             report is not None
             and report.get("status") == "RETRYABLE_COVERAGE_PENDING"
         ):
+            if self._wait_for_later_bar(now, report):
+                return
             attempt = self.window.owner_epoch
             if attempt < self.window.identity.maximum_attempts:
                 with self.provider.transaction(APP_ROLE) as unit:
@@ -1630,7 +1724,7 @@ class _HybridRepairCoordinator:
                     state="RETAINED_GAP",
                     checked_at=now,
                 )
-            self._block_repair(now, "BLOCKED_GAP")
+            self._block_repair(now, "BLOCKED_GAP", detail=self._child_failure_detail(report, None))
             return
         if return_code:
             if (
@@ -1660,9 +1754,61 @@ class _HybridRepairCoordinator:
             self._block_repair(
                 now,
                 failure.terminal_outcome or "FAILED_INFRASTRUCTURE",
+                detail=self._child_failure_detail(report, stderr),
             )
             return
         self._verify_completed(now)
+
+    def _wait_for_later_bar(self, now, report):
+        """P0-1 (a), REALTIME_V2_CONFIRMED_EMPTY_RECHECK: every member the attempt did not repair lacks only no-trade
+        minutes that the provider cannot prove empty before the member trades again. ON: end this window without a
+        block and plan the hole again once the next minute's provider bar can exist, instead of spending the second
+        attempt seconds later (Nov 27 15:13:05 / 15:13:19) and then blocking 300 s. True when it took over."""
+        mode = confirmed_empty_recheck_mode()
+        if mode == "OFF":
+            return False
+        members = report.get("members") or ()
+        hole = self.planned_hole
+        if mode == "RECORD":
+            if hole is not None and any(RECHECK_RECORD_MARK in str(m.get("detail") or "") for m in members):
+                self._record_once(
+                    "Advanced hybrid repair RECORD: hole "
+                    f"{hole[0].isoformat()} - {hole[1].isoformat()} would wait for a later provider bar"
+                )
+            return False
+        pending = [m for m in members if m.get("status") == PENDING_LATER_BAR]
+        if (
+            hole is None
+            or not pending
+            or any(m.get("status") not in {"REPAIRED", PENDING_LATER_BAR} for m in members)
+        ):
+            return False
+        count = self.recheck_counts.get(hole[0], 0) + 1
+        if count > MAX_CONFIRMED_EMPTY_RECHECKS:
+            return False
+        self.recheck_counts[hole[0]] = count
+        with self.provider.transaction(APP_ROLE) as unit:
+            _finish_hybrid_window_cursor(
+                unit.cursor,
+                self.window.identity.repair_id,
+                state="RETAINED_GAP",
+                checked_at=now,
+            )
+        recheck_at = max(
+            now.replace(second=0, microsecond=0) + timedelta(seconds=65),
+            hole[1] + timedelta(seconds=65),
+        )
+        print(
+            f"Advanced hybrid repair: hole {hole[0].isoformat()} - {hole[1].isoformat()} waits for a later "
+            f"provider bar ({', '.join(str(m.get('ticker')) for m in pending)}); re-check at "
+            f"{recheck_at.isoformat()} ({count}/{MAX_CONFIRMED_EMPTY_RECHECKS})",
+            file=sys.stderr,
+            flush=True,
+        )
+        self.window = None
+        self.repair_blocked = None
+        self.next_plan_at = recheck_at
+        return True
 
     def _finish_process(self, now):
         return_code = self.process.poll()

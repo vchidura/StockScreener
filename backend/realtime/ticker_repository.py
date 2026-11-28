@@ -1,11 +1,12 @@
 """Bounded target-local producer and stored-only Ticker Workspace reader."""
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 import hashlib
 import logging
 from pathlib import Path
-from threading import Lock
+from threading import Lock, local
 from uuid import UUID
 
 import exchange_calendars
@@ -56,6 +57,7 @@ from .pattern_watch_live import hold_mode as pattern_watch_hold_mode, live_field
 from .ticker_references import (
     BarLineageChanged, chart_group_ranges, chart_points, compose_charts, evidence_expectations,
 )
+from .ticker_chart_gaps import chart_gap_fallback_mode, gap_fallback_group, label_chart_gaps, record_gap_fallback
 from .ticker_reconstruction import publication_source_cutoff
 from .worker_database import RealtimeProcessDatabase
 from research.forming_patterns import summarize_cross_frame_patterns
@@ -816,6 +818,92 @@ STORE_QUOTE_BY_INSTRUMENT_SQL = (
     "AND observed_at>=(%s::date)::timestamp AT TIME ZONE 'UTC' "
     "ORDER BY bar_end DESC, observed_at DESC LIMIT 1"
 )
+# The stored-quote read of `_store_quote` with the switch OFF (parameters: ticker, session, cutoff, cutoff).
+STORE_QUOTE_SQL = (
+    "SELECT close_price, bar_end FROM rt.bar_revisions "
+    "WHERE ticker=%s AND provider_tier='MASSIVE_ADVANCED' AND interval='5m' "
+    "AND adjustment_basis='RAW_UNADJUSTED' AND session_scope='RTH' AND is_final "
+    "AND session_date=%s AND bar_end<=%s AND observed_at<=%s "
+    "ORDER BY bar_end DESC, observed_at DESC LIMIT 1"
+)
+
+
+def _chart_period(result, period, cutoff):
+    """The chart points of `period`, counted back from the last point's day."""
+    if period not in PERIOD_DAYS:
+        raise ValueError("Unsupported ticker chart period")
+    boundary = datetime.fromtimestamp(result[-1]["time"], cutoff.tzinfo) - timedelta(days=PERIOD_DAYS[period])
+    boundary = boundary.replace(hour=0, minute=0, second=0, microsecond=0)
+    return [point for point in result if point["time"] >= boundary.timestamp()]
+
+
+def _store_quote_value(quote, row, running):
+    """The quote `_store_quote` answers for a stored 5m close `row` of the running session."""
+    price = float(row["close_price"])
+    base = float(quote["price"])
+    return dict(
+        quote,
+        price=price,
+        as_of=_stamp(row["bar_end"]).isoformat(),
+        trade_date=running,
+        source="5m_store",
+        previous_close=base,
+        change=round(price - base, 4),
+        change_percent=round((price / base - 1) * 100, 2) if base else None,
+    )
+
+
+def _snapshot_identity_statement(read_mode, *, many=False):
+    """The identity read of `_snapshot_identity` (one member: key and snapshot `=%s`). Nov 28 (P1-3): `many` reads
+    the same columns for a set of members in one statement (key and snapshot `=ANY(...)`, plus the key itself)."""
+    statement = (
+        "SELECT snapshot.snapshot_id, snapshot.payload_sha256, snapshot.source_manifest_sha256, "
+        "snapshot.generated_at, snapshot.provider_tier, snapshot.source_generation, "
+        "manifest.manifest_id AS cohort_manifest_id, "
+        "manifest.manifest_sha256 AS cohort_manifest_sha256, "
+        "history_binding.binding_sha256 AS history_binding_sha256, "
+        "snapshot.source_manifest->'reference' AS reference, "
+        "snapshot.source_manifest->>'version' AS manifest_version, "
+        "snapshot.source_manifest->>'cohort_id' AS manifest_cohort_id, "
+        "snapshot.source_manifest->>'source_manifest_sha256' AS manifest_cohort_sha256, "
+        "snapshot.source_manifest->>'history_binding_sha256' "
+        "AS manifest_history_binding_sha256, "
+        "snapshot.source_manifest->>'provider_tier' AS manifest_provider_tier, "
+        "(snapshot.source_manifest->>'source_generation')::integer AS manifest_source_generation, "
+        "snapshot.source_manifest->>'identity_continuity_sha256' "
+        "AS manifest_identity_continuity_sha256, "
+        "snapshot.source_manifest->>'known_by' AS manifest_known_by, "
+        "snapshot.source_manifest->'history_scope_chain' "
+        "AS manifest_history_scope_chain "
+        ", snapshot.source_manifest->'reconstruction' AS reconstruction, snapshot.session_date, "
+        "snapshot.payload->'quote'->>'as_of' AS market_time "
+        + (", snapshot.snapshot_key AS batch_snapshot_key " if many else "") +
+        "FROM " + SNAPSHOT_RELATION + " "
+        "JOIN rt.cohorts AS cohort ON cohort.cohort_id=snapshot.cohort_id "
+        "JOIN rt.subscription_manifests AS manifest ON manifest.manifest_id=cohort.manifest_id "
+        "LEFT JOIN rt.cohort_history_bindings AS history_binding "
+        "ON history_binding.target_cohort_id=cohort.cohort_id "
+        + (_CURRENT_SCREENING_JOIN if read_mode == "current" else "") +
+        "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_key"
+        + ("=ANY(%s::text[]) " if many else "=%s ") +
+        "AND snapshot.generated_at<=%s AND cohort.created_at<=%s AND cohort.effective_at<=%s "
+        "AND manifest.created_at<=%s "
+    )
+    if read_mode == "current":
+        statement += "AND screening.generated_at<=%s AND snapshot.provider_tier=screening.provider_tier "
+    return statement + (" AND snapshot.snapshot_id=ANY(%s::uuid[])" if many else " AND snapshot.snapshot_id=%s")
+
+
+class _BatchReadContext(local):
+    """Nov 28 (P1-3): set while this thread runs a set-based batch read (`ticker_batch_reads`): every read the
+    repository makes then uses the batch's one transaction, and the source-manifest identity of equal inputs is
+    computed once per batch. Never set outside a batch read."""
+
+    cursor = None
+    manifest_identity = None
+
+
+_NO_BATCH = _BatchReadContext()
 
 
 def quote_by_instrument_enabled(environ=None) -> bool:
@@ -842,6 +930,36 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
         # Nov 25: REALTIME_V2_TICKER_PUBLICATION_GRACE_SECONDS is read at every freshness check; an invalid value
         # refuses the start here as well.
         publication_grace_seconds()
+        self._batch = _BatchReadContext()
+
+    def _batch_context(self):
+        return getattr(self, "_batch", None) or _NO_BATCH
+
+    def _cursor(self):
+        # Nov 28 (P1-3): inside a set-based batch read every read of this thread joins the batch's one transaction;
+        # otherwise each read has its own transaction, as before.
+        shared = self._batch_context().cursor
+        return super()._cursor() if shared is None else nullcontext(shared)
+
+    def _begin(self, cursor) -> None:
+        if self._batch_context().cursor is None:  # a batch read configured its one transaction when it began
+            super()._begin(cursor)
+
+    def _manifest_identity(self, cursor, manifest, **kwargs):
+        """`source_manifest_identity_cursor`; inside a batch read computed once per batch for equal inputs."""
+        memo = self._batch_context().manifest_identity
+        if memo is None:
+            return source_manifest_identity_cursor(cursor, manifest, **kwargs)
+        return memo(cursor, manifest, **kwargs)
+
+    def read_batch(self, tickers, contract, *, available_by, cohort_id, read_mode, **params):
+        """Nov 28 (P1-3): every member's `read(ticker, contract, ...)` as set-based reads in one transaction
+        (`ticker_batch_reads`). Returns (values, failed) - each value and each failure equals the per-ticker read -
+        or None for a read it does not cover (the caller then reads per ticker)."""
+        from .ticker_batch_reads import read_members
+
+        return read_members(self, tickers, contract, available_by=available_by, cohort_id=cohort_id,
+                            read_mode=read_mode, **params)
 
     def _load_lock(self, key):
         with self._cache_guard:
@@ -861,6 +979,37 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                     self._chart_cache.put(key, points)
         return points
 
+    @staticmethod
+    def _gap_fallback(payload, interval):
+        """The lineage-head group to draw a missing chart from (switch ON), else None. RECORD logs what ON would
+        serve and returns None; OFF returns None without looking."""
+        mode = chart_gap_fallback_mode()
+        if mode == "OFF":
+            return None
+        group = gap_fallback_group(payload, interval)
+        if group is not None and mode == "RECORD":
+            record_gap_fallback(payload, interval, group)
+            return None
+        return group
+
+    def _gap_chart(self, payload, interval, group):
+        """Nov 28 (P1-2, REALTIME_V2_API_CHART_GAP_FALLBACK=ON): the chart of an interval the workspace has no chart
+        for because a session bar is missing, drawn from the publication's own lineage-head group (`group`, the
+        same bars the projection saw, verified like any chart) with each hole labelled (`label_chart_gaps`).
+        Cached like a chart, under the interval's own gap key."""
+        source = payload["_chart_source"]
+        key = (source["cohort_id"], source["ticker"], source["snapshot_id"], interval + ":gap")
+        points = self._chart_cache.get(key)
+        if points is None:
+            with self._load_lock(key[:2] + key[3:]):
+                points = self._chart_cache.get(key)
+                if points is None:
+                    head = source["bar_lineage"]["groups"][group]
+                    points = label_chart_gaps(
+                        self._load_chart(source, group, {interval: head["last_bar_end"]}, interval), interval)
+                    self._chart_cache.put(key, points)
+        return points
+
     def _load_chart(self, source, group_key, chart_market_times, interval):
         manifest = dict(bar_lineage=source["bar_lineage"])
         refs = {interval: group_key}
@@ -871,6 +1020,12 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 cursor, instrument_id=source["instrument_id"], security_id=UUID(source["security_id"]),
                 groups=chart_group_ranges(manifest, refs),
             )
+        return self._compose_chart(source, group_key, chart_market_times, interval, rows)
+
+    def _compose_chart(self, source, group_key, chart_market_times, interval, rows):
+        """The chart points of one interval from its loaded lineage-head rows (`rows`: group key -> bar rows)."""
+        manifest = dict(bar_lineage=source["bar_lineage"])
+        refs = {interval: group_key}
         try:
             return compose_charts(manifest, refs, chart_market_times, rows)[interval]
         except BarLineageChanged:
@@ -1508,6 +1663,75 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
         return dict(overview=overview, setup=setup, publication=publication,
                     workspaces=deepcopy(payload["workspaces"]), setup_evidence_refs=setup_evidence_refs)
 
+    SUMMARY_FALLBACK_DEPTH = 36  # earlier summaries looked at: three hours of five-minute windows
+
+    def summary_member_fallback(self, *, available_by, cohort_id, summary):
+        """Nov 28 (P1-2, market_board.MEMBER_FALLBACK_SWITCH): the members a retained summary names unavailable,
+        each with its row from the newest earlier summary of the same cohort and session that has it (newest
+        first, at most SUMMARY_FALLBACK_DEPTH, each verified by its stored payload and manifest digests). Returns
+        None when the summary lacks no member, else {"rows": ticker -> {row, reason, as_of (that summary's cutoff),
+        summary_snapshot_id, workspace_snapshot_id}, "missing": members found in none}."""
+        cutoff = _utc(available_by, "available_by")
+        publication = summary["publication"]
+        present = {row["ticker"] for row in summary["overview"]}
+        with self._cursor() as cursor:
+            self._begin(cursor)
+            cursor.execute(
+                "SELECT snapshot.payload->'unavailable_members' AS missing, snapshot.generated_at "
+                "FROM " + SNAPSHOT_RELATION + " WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s "
+                "AND snapshot.snapshot_key='PLATFORM' AND snapshot.snapshot_id=%s",
+                (str(cohort_id), TICKER_WORKSPACE_SUMMARY_VERSION, str(publication["snapshot_id"])),
+            )
+            head = cursor.fetchone()
+            missing = sorted(set((head or {}).get("missing") or ()) - present)
+            if not missing:
+                return None
+            cursor.execute(
+                "SELECT snapshot.snapshot_id FROM " + SNAPSHOT_IDENTITY_RELATION + " WHERE snapshot.cohort_id=%s "
+                "AND snapshot.snapshot_type=%s AND snapshot.snapshot_key='PLATFORM' AND snapshot.session_date=%s "
+                "AND snapshot.generated_at<%s AND snapshot.generated_at<=%s "
+                "ORDER BY snapshot.generated_at DESC, snapshot.snapshot_id LIMIT %s",
+                (str(cohort_id), TICKER_WORKSPACE_SUMMARY_VERSION, publication["session"], head["generated_at"],
+                 cutoff, self.SUMMARY_FALLBACK_DEPTH),
+            )
+            earlier = [str(row["snapshot_id"]) for row in cursor.fetchall()]
+            rows, wanted = {}, set(missing)
+            for snapshot_id in earlier:
+                if not wanted:
+                    break
+                cursor.execute(
+                    "SELECT snapshot.payload, snapshot.source_manifest, snapshot.payload_sha256, "
+                    "snapshot.source_manifest_sha256 FROM " + SNAPSHOT_RELATION + " WHERE snapshot.snapshot_id=%s",
+                    (snapshot_id,),
+                )
+                found = cursor.fetchone()
+                if found is None or found["payload"] is None:
+                    continue
+                payload = found["payload"]
+                if (canonical_sha256(payload) != found["payload_sha256"]
+                        or canonical_sha256(found["source_manifest"]) != found["source_manifest_sha256"]
+                        or payload.get("version") != TICKER_WORKSPACE_SUMMARY_VERSION
+                        or str(payload.get("cohort_id")) != str(cohort_id)
+                        or payload.get("session") != publication["session"]):
+                    logging.getLogger(__name__).warning("Summary %s skipped for the member fallback: digest drift",
+                                                        snapshot_id)
+                    continue
+                workspaces = {item["ticker"]: item for item in payload["workspaces"]}
+                for row in payload["overview"]:
+                    ticker = row["ticker"]
+                    if ticker not in wanted or ticker not in workspaces:
+                        continue
+                    row = deepcopy(row)
+                    if "sector" in row:
+                        row["sector"] = effective_sector(ticker, row["sector"])
+                    rows[ticker] = dict(
+                        row=row, reason="NOT_IN_PUBLICATION", as_of=payload["generated_at"],
+                        summary_snapshot_id=snapshot_id,
+                        workspace_snapshot_id=str(workspaces[ticker]["snapshot_id"]),
+                    )
+                    wanted.discard(ticker)
+        return dict(rows=rows, missing=sorted(wanted))
+
     def scan_patterns(self, *, interval, limit, available_by, cohort_id=None, snapshot_id=None, read_mode="current", session_date=None):
         if interval not in PATTERN_WATCH_INTERVALS:
             raise ValueError("Unsupported Pattern Watch interval")
@@ -1622,42 +1846,10 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 if entry is None:
                     raise TickerPublicationUnavailable("Ticker Workspace has no stored publication for this cohort")
                 selected = str(entry["snapshot_id"])
-            statement = (
-                "SELECT snapshot.snapshot_id, snapshot.payload_sha256, snapshot.source_manifest_sha256, "
-                "snapshot.generated_at, snapshot.provider_tier, snapshot.source_generation, "
-                "manifest.manifest_id AS cohort_manifest_id, "
-                "manifest.manifest_sha256 AS cohort_manifest_sha256, "
-                "history_binding.binding_sha256 AS history_binding_sha256, "
-                "snapshot.source_manifest->'reference' AS reference, "
-                "snapshot.source_manifest->>'version' AS manifest_version, "
-                "snapshot.source_manifest->>'cohort_id' AS manifest_cohort_id, "
-                "snapshot.source_manifest->>'source_manifest_sha256' AS manifest_cohort_sha256, "
-                "snapshot.source_manifest->>'history_binding_sha256' "
-                "AS manifest_history_binding_sha256, "
-                "snapshot.source_manifest->>'provider_tier' AS manifest_provider_tier, "
-                "(snapshot.source_manifest->>'source_generation')::integer AS manifest_source_generation, "
-                "snapshot.source_manifest->>'identity_continuity_sha256' "
-                "AS manifest_identity_continuity_sha256, "
-                "snapshot.source_manifest->>'known_by' AS manifest_known_by, "
-                "snapshot.source_manifest->'history_scope_chain' "
-                "AS manifest_history_scope_chain "
-                ", snapshot.source_manifest->'reconstruction' AS reconstruction, snapshot.session_date, "
-                "snapshot.payload->'quote'->>'as_of' AS market_time "
-                "FROM " + SNAPSHOT_RELATION + " "
-                "JOIN rt.cohorts AS cohort ON cohort.cohort_id=snapshot.cohort_id "
-                "JOIN rt.subscription_manifests AS manifest ON manifest.manifest_id=cohort.manifest_id "
-                "LEFT JOIN rt.cohort_history_bindings AS history_binding "
-                "ON history_binding.target_cohort_id=cohort.cohort_id "
-                + (_CURRENT_SCREENING_JOIN if read_mode == "current" else "") +
-                "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_key=%s "
-                "AND snapshot.generated_at<=%s AND cohort.created_at<=%s AND cohort.effective_at<=%s "
-                "AND manifest.created_at<=%s "
-            )
+            statement = _snapshot_identity_statement(read_mode)
             parameters = (str(cohort_id), TICKER_WORKSPACE_VERSION, symbol, cutoff, cutoff, cutoff, cutoff)
             if read_mode == "current":
-                statement += "AND screening.generated_at<=%s AND snapshot.provider_tier=screening.provider_tier "
                 parameters += (cutoff,)
-            statement += " AND snapshot.snapshot_id=%s"
             parameters += (selected,)
             cursor.execute(statement, parameters)
             row = cursor.fetchone()
@@ -1763,29 +1955,11 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 # alone has no index and reads every partition (Nov 23: ~3 s of a read slot per quote).
                 cursor.execute(STORE_QUOTE_BY_INSTRUMENT_SQL, (ticker, ticker, running, cutoff, cutoff, running))
             else:
-                cursor.execute(
-                    "SELECT close_price, bar_end FROM rt.bar_revisions "
-                    "WHERE ticker=%s AND provider_tier='MASSIVE_ADVANCED' AND interval='5m' "
-                    "AND adjustment_basis='RAW_UNADJUSTED' AND session_scope='RTH' AND is_final "
-                    "AND session_date=%s AND bar_end<=%s AND observed_at<=%s "
-                    "ORDER BY bar_end DESC, observed_at DESC LIMIT 1",
-                    (ticker, running, cutoff, cutoff),
-                )
+                cursor.execute(STORE_QUOTE_SQL, (ticker, running, cutoff, cutoff))
             row = cursor.fetchone()
         if row is None:
             return None
-        price = float(row["close_price"])
-        base = float(quote["price"])
-        return dict(
-            quote,
-            price=price,
-            as_of=_stamp(row["bar_end"]).isoformat(),
-            trade_date=running,
-            source="5m_store",
-            previous_close=base,
-            change=round(price - base, 4),
-            change_percent=round((price / base - 1) * 100, 2) if base else None,
-        )
+        return _store_quote_value(quote, row, running)
 
     def _snapshot(self, ticker, cutoff, cohort_id, snapshot_id=None, read_mode="current", *, strict_snapshot=False):
         symbol = ticker.strip().upper()
@@ -1839,7 +2013,7 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             source_cutoff = publication_source_cutoff(row["generated_at"], manifest.get("reconstruction"),
                 session_date=row.get("session_date"), market_time=payload["quote"]["as_of"])
             expected_source_manifest_sha256, continuity_rows = (
-                source_manifest_identity_cursor(
+                self._manifest_identity(
                     cursor,
                     manifest,
                     manifest_id=row.get("cohort_manifest_id"),
@@ -2020,16 +2194,24 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             by_reference = contract == "chart" and "chart_refs" in payload
             values = payload["chart_refs"] if by_reference else payload[
                 {"chart": "charts", "patterns": "patterns", "channel": "channels"}[contract]]
+            gap_group = None
             if interval not in values:
-                raise TickerPublicationUnavailable(payload["missing_producers"].get(f"chart:{interval}", "RETAINED_INTERVAL_UNAVAILABLE"))
+                # Nov 28 (P1-2): REALTIME_V2_API_CHART_GAP_FALLBACK (ticker_chart_gaps); OFF refuses as before.
+                gap_group = self._gap_fallback(payload, interval) if by_reference else None
+                if gap_group is None:
+                    raise TickerPublicationUnavailable(payload["missing_producers"].get(f"chart:{interval}", "RETAINED_INTERVAL_UNAVAILABLE"))
             _read_availability(
-                payload["chart_market_times"][interval],
+                payload["chart_market_times"][interval] if gap_group is None
+                else payload["_chart_source"]["bar_lineage"]["groups"][gap_group]["last_bar_end"],
                 cutoff,
                 interval,
                 read_state,
                 provider_tier,
             )
-            result = self._chart(payload, interval) if by_reference else values[interval]
+            if gap_group is not None:
+                result = self._gap_chart(payload, interval, gap_group)
+            else:
+                result = self._chart(payload, interval) if by_reference else values[interval]
             if contract == "patterns":
                 # Nov 23 (user): the price at the window cutoff beside the completed-bar analysis (additive keys;
                 # `last_close` keeps its meaning). Built from the same workspace, never stored.
@@ -2037,11 +2219,7 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 return dict(result, **live) if live else result
             if contract != "chart":
                 return result
-            if period not in PERIOD_DAYS:
-                raise ValueError("Unsupported ticker chart period")
-            boundary = datetime.fromtimestamp(result[-1]["time"], cutoff.tzinfo) - timedelta(days=PERIOD_DAYS[period])
-            boundary = boundary.replace(hour=0, minute=0, second=0, microsecond=0)
-            return [point for point in result if point["time"] >= boundary.timestamp()]
+            return _chart_period(result, period, cutoff)
         if contract == "quote":
             quote = payload["quote"]
             _read_availability(

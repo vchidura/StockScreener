@@ -94,9 +94,22 @@ def _apply_limits(args):
 
 
 def _vm_peak_mb():
+    return _status_mb("VmPeak")
+
+
+def _vm_hwm_mb():
+    """P0-5 (Nov 28): this job's own peak resident memory. `ru_maxrss` (maxrss_mb) is per process and survives
+    exec on Linux: the kernel folds the pre-exec address space's high-water into it, and the scheduler spawns the job
+    without a fork-time copy (vfork), so maxrss_mb reports the Equity scheduler's peak RSS when that is higher (Nov 27:
+    SESSION_COHORT 5,114 MB with VmPeak 1,199 MB; AFTER_CLOSE 9,158 MB). VmHWM belongs to the job's own address
+    space (reset at exec): the number to read against --memory-limit-mb. Reporting only; maxrss_mb is kept."""
+    return _status_mb("VmHWM")
+
+
+def _status_mb(field):
     try:
         for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
-            if line.startswith("VmPeak:"):
+            if line.startswith(field + ":"):
                 return round(int(line.split()[1]) / 1024, 1)
     except OSError:
         return None
@@ -138,7 +151,7 @@ def main(argv=None) -> int:
             pool.closeall()
         report.update(seconds=round(time.perf_counter() - started, 2),
                       maxrss_mb=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
-                      vm_peak_mb=_vm_peak_mb(), limits=dict(memory_mb=args.memory_limit_mb,
+                      vm_peak_mb=_vm_peak_mb(), vm_hwm_mb=_vm_hwm_mb(), limits=dict(memory_mb=args.memory_limit_mb,
                                                            cpu_seconds=args.cpu_seconds, nice=args.nice),
                       finished_at=datetime.now(timezone.utc).isoformat())
         line = json.dumps(report, default=str, sort_keys=True)

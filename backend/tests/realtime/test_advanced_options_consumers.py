@@ -827,13 +827,16 @@ def test_v3_shared_read_gives_the_same_market_state_as_reading_per_consumer(tmp_
     persistent.close()
 
 
-def test_market_state_loop_switch_and_shared_slices():
-    from realtime.advanced_options_p8_roles import _records_after, market_state_loop_mode
+def test_market_state_loop_switch_is_gone_and_shared_slices():
+    # G102 C9 (Nov 28): the P8 loops and their switches are removed; nothing reads the keys any more.
+    import realtime.advanced_options_p8_roles as roles
+    from realtime.advanced_options_p8_roles import _records_after
 
-    assert market_state_loop_mode({}) == "P8" and market_state_loop_mode(None) == "P8"
-    assert market_state_loop_mode({"REALTIME_V3_MARKET_STATE_LOOP": " v3 "}) == "V3"
-    assert market_state_loop_mode({"REALTIME_V3_MARKET_STATE_LOOP": "fast"}) == "P8"
-    rows = tuple(type("R", (), {"event_offset": offset})() for offset in (5, 6, 7))
+    for name in ("market_state_loop_mode", "flow_loop_mode", "MARKET_STATE_LOOP_ENVIRONMENT", "FLOW_LOOP_ENVIRONMENT"):
+        assert not hasattr(roles, name), name
+    source = open(roles.__file__, encoding="utf-8").read()
+    assert '"REALTIME_V3_MARKET_STATE_LOOP"' not in source and '"REALTIME_V3_FLOW_LOOP"' not in source
+    rows =tuple(type("R", (), {"event_offset": offset})() for offset in (5, 6, 7))
     assert _records_after(None, 4) is None
     assert [row.event_offset for row in _records_after(rows, 5)] == [6, 7]
     assert _records_after(rows, 9) == ()

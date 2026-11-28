@@ -27,6 +27,11 @@ from .advanced_scheduler import (
     bind_advanced_input_gate_build_id,
     split_advanced_input_gate_build_id,
 )
+from .close_rollover_gate import (
+    CLOSING_PERIOD_INPUTS_PENDING,
+    close_rollover_gate_mode,
+    closing_period_intervals,
+)
 from .contracts import canonical_sha256
 from .daily_products import window_builds_dashboard
 from .dashboard_repository import (
@@ -640,6 +645,43 @@ def closing_daily_inputs_visible(
         return int(cursor.fetchone()["visible"]) == 2 * len(instrument_ids)
 
 
+def closing_period_inputs_missing(
+    database: V2StageDatabase,
+    context: StageContext,
+    *,
+    known_by,
+) -> dict[str, int]:
+    """P0-2 (REALTIME_V2_CLOSE_ROLLOVER_GATE): on the week's / month's last session, how many members' ADJUSTED 1wk /
+    1mo bar of the period ending today is not yet visible by known_by (the rollover writes it after the close; the
+    close projection's weekly / monthly plan holds that period). Empty on other sessions and when all are there."""
+    plan = context.plan
+    intervals = closing_period_intervals(plan.session_date)
+    if not intervals:
+        return {}
+    with database.transaction(read_only=True, dict_cursor=True) as cursor:
+        instrument_ids = _cohort_equity_instrument_ids(cursor, plan.cohort_id)
+        cursor.execute(
+            "SELECT interval,count(DISTINCT instrument_id) AS visible "
+            "FROM rt.bar_revisions "
+            "WHERE cohort_id=%s AND provider_tier='MASSIVE_ADVANCED' "
+            "AND instrument_id=ANY(%s::bigint[]) AND interval=ANY(%s) "
+            "AND session_scope='RTH' AND session_date=%s AND is_final "
+            "AND adjustment_basis='ADJUSTED' AND "
+            + _BAR_VISIBLE_AT
+            + " GROUP BY interval",
+            (
+                str(plan.cohort_id),
+                list(instrument_ids),
+                list(intervals),
+                plan.session_date,
+                *BarClocks(context.window.cutoff, known_by).params(),
+            ),
+        )
+        visible = {row["interval"]: int(row["visible"]) for row in cursor.fetchall()}
+    missing = {interval: len(instrument_ids) - visible.get(interval, 0) for interval in intervals}
+    return {interval: count for interval, count in missing.items() if count > 0}
+
+
 def finalize_higher_interval_inputs(
     database: V2StageDatabase,
     context: StageContext,
@@ -756,6 +798,23 @@ def equity_materialize_runner(environment: RunnerEnvironment) -> StageRunner:
                     )
                 ):
                     return StageOutcome.blocked(CLOSING_DAILY_INPUTS_PENDING)
+                rollover_gate = close_rollover_gate_mode()
+                if rollover_gate != "OFF" and _is_session_close(context):
+                    missing_periods = closing_period_inputs_missing(
+                        compute,
+                        context,
+                        known_by=input_known_by,
+                    )
+                    if missing_periods and rollover_gate == "ON":
+                        return StageOutcome.blocked(
+                            CLOSING_DAILY_INPUTS_PENDING,
+                            CLOSING_PERIOD_INPUTS_PENDING,
+                        )
+                    if missing_periods:
+                        logger.warning(
+                            "close rollover gate RECORD: would wait, members without the period's row: %s",
+                            ", ".join(f"{interval} {count}" for interval, count in sorted(missing_periods.items())),
+                        )
             gate_digest = (
                 None
                 if getattr(

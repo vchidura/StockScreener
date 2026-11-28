@@ -1,6 +1,7 @@
 """Typed Equity-context requirements for Advanced Options lanes."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from enum import Enum
@@ -13,6 +14,7 @@ from .advanced_equity_control_plane import AdvancedEquityControlPlanePlan
 from .advanced_options_control_plane import (
     AdvancedOptionsEquityInputBinding,
 )
+from .advanced_options_native_replay_pin import load_pinned_rows_cursor, pin_key, pin_members  # P0-4
 from .contracts import canonical_sha256
 from .equity_bar_repository import KNOWN_BY_OBSERVED, load_known_bar_revisions_cursor
 from .equity_history import equity_history_coordinates, load_equity_history_cursor
@@ -303,7 +305,13 @@ def load_advanced_options_equity_context_cursor(
     underlyings: tuple[str, ...],
     allow_shared_history_source: bool = False,
     equity_receipt_id: UUID | None = None,
+    live_rows_pin: Mapping | None = None,
+    live_rows_out: dict | None = None,
 ) -> tuple[AdvancedOptionsLaneEquityContext, ...]:
+    """P0-4 (Nov 28, REALTIME_V3_NATIVE_REPLAY_PIN; see advanced_options_native_replay_pin): `live_rows_out` (RECORD /
+    ON) receives the key of every live (E) row read, per (lane, requirement, ticker); `live_rows_pin` (ON, a replay of
+    a frozen PLAN) reads a key's rows by those keys instead of the known-by read. Both None (OFF and every other
+    caller): unchanged."""
     if not isinstance(equity_plan, AdvancedEquityControlPlanePlan):
         raise TypeError("Options Equity dependency plan is invalid")
     if (
@@ -412,18 +420,28 @@ def load_advanced_options_equity_context_cursor(
                         for row in rows
                     )
                     continue
-                rows = load_live_equity_context_rows_cursor(
-                    cursor,
-                    security_id=security_ids[ticker],
-                    requirement=requirement,
-                    equity_cutoff=equity_cutoff,
-                    known_by=(
-                        live_known_by
-                        if requirement.source
-                        is AdvancedOptionsEquityContextSource.LIVE_EQUITY
-                        else equity_cutoff
-                    ),
+                key = (
+                    None
+                    if live_rows_pin is None and live_rows_out is None
+                    else pin_key(lane, requirement, ticker)
                 )
+                if live_rows_pin is not None and key in live_rows_pin:
+                    rows = load_pinned_rows_cursor(cursor, live_rows_pin[key])
+                else:
+                    rows = load_live_equity_context_rows_cursor(
+                        cursor,
+                        security_id=security_ids[ticker],
+                        requirement=requirement,
+                        equity_cutoff=equity_cutoff,
+                        known_by=(
+                            live_known_by
+                            if requirement.source
+                            is AdvancedOptionsEquityContextSource.LIVE_EQUITY
+                            else equity_cutoff
+                        ),
+                    )
+                if live_rows_out is not None:
+                    live_rows_out[key] = pin_members(rows)
                 incomplete = len(rows) != requirement.session_count
                 if requirement.current_session:
                     incomplete = incomplete or (

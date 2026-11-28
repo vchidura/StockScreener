@@ -472,9 +472,11 @@ def test_role_with_the_switch_on_writes_what_the_one_loop_role_writes(monkeypatc
     }
 
 
-def test_role_without_the_v3_loop_or_with_an_unpicklable_payload_runs_the_one_loop(monkeypatch, tmp_path):
-    _report, effects = _run_role(monkeypatch, tmp_path, {"REALTIME_V3_MARKET_STATE_LOOP": "P8", SWITCH: "ON"})
-    assert _ThreadChildren.instances == [] and {item[2] for item in effects if item[0] == "plan"} == {"shared"}
+def test_role_with_an_unpicklable_payload_runs_the_one_loop_and_the_retired_loop_key_is_ignored(monkeypatch, tmp_path):
+    # G102 C9 (Nov 28): REALTIME_V3_MARKET_STATE_LOOP is no longer read (the P8 loop is gone), so P8 there no longer
+    # keeps the shard processes off.
+    _run_role(monkeypatch, tmp_path, {"REALTIME_V3_MARKET_STATE_LOOP": "P8", SWITCH: "ON"})
+    assert _ThreadChildren.instances != []
     _report, effects = _run_role(
         monkeypatch, tmp_path, {"REALTIME_V3_MARKET_STATE_LOOP": "V3", SWITCH: "ON"}, payload_ok=False)
     assert _ThreadChildren.instances == [] and {item[2] for item in effects if item[0] == "plan"} == {"shared"}

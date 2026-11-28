@@ -352,6 +352,25 @@ def main(argv=None) -> int:
     # G106 0DTE admission: REALTIME_V3_OPTIONS_SAME_DAY_ADMISSION (OFF / RECORD / ON, unset = OFF); an invalid value
     # raises here and the service does not start.
     same_day_admission = same_day_admission_mode(environment)
+    # P1-1 (Nov 28): REALTIME_V3_OPEN_SET_ASIDE (OFF / RECORD / ON, unset = OFF) and
+    # REALTIME_V3_OPEN_SET_ASIDE_MINUTES (2..30, default 5), read per call from the process environment; an invalid
+    # value raises here and the service does not start. A set key logs one OPTIONS_OPEN_SET_ASIDE_SETTING line.
+    from realtime.advanced_options_member_set_aside import (
+        OPEN_SET_ASIDE_SETTING,
+        open_set_aside_minutes,
+        validate_open_set_aside_settings,
+    )
+
+    open_set_aside = validate_open_set_aside_settings()
+    if os.environ.get(OPEN_SET_ASIDE_SETTING, "").strip():
+        print(
+            "OPTIONS_OPEN_SET_ASIDE_SETTING "
+            + json.dumps({
+                "mode": open_set_aside,
+                "minutes": open_set_aside_minutes(),
+            }, sort_keys=True),
+            flush=True,
+        )
     # G106 A3 (the holiday-week product recognition) is permanent since switch batch 2 (Nov 27 2026):
     # REALTIME_V3_OPTIONS_PRODUCT_RECOGNITION is no longer read (a value still set is ignored).
     api_key = str(environment.get("POLYGON_API_KEY") or "").strip()

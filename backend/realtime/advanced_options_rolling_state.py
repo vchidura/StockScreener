@@ -68,6 +68,9 @@ class ExcludedByUnderlying:
     # `alignment_failures` plus the price's contract (hashable, like the rest); () when none (or the check did not
     # reach the ticks). Read only by the RECORD line of `advanced_options_underlying_alignment`.
     not_aligned: tuple[tuple[str, tuple[tuple[str, object], ...]], ...] = ()
+    # P1-1 (Nov 28), diagnostics as the rest: under REALTIME_V3_WINDOW_SET_ASIDE=RECORD only, whether the tick step
+    # passes with the refused names on their own price clock (None = not previewed). Read by the window's set-aside line.
+    set_aside_preview: bool | None = None
 
     def over_limit_counts(self) -> dict[str, str]:
         """{"AMZN": "24/24"}: each underlying above the limit, contracts left out / contracts."""

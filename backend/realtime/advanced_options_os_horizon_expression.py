@@ -45,6 +45,21 @@ in one bounded read (savepoint, 2 s statement timeout, never raises). The chain 
 Anything else (ON included: nothing consumes it) and the window service refuses to start. No provider call, no write,
 no change to a lane, identity, bound set, package or alert. Never fails or delays the window beyond the read above.
 Offline scoring of the recorded spreads against later sessions: `scripts/score_os_horizon_expressions.py`.
+
+Fix session Nov 28 (P2-4): a spread ceiling for the W2 (14 DTE) expression, `REALTIME_V3_OS_HORIZON_SPREAD_CEILING` on the
+same window service, read per window (only matters with the lane in RECORD). Nov 27: single-name W2 verticals cost a
+median 32 % of the package mid in quote spread (55 of 98 above 30 %; APP 208 %, MU 90 %, BAC 80 %) while the monthly
+(third Friday) was tighter. The ceiling is `SPREAD_CEILING_OF_MID` (0.30 of the package mid, `spread_of_mid`) on the tags
+in `SPREAD_CEILING_TAGS` (W2); the fallback is the listed standard monthly expiry nearest the tag's target DTE, no
+shorter than the tag's band (target - week_window_days), inside the read:
+| OFF (default, unset, blank) | today's record, byte for byte (no ceiling field anywhere, same policy sha) |
+| RECORD | the W2 expression above the ceiling carries `spread_ceiling` {status WOULD_MOVE / FALLBACK_ABOVE_CEILING /
+           ALREADY_MONTHLY / NO_MONTHLY_IN_READ / FALLBACK_<reason>, the fallback expiry, its spread and expression id};
+           tags and expressions are unchanged; lane counts by status, the setting and window lines name the ceiling |
+| ON     | the same, and when the monthly's expression is at or under the ceiling the W2 tag moves to it (status MOVED;
+           the monthly entry gets `spread_ceiling.moved_from`; an entry left without tags is dropped); else W2 stays |
+Anything else: the window service refuses to start (`prepare_os_horizon_expression`); a bad value seen in a window is
+OFF there (never fails the window). The lane stays record-only either way: ON changes only what this record lists.
 """
 from __future__ import annotations
 
@@ -96,6 +111,48 @@ def os_horizon_expression_mode(environ: Mapping[str, str] | None = None) -> OSHo
     """`REALTIME_V3_OS_HORIZON_EXPRESSION`; unset or blank is OFF. Anything but OFF or RECORD raises (ON included)."""
     return parse_os_horizon_expression_mode(
         (os.environ if environ is None else environ).get(OS_HORIZON_EXPRESSION_SETTING))
+
+
+# Fix session Nov 28 (P2-4): the W2 spread ceiling (module docstring).
+OS_HORIZON_SPREAD_CEILING_SETTING = "REALTIME_V3_OS_HORIZON_SPREAD_CEILING"
+SPREAD_CEILING_OF_MID = 0.30
+SPREAD_CEILING_TAGS = ("W2",)
+_TAG_ORDER = ("NEAR", "W1", "W2", "W3", "MATCHED")
+
+
+class OSHorizonSpreadCeilingMode(str, Enum):
+    OFF = "OFF"
+    RECORD = "RECORD"
+    ON = "ON"
+
+
+def os_horizon_spread_ceiling_mode(environ: Mapping[str, str] | None = None) -> OSHorizonSpreadCeilingMode:
+    """`REALTIME_V3_OS_HORIZON_SPREAD_CEILING`; unset or blank is OFF. Anything but OFF, RECORD or ON raises."""
+    raw = (os.environ if environ is None else environ).get(OS_HORIZON_SPREAD_CEILING_SETTING)
+    if raw is not None and not isinstance(raw, str):
+        raise ValueError(f"{OS_HORIZON_SPREAD_CEILING_SETTING} must be OFF, RECORD or ON, not {raw!r}")
+    value = (raw or "").strip().upper() or OSHorizonSpreadCeilingMode.OFF.value
+    try:
+        return OSHorizonSpreadCeilingMode(value)
+    except ValueError:
+        raise ValueError(f"{OS_HORIZON_SPREAD_CEILING_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+
+
+def _spread_ceiling_in_window(environ: Mapping[str, str] | None) -> OSHorizonSpreadCeilingMode:
+    """The ceiling mode for one window: a bad value is OFF here (the service refused it at start)."""
+    try:
+        return os_horizon_spread_ceiling_mode(environ)
+    except Exception:  # noqa: BLE001 - never fail a window on the setting
+        return OSHorizonSpreadCeilingMode.OFF
+
+
+def spread_ceiling_document() -> dict:
+    return {"setting": OS_HORIZON_SPREAD_CEILING_SETTING, "ceiling_of_mid": SPREAD_CEILING_OF_MID,
+            "tags": list(SPREAD_CEILING_TAGS),
+            "fallback": "the listed standard monthly expiry (third Friday; the session before it when that Friday is "
+                        "not an exchange session) nearest the tag's target DTE, no shorter than target - "
+                        "week_window_days, in the read; ON moves the tag only when that expression is at or under the "
+                        "ceiling"}
 
 
 @dataclass(frozen=True)
@@ -223,6 +280,7 @@ def policy() -> tuple[dict, str]:
 def prepare_os_horizon_expression(environ: Mapping[str, str] | None = None) -> OSHorizonExpressionMode:
     """The window service's start check (raises when invalid); RECORD loads the lane's modules here."""
     mode = os_horizon_expression_mode(environ)
+    os_horizon_spread_ceiling_mode(environ)  # P2-4: an invalid ceiling value refuses the start too
     if mode is OSHorizonExpressionMode.RECORD:
         try:
             from . import advanced_options_os_expression_record, advanced_options_spread_legs  # noqa: F401
@@ -237,14 +295,18 @@ def _emit(event: str, document: Mapping[str, object]) -> None:
     print(render_line(event, document, LINE_BYTE_LIMIT), file=sys.stderr, flush=True)
 
 
-def log_os_horizon_expression_setting(mode: OSHorizonExpressionMode, emit: Callable = _emit) -> None:
+def log_os_horizon_expression_setting(mode: OSHorizonExpressionMode, emit: Callable = _emit,
+                                      environ: Mapping[str, str] | None = None) -> None:
     if mode is OSHorizonExpressionMode.OFF:
         return
     try:
         document, sha = policy()
-        emit(OS_HORIZON_EXPRESSION_SETTING_EVENT, {"mode": mode.value, "setting": OS_HORIZON_EXPRESSION_SETTING,
-                                                   "version": VERSION, "applied": False, "policy": document,
-                                                   "policy_sha256": sha})
+        line = {"mode": mode.value, "setting": OS_HORIZON_EXPRESSION_SETTING, "version": VERSION, "applied": False,
+                "policy": document, "policy_sha256": sha}
+        ceiling = _spread_ceiling_in_window(environ)
+        if ceiling is not OSHorizonSpreadCeilingMode.OFF:  # P2-4: OFF keeps the line as it was
+            line["spread_ceiling"] = {"mode": ceiling.value, **spread_ceiling_document()}
+        emit(OS_HORIZON_EXPRESSION_SETTING_EVENT, line)
     except Exception:  # noqa: BLE001
         pass
 
@@ -443,10 +505,111 @@ def expiry_entry(long, short, *, tags: Sequence[str], call: bool, spot: float, t
     }
 
 
+def standard_monthly(expiry: date) -> bool:
+    """The standard monthly expiry of its month: the third Friday, or the session before it when that Friday is not
+    an exchange session (Good Friday). Pure but for the calendar."""
+    first = expiry.replace(day=1)
+    third_friday = first + timedelta(days=(4 - first.weekday()) % 7 + 14)
+    if expiry == third_friday:
+        return True
+    if expiry != third_friday - timedelta(days=1):
+        return False
+    try:
+        return _calendar().session_on_or_after(third_friday) != third_friday
+    except Exception:  # noqa: BLE001 - outside the calendar: not a monthly
+        return False
+
+
+def monthly_fallback_expiry(expiries: Sequence[date], *, session: date, tag: str,
+                            policy_value: HorizonExpressionPolicy) -> date | None:
+    """P2-4: the listed standard monthly expiry nearest the week tag's target DTE, at least target - week_window_days
+    (and 1) DTE; None when the read lists none."""
+    target = policy_value.week_targets_dte[int(tag[1:]) - 1]
+    low = max(1, target - policy_value.week_window_days)
+    listed = sorted({value for value in expiries if (value - session).days >= low and standard_monthly(value)})
+    if not listed:
+        return None
+    return min(listed, key=lambda value: (abs((value - session).days - target), value))
+
+
+def _ordered_tags(tags) -> list[str]:
+    return sorted(set(tags), key=lambda tag: (_TAG_ORDER.index(tag) if tag in _TAG_ORDER else len(_TAG_ORDER), tag))
+
+
+def apply_spread_ceiling(built: list[dict], *, mode: OSHorizonSpreadCeilingMode, side: Sequence[object], call: bool,
+                         spot: float, target: float, stop: float, cutoff: datetime, horizon_sessions: int | None,
+                         liquidity: Mapping[date, Mapping[str, object]], signal_key: Sequence,
+                         policy_value: HorizonExpressionPolicy) -> tuple[list[dict], list[dict]]:
+    """P2-4 (pure but for the calendar): the W2 ceiling on one signal's built expressions -> (expressions, decisions),
+    one decision per tag over the ceiling. RECORD annotates, ON may move the tag to the monthly (module docstring).
+    OFF: (`built` itself, untouched, [])."""
+    if mode is OSHorizonSpreadCeilingMode.OFF or not built:
+        return built, []
+    session = _session_of(cutoff)
+    out = [dict(item, tags=list(item["tags"])) for item in built]
+    decisions = []
+    for tag in SPREAD_CEILING_TAGS:
+        item = next((entry for entry in out if tag in entry["tags"]), None)
+        if item is None or not item["spread_of_mid"] > SPREAD_CEILING_OF_MID:
+            continue
+        fallback = monthly_fallback_expiry([row.expiration for row in side], session=session, tag=tag,
+                                           policy_value=policy_value)
+        note = {"tag": tag, "ceiling_of_mid": SPREAD_CEILING_OF_MID, "spread_of_mid": item["spread_of_mid"],
+                "fallback_expiry": None if fallback is None else fallback.isoformat(), "fallback_spread_of_mid": None,
+                "fallback_expression_id": None}
+        target_entry = None
+        if fallback is None:
+            note["status"] = "NO_MONTHLY_IN_READ"
+        elif fallback.isoformat() == item["expiry"]:
+            note["status"] = "ALREADY_MONTHLY"
+        else:
+            target_entry = next((entry for entry in out if entry["expiry"] == fallback.isoformat()), None)
+            if target_entry is None:
+                legs = choose_legs(side, expiry=fallback, call=call, spot=spot, target=target, cutoff=cutoff,
+                                   policy_value=policy_value)
+                priced = legs
+                if not isinstance(legs, str):
+                    known = liquidity.get(fallback) or {}
+                    coverage = {"rows": known.get("rows", 0), "day_volume": known.get("day_volume", 0),
+                                "open_interest": known.get("open_interest", 0),
+                                "first_observed": None if known.get("first") is None
+                                else known["first"].isoformat(timespec="seconds"),
+                                "last_observed": None if known.get("last") is None
+                                else known["last"].isoformat(timespec="seconds"),
+                                "selection_basis": "MONTHLY_SPREAD_CEILING_FALLBACK"}
+                    priced = expiry_entry(*legs, tags=[], call=call, spot=spot, target=target, stop=stop,
+                                          cutoff=cutoff, horizon_sessions=horizon_sessions, policy_value=policy_value,
+                                          coverage=coverage, signal_key=signal_key)
+                if isinstance(priced, str):
+                    note["status"] = f"FALLBACK_{priced}"[:80]
+                else:
+                    target_entry = priced
+            if target_entry is not None:
+                note.update(fallback_spread_of_mid=target_entry["spread_of_mid"],
+                            fallback_expression_id=target_entry["expression_id"])
+                if target_entry["spread_of_mid"] > SPREAD_CEILING_OF_MID:
+                    note["status"] = "FALLBACK_ABOVE_CEILING"
+                else:
+                    note["status"] = "MOVED" if mode is OSHorizonSpreadCeilingMode.ON else "WOULD_MOVE"
+        item["spread_ceiling"] = note
+        decisions.append(note)
+        if note["status"] != "MOVED":
+            continue
+        item["tags"].remove(tag)
+        if target_entry not in out:
+            out.append(target_entry)
+        target_entry["tags"] = _ordered_tags([*target_entry["tags"], tag])
+        target_entry["spread_ceiling"] = {"tag": tag, "moved_from": item["expiry"],
+                                          "from_spread_of_mid": item["spread_of_mid"],
+                                          "from_expression_id": item["expression_id"]}
+    return sorted((entry for entry in out if entry["tags"]), key=lambda entry: entry["expiry"]), decisions
+
+
 def evaluate_signal(signal, *, rows: Sequence[object], spot: float, cutoff: datetime,
-                    policy_value: HorizonExpressionPolicy | None = None) -> dict:
+                    policy_value: HorizonExpressionPolicy | None = None,
+                    spread_ceiling: OSHorizonSpreadCeilingMode = OSHorizonSpreadCeilingMode.OFF) -> dict:
     """One OS signal's verticals by horizon (pure but for the calendar). `rows`: every chain row read for the signal's
-    (name, type)."""
+    (name, type). `spread_ceiling` (P2-4): the W2 ceiling's mode; OFF (default) = as before."""
     policy_value = policy_value or HorizonExpressionPolicy()
     direction = int(signal.direction)
     call = direction == 1
@@ -488,6 +651,13 @@ def evaluate_signal(signal, *, rows: Sequence[object], spot: float, cutoff: date
             rejected["/".join(tags)] = priced
             continue
         built.append(priced)
+    if spread_ceiling is not OSHorizonSpreadCeilingMode.OFF:
+        built, decisions = apply_spread_ceiling(
+            built, mode=spread_ceiling, side=side, call=call, spot=spot, target=target, stop=stop, cutoff=cutoff,
+            horizon_sessions=matched.get("trading_sessions"), liquidity=liquidity, signal_key=key,
+            policy_value=policy_value)
+        if decisions:  # the signal's W2 decision(s), also when the entry it was on is dropped (ON)
+            entry["spread_ceiling"] = decisions
     entry["expressions"] = built
     if rejected:
         entry["rejected"] = rejected
@@ -515,10 +685,13 @@ def _setup_invalid(invocation) -> bool:
     return bool(setup) and not setup.get("valid")
 
 
-def lane_document(cursor, plan, detector: str, lane, *, policy_value: HorizonExpressionPolicy | None = None) -> dict:
-    """One OS lane's document for this window (the DQ2 rows, cached per window). Never raises."""
+def lane_document(cursor, plan, detector: str, lane, *, policy_value: HorizonExpressionPolicy | None = None,
+                  spread_ceiling: OSHorizonSpreadCeilingMode = OSHorizonSpreadCeilingMode.OFF) -> dict:
+    """One OS lane's document for this window (the DQ2 rows, cached per window). Never raises. `spread_ceiling`
+    (P2-4): OFF (default) = as before; otherwise each signal's W2 ceiling and the lane's count per ceiling status."""
     started = time.perf_counter()
     policy_value = policy_value or HorizonExpressionPolicy()
+    ceiling_counts: Counter = Counter()
     try:
         from .advanced_options_o1_debit_vertical import spots_from_rolling_state
         from .advanced_options_os_expression_record import _WINDOW, _signal_spot, _window_read
@@ -560,11 +733,14 @@ def lane_document(cursor, plan, detector: str, lane, *, policy_value: HorizonExp
             try:
                 want = "C" if int(signal.direction) == 1 else "P"
                 rows = [row for row in _WINDOW["rows"].get(name, ()) if row.call_put == want]
-                entry = evaluate_signal(signal, rows=rows, spot=spot, cutoff=cutoff, policy_value=policy_value)
+                entry = evaluate_signal(signal, rows=rows, spot=spot, cutoff=cutoff, policy_value=policy_value,
+                                        spread_ceiling=spread_ceiling)
             except Exception as error:  # noqa: BLE001 - this signal only
                 entry = {"signal_id": str(signal.signal_id), "underlyer": name,
                          "reason": f"OSHE_BUILD_FAILED:{type(error).__name__}"[:80]}
             expressions = entry.get("expressions") or []
+            for note in entry.get("spread_ceiling") or ():
+                ceiling_counts[note["status"]] += 1
             counts["expressions"] += len(expressions)
             if expressions:
                 counts["built"] += 1
@@ -574,7 +750,9 @@ def lane_document(cursor, plan, detector: str, lane, *, policy_value: HorizonExp
                 reasons[value] += 1
             signals.append(entry)
         signals.sort(key=lambda item: (not item.get("expressions"), item.get("underlyer") or "", item["signal_id"]))
-        return {"detector": detector, "status": "OK",
+        extra = ({} if spread_ceiling is OSHorizonSpreadCeilingMode.OFF
+                 else {"spread_ceiling": dict(sorted(ceiling_counts.items()))})
+        return {"detector": detector, "status": "OK", **extra,
                 "read": {key: read.get(key) for key in ("status", "ms", "row_count", "truncated", "error")},
                 "signals_n": counts["signals"], "new": len(seen), "repeats": counts["repeats"],
                 "duplicates": counts["duplicates"],
@@ -626,23 +804,29 @@ def attach_os_horizon_expressions(cursor, plan, lanes: Mapping[object, object], 
         if _MEMO["key"] != key:
             _MEMO.update(key=key, lanes={}, session=plan.control_plane.session_date)
         _read_all_pairs(cursor, plan, lanes)
+        ceiling = _spread_ceiling_in_window(environ)  # P2-4, read per window
         for detector, lane in lanes.items():
             name = getattr(detector, "value", str(detector))
-            _MEMO["lanes"][name] = lane_document(cursor, plan, name, lane)
+            _MEMO["lanes"][name] = lane_document(cursor, plan, name, lane, spread_ceiling=ceiling)
     except Exception as error:  # noqa: BLE001
         _MEMO["lanes"]["_failed"] = {"status": "RECORD_FAILED", "reason": f"{type(error).__name__}: {error}"[:200]}
 
 
-def window_document(cutoff: datetime, window_id: str | None, lanes: Mapping[str, dict]) -> dict:
-    """The window's record: lane counts under `lanes`, every new signal (with its `lane`) under `signals`."""
+def window_document(cutoff: datetime, window_id: str | None, lanes: Mapping[str, dict],
+                    spread_ceiling: OSHorizonSpreadCeilingMode = OSHorizonSpreadCeilingMode.OFF) -> dict:
+    """The window's record: lane counts under `lanes`, every new signal (with its `lane`) under `signals`. With the
+    P2-4 ceiling not OFF it names the ceiling (`spread_ceiling`); OFF: the document as before."""
     _document, sha = policy()
     signals = [{**entry, "lane": name} for name, lane in lanes.items() for entry in (lane.get("signals") or ())]
-    return {"contract": VERSION, "mode": OSHorizonExpressionMode.RECORD.value, "applied": False,
-            "execution_permission": False, "cutoff": cutoff.isoformat(), "window_id": window_id, "status": "OK",
-            "policy_sha256": sha, "built": sum(int(lane.get("built") or 0) for lane in lanes.values()),
-            "lanes": {name: {key: value for key, value in lane.items() if key != "signals"}
-                      for name, lane in lanes.items()},
-            "signals": signals}
+    document = {"contract": VERSION, "mode": OSHorizonExpressionMode.RECORD.value, "applied": False,
+                "execution_permission": False, "cutoff": cutoff.isoformat(), "window_id": window_id, "status": "OK",
+                "policy_sha256": sha, "built": sum(int(lane.get("built") or 0) for lane in lanes.values()),
+                "lanes": {name: {key: value for key, value in lane.items() if key != "signals"}
+                          for name, lane in lanes.items()},
+                "signals": signals}
+    if spread_ceiling is not OSHorizonSpreadCeilingMode.OFF:
+        document["spread_ceiling"] = {"mode": spread_ceiling.value, **spread_ceiling_document()}
+    return document
 
 
 def window_parts(document: Mapping[str, object]) -> list[dict]:
@@ -677,7 +861,7 @@ def record_os_horizon_expressions(*, cutoff: datetime, window_id: str | None = N
         if _MEMO["key"] is not None and _MEMO["key"][1] == cutoff.isoformat():
             lanes, session = dict(_MEMO["lanes"]), _MEMO.get("session")
         _MEMO.update(key=None, lanes={}, session=None)
-        document = window_document(cutoff, window_id, lanes)
+        document = window_document(cutoff, window_id, lanes, spread_ceiling=_spread_ceiling_in_window(environ))
         if not lanes:
             document["status"] = "NO_ASSEMBLY"
         parts = window_parts(document)
@@ -696,10 +880,12 @@ def record_os_horizon_expressions(*, cutoff: datetime, window_id: str | None = N
 
 
 __all__ = [
-    "HorizonExpressionPolicy", "OSHorizonExpressionMode", "OS_HORIZON_EXPRESSION_RECORD_EVENT",
-    "OS_HORIZON_EXPRESSION_RECORD_FAILED_EVENT", "OS_HORIZON_EXPRESSION_SETTING", "OS_HORIZON_EXPRESSION_SETTING_EVENT",
-    "POLICY_REASONS", "attach_os_horizon_expressions", "choose_legs", "evaluate_signal", "expiry_entry",
-    "horizon_expiries", "lane_document", "log_os_horizon_expression_setting", "matched_horizon",
-    "os_horizon_expression_mode", "parse_os_horizon_expression_mode", "policy", "prepare_os_horizon_expression",
-    "record_os_horizon_expressions", "window_document", "window_parts",
+    "HorizonExpressionPolicy", "OSHorizonExpressionMode", "OSHorizonSpreadCeilingMode",
+    "OS_HORIZON_EXPRESSION_RECORD_EVENT", "OS_HORIZON_EXPRESSION_RECORD_FAILED_EVENT", "OS_HORIZON_EXPRESSION_SETTING",
+    "OS_HORIZON_EXPRESSION_SETTING_EVENT", "OS_HORIZON_SPREAD_CEILING_SETTING", "POLICY_REASONS",
+    "SPREAD_CEILING_OF_MID", "SPREAD_CEILING_TAGS", "apply_spread_ceiling", "attach_os_horizon_expressions",
+    "choose_legs", "evaluate_signal", "expiry_entry", "horizon_expiries", "lane_document",
+    "log_os_horizon_expression_setting", "matched_horizon", "monthly_fallback_expiry", "os_horizon_expression_mode",
+    "os_horizon_spread_ceiling_mode", "parse_os_horizon_expression_mode", "policy", "prepare_os_horizon_expression",
+    "record_os_horizon_expressions", "spread_ceiling_document", "standard_monthly", "window_document", "window_parts",
 ]

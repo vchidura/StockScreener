@@ -63,6 +63,9 @@ export function Section({ icon, title, detail, aside, children }: { icon: ReactN
 export const Swatch = ({ color, line = true }: { color: string; line?: boolean }) =>
   <i className={line ? 'mb-swatch mb-swatch--line' : 'mb-swatch'} style={{ background: color }} aria-hidden="true" />
 
+/** The widest bar a TimeChart draws (px), so a few early-session bars do not fill the plot. */
+export const MAX_BAR_WIDTH = 24
+
 type Line = { key: string; name: string; color: string; values: Array<number | null> }
 type Panel = {
   key: string; title: string; height: number; format: (value: number) => string; zero?: boolean
@@ -79,7 +82,12 @@ export function TimeChart({ labels, panels, tick, describe, ariaLabel }: {
   const left = 48
   const right = 92
   const plot = Math.max(10, width - left - right)
-  const x = (index: number) => left + (count > 1 ? index / (count - 1) : 0.5) * plot
+  // Nov 27 (live): with bars on the first and last point the bars were centred on the plot's edges, so the first one
+  // covered the axis labels (or left the card) and, with a few early-session points, each bar was a sixth of the plot
+  // wide. A chart with bars lays every point at the centre of its own slot; bars stay inside the plot and are capped.
+  const banded = panels.some(panel => panel.bars)
+  const slot = plot / Math.max(1, count)
+  const x = (index: number) => banded ? left + (index + 0.5) * slot : left + (count > 1 ? index / (count - 1) : 0.5) * plot
   let cursor = 0
   const laid = panels.map(panel => {
     const values = [...(panel.lines ?? []).flatMap(line => line.values), ...(panel.bars?.values ?? [])].filter(isNumber)
@@ -104,9 +112,10 @@ export function TimeChart({ labels, panels, tick, describe, ariaLabel }: {
   const step = Math.max(1, Math.ceil(count / Math.max(2, Math.floor(plot / 84))))
   const move = (event: PointerEvent<SVGRectElement>) => {
     const box = event.currentTarget.getBoundingClientRect()
-    setHover(Math.max(0, Math.min(count - 1, Math.round((event.clientX - box.left) / box.width * (count - 1)))))
+    const share = (event.clientX - box.left) / box.width
+    setHover(Math.max(0, Math.min(count - 1, banded ? Math.floor(share * count) : Math.round(share * (count - 1)))))
   }
-  const barWidth = Math.max(1, plot / Math.max(1, count) - (plot / Math.max(1, count) > 5 ? 2 : 0))
+  const barWidth = Math.max(1, Math.min(MAX_BAR_WIDTH, slot - (slot > 5 ? 2 : 0)))
   return (
     <div className="ov-chart mb-chart" ref={ref}>
       {width > 0 && count > 0 && <svg width={width} height={height} role="img" aria-label={ariaLabel}>
@@ -146,7 +155,7 @@ export function TimeChart({ labels, panels, tick, describe, ariaLabel }: {
           </g>
         ))}
         {labels.map((label, index) => index % step === 0 && index + step / 2 < count + step && (
-          <text key={label} className="ov-axis-label" x={x(index)} y={height - 4} textAnchor={index === 0 ? 'start' : 'middle'}>{tick(label)}</text>
+          <text key={label} className="ov-axis-label" x={x(index)} y={height - 4} textAnchor={index === 0 && !banded ? 'start' : 'middle'}>{tick(label)}</text>
         ))}
         {hover != null && <line className="mb-crosshair" x1={x(hover)} x2={x(hover)} y1={12} y2={height - 18} />}
         <rect className="ov-hit" x={left} y={0} width={plot} height={height - 16} onPointerMove={move} onPointerLeave={() => setHover(null)} />

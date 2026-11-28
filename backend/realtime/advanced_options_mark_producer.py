@@ -48,6 +48,7 @@ from .advanced_options_underlying_degrade import (  # G102 R106 degrade
     degraded_names,
     underlying_degrade_mode,
 )
+from .advanced_options_member_set_aside import RULE_NOT_ALIGNED, not_aligned_names  # P1-1 (Nov 28)
 
 
 ADVANCED_NBBO_MARK_PLAN_VERSION = "advanced-options-nbbo-mark-plan-v1"
@@ -829,6 +830,12 @@ def assemble_advanced_options_marks_cursor(
         candidates = over_limit | rolling_degraded
         if degrade_within_cap(len(candidates), len(totals)):
             degraded = candidates
+    # P1-1 (Nov 28): the names the rolling check set aside as not aligned (REALTIME_V3_WINDOW_SET_ASIDE=ON on the
+    # window; no state of today has one) get no mark whatever R106's switch says: their tick carries their price's
+    # own clock. R106's names above the limit keep R106's rule (with R106 OFF they block as today).
+    not_aligned_aside = set(not_aligned_names(plan.rolling_state)) & set(totals)
+    if not_aligned_aside - degraded:
+        degraded = degraded | not_aligned_aside
     degraded_outcomes = ()
     if degraded:
         marks = [
@@ -860,11 +867,17 @@ def assemble_advanced_options_marks_cursor(
                 broken.get(underlyer, 0),
                 totals[underlyer],
                 tuple(sorted(broken_reasons.get(underlyer, {}).items())),
-                RULE_ROLLING_HEADS if underlyer in rolling_degraded else RULE_MARKS,
+                RULE_NOT_ALIGNED
+                if underlyer in not_aligned_aside
+                else RULE_ROLLING_HEADS
+                if underlyer in rolling_degraded
+                else RULE_MARKS,
             )
             for underlyer in degraded
         ))
-        over_limit = set()
+        # R106 ON within its cap: every name above the limit is in `degraded` (as before, nothing is left). P1-1 alone:
+        # a name above the limit that this rule did not set aside still blocks as today.
+        over_limit = over_limit - degraded
     if over_limit:
         marks = []
         evidence_rows = [

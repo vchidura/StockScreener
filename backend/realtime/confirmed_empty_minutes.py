@@ -77,6 +77,53 @@ def input_gate_empty_minute_wait_seconds(environ: Mapping[str, str] | None = Non
     return _seconds(INPUT_GATE_WAIT_SWITCH, 1, 120, environ)
 
 
+# Nov 27 (fix session Nov 28, item P0-1): AMT had no trade 15:11-15:12 and 17:00-17:01; three Equity windows (E:15:15,
+# 15:35, 17:05) and the Options windows after them were lost. The member-hole repair at 15:13:05 asked for 15:11 while
+# the provider could hold no bar after it yet (AMT's next trade was 15:13), so the healthy-answer rule above refused
+# and the gap row was waived. The hole then grew to 15:11-15:13; its first attempt row got the SAME gap id as the
+# waived one (the id holds the hole start and attempt number, not the end, and the attempt was counted per start AND
+# end), so every later plan failed "gap repair plan conflicts with durable gap state" every 300 s, and the planner,
+# which always takes the oldest hole first, never repaired a newer one.
+#
+# REALTIME_V2_CONFIRMED_EMPTY_RECHECK (gap repair child + Equity controller; needs REALTIME_V2_CONFIRMED_EMPTY_MINUTES):
+#   OFF (unset): as before.
+#   RECORD: the controller logs "RECORD: ... would wait for a later provider bar" where ON would act; nothing changes.
+#   ON: (1) a member whose missing minutes the provider's answer lacks only because no bar after the hole exists yet
+#       is PENDING_LATER_BAR: its row is waived WITHOUT an operator alert (ledger failure STREAM_GAP_REPAIR_PENDING_
+#       LATER_BAR) and the controller plans the hole again after the next minute closes (at most
+#       MAX_CONFIRMED_EMPTY_RECHECKS times per hole start) instead of spending its second attempt at once;
+#       (2) repair attempts are counted per hole START, so a hole that grew gets a new gap row (no id collision).
+# REALTIME_V2_REPAIR_TERMINAL_HOLE_SKIP (Equity controller):
+#   OFF (unset): as before (the oldest hole is planned again every 300 s, newer holes wait).
+#   RECORD: logs "RECORD: ... would skip terminal hole" where ON would skip; nothing changes.
+#   ON: a hole whose repair ended blocked (anything but AUTHORIZATION_EXHAUSTED) is skipped by the planner and the
+#       member-hole path for 300 s (REPAIR_BLOCKED_RETRY_SECONDS), so newer holes are repaired meanwhile; it is tried
+#       again after each back-off, at most REPAIR_MAXIMUM_RETRIES times.
+CONFIRMED_EMPTY_RECHECK_SWITCH = "REALTIME_V2_CONFIRMED_EMPTY_RECHECK"
+REPAIR_TERMINAL_HOLE_SKIP_SWITCH = "REALTIME_V2_REPAIR_TERMINAL_HOLE_SKIP"
+MAX_CONFIRMED_EMPTY_RECHECKS = 5
+SWITCH_MODES = ("OFF", "RECORD", "ON")
+
+
+def _mode(name: str, environ) -> str:
+    raw = (os.environ if environ is None else environ).get(name, "")
+    value = raw.strip().upper() or "OFF"
+    if value not in SWITCH_MODES:
+        raise ValueError(f"{name} must be one of OFF, RECORD, ON, not {str(raw)[:40]!r}")
+    return value
+
+
+def confirmed_empty_recheck_mode(environ: Mapping[str, str] | None = None) -> str:
+    """OFF unless REALTIME_V2_CONFIRMED_EMPTY_MINUTES is on as well."""
+    if not confirmed_empty_minutes_enabled(environ):
+        return "OFF"
+    return _mode(CONFIRMED_EMPTY_RECHECK_SWITCH, environ)
+
+
+def repair_terminal_hole_skip_mode(environ: Mapping[str, str] | None = None) -> str:
+    return _mode(REPAIR_TERMINAL_HOLE_SKIP_SWITCH, environ)
+
+
 def load_confirmed_empty_minutes_cursor(cursor, *, plan_id, instrument_ids, start, end) -> set:
     """(instrument_id, minute start) of the member minutes recorded provider-confirmed empty on a REPAIRED gap of
     this ingress plan, inside [start, end). Empty with the switch off (the column is then never read)."""

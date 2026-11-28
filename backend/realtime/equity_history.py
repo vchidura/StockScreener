@@ -169,6 +169,13 @@ def listing_gap_period(
     listing, so the provider may hold no bar for it (trading began after the listing date)."""
     if listing_date is None or not adjusted_period_listed(calendar, interval, session, listing_date):
         return False
+    # P0-2 (REALTIME_V2_CLOSE_ROLLOVER_GATE=ON): a listing before the calendar's first session (CAT 1929, COP 1972 ...)
+    # is decades before any plan period, so no period is a first-trade gap one; the calendar call below raised for it
+    # (Nov 27 close: 129 workspaces). Imported here: close_rollover_gate imports nothing from this module.
+    from .close_rollover_gate import close_rollover_gate_mode
+
+    if close_rollover_gate_mode() == "ON" and listing_date < calendar.first_session_date():
+        return False
     limit = calendar.session_on_or_after(listing_date)
     for _ in range(MAXIMUM_LISTING_GAP_SESSIONS):
         limit = calendar.next_session_date(limit)

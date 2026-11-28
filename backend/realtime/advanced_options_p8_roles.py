@@ -81,6 +81,10 @@ from .advanced_options_resident_barrier import (
 from .advanced_options_native_loader import (
     AdvancedOptionsNativePreflightBlocked,
 )
+from .advanced_options_native_replay_pin import (  # P0-4 (Nov 28)
+    NATIVE_INPUT_REPLAY_DIVERGED,
+    is_native_replay_divergence,
+)
 from .advanced_options_mark_producer import (
     AdvancedOptionsMarkPreflightBlocked,
 )
@@ -100,6 +104,7 @@ from .advanced_options_excluded_at_barrier import (  # G102 R104 / R105
 from .advanced_options_one_name_block import record_one_name_block  # G102 R106
 from .advanced_options_underlying_alignment import record_underlying_alignment  # Nov 25 NOT_ALIGNED record
 from .advanced_options_underlying_degrade import record_underlying_degrade  # G102 R106 degrade (Nov 22)
+from .advanced_options_member_set_aside import begin_window_attempt, observe_window_block  # P1-1 (Nov 28)
 from .fault_journal import emit_fault  # G102 R102
 from .advanced_options_hold_record import ResidentHoldRecorder  # G102 R102 follow-up (Nov 19 night)
 from .advanced_options_rolling_state import (
@@ -178,26 +183,11 @@ UTC = timezone.utc
 _LOGGER = logging.getLogger(__name__)
 # V3-1 market-state loop (docs/g102/G102_V3_1_DESIGN.md, Steps 1-2). Housekeeping (registration refresh, barrier
 # snapshot) at most once a second, lease renewal every 5 s (the lease is 30 s), idle wait 0.1 s growing to 0.5 s.
-MARKET_STATE_LOOP_ENVIRONMENT = "REALTIME_V3_MARKET_STATE_LOOP"
+# G102 C9 (Nov 28): the only market-state and flow loop. The P8 loops and their switches (REALTIME_V3_MARKET_STATE_LOOP,
+# REALTIME_V3_FLOW_LOOP, both V3 live since Nov 11 / Nov 12) are removed; the keys are no longer read.
 V3_MARKET_STATE_HOUSEKEEPING_SECONDS = 1.0
 V3_MARKET_STATE_LEASE_RENEW_SECONDS = 5.0
 V3_MARKET_STATE_IDLE_WAIT_SECONDS = (0.1, 0.5)
-
-
-def market_state_loop_mode(environment) -> str:
-    """P8 (today's loop, the default) or V3. Anything else is P8."""
-    value = str((environment or {}).get(MARKET_STATE_LOOP_ENVIRONMENT, "P8")).strip().upper()
-    return "V3" if value == "V3" else "P8"
-
-
-FLOW_LOOP_ENVIRONMENT = "REALTIME_V3_FLOW_LOOP"
-
-
-def flow_loop_mode(environment) -> str:
-    """V3-1.F (Nov 11): P8 (the default) or V3, where the flow role reads only the new downstream bindings. Anything
-    else is P8. Set on the flow service only; switching back is a container recreate."""
-    value = str((environment or {}).get(FLOW_LOOP_ENVIRONMENT, "P8")).strip().upper()
-    return "V3" if value == "V3" else "P8"
 
 
 # G102 R111 (Nov 20 16:32 UTC): the flow role's per-shard checkpoint bound. Unset = the historical 1,000,000 bytes
@@ -590,6 +580,24 @@ def _acquisition_terminal_ended_at(status) -> datetime | None:
     ):
         return None
     return datetime.fromisoformat(status["last_market_event_at_utc"])
+
+
+JOURNAL_HASH_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def _journal_file_sha256(path: Path) -> str:
+    """The sealed journal digest: sha256 of the main SQLite file, the same value as
+    `hashlib.sha256(path.read_bytes()).hexdigest()`, read in 8 MiB chunks.
+
+    Nov 27 (fix session Nov 28, P0-5 finding): at the session end the V3 ingress observer sealed the journal with
+    `path.read_bytes()` - one 10.85 GB allocation. The role grew from 168 MiB to 8.80 GiB in a minute, the VM's swap
+    went from 6.0 G free to 1.6 G (18:04-18:06), the role missed its stop bound (restart 1), and the after-close API
+    reads then took 45-60 s from swap. Nov 24 the same (12.05 GiB at 21:06). Same digest, bounded memory: no switch."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(JOURNAL_HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _terminal_journal_is_exact(
@@ -1318,9 +1326,7 @@ def _run_v3_acquisition_observer(
                 registration.journal_generation,
                 raw_committed_offset=last_raw_offset,
                 normalized_committed_offset=last_event_offset,
-                sealed_files_sha256=(
-                    hashlib.sha256(path.read_bytes()).hexdigest()
-                ),
+                sealed_files_sha256=_journal_file_sha256(path),
                 checked_at=datetime.now(UTC),
             )
     return {
@@ -1757,7 +1763,7 @@ def _run_ingress(
             registration.journal_generation,
             raw_committed_offset=final.last_raw_offset,
             normalized_committed_offset=final.last_event_offset,
-            sealed_files_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            sealed_files_sha256=_journal_file_sha256(path),
             checked_at=datetime.now(UTC),
         )
     evidence = {
@@ -1804,7 +1810,7 @@ V3_MARKET_STATE_CHILD_STOP_SECONDS = 20.0
 
 def market_state_shard_processes_mode(environment) -> str:
     """Nov 24 (DESIGN pipeline-concurrency 2.8, build step 10). OFF (unset, the default): the market-state role's one
-    loop, as before. ON (needs REALTIME_V3_MARKET_STATE_LOOP=V3): one child process per shard, each reading only its
+    loop, as before. ON (the V3 loop, the only one since C9): one child process per shard, each reading only its
     own shard's journal records and writing its own shard's state under the same lease key and checkpoint row as the
     one-loop role; this process keeps the detector router and is the only writer of the window completion, from the
     shard checkpoints in rt.consumer_checkpoints. Any other value fails at first use."""
@@ -2570,12 +2576,8 @@ def _run_market_state(
         control.source_flow.journal_generation,
         stop_event,
     )
-    # V3-1 (Nov 11, docs/g102/G102_V3_1_DESIGN.md): REALTIME_V3_MARKET_STATE_LOOP=V3 runs the same work with less
-    # fixed cost per iteration (housekeeping on timers, one shared journal read, a kept-open SQLite connection, idle
-    # backoff). P8 (default) is today's loop, unchanged. Both write identical states and checkpoints, so switching back
-    # mid-session (recreate this container) resumes from the same checkpoints.
-    # FUTURE: remove the P8 loop (C9) after the V3 loop has run clean for a few sessions.
-    v3_loop = market_state_loop_mode(environment) == "V3"
+    # V3-1 (Nov 11, docs/g102/G102_V3_1_DESIGN.md): the V3 loop (housekeeping on timers, one shared journal read, a
+    # kept-open SQLite connection, idle backoff). G102 C9 (Nov 28): the only loop; the P8 loop and its switch are gone.
     # V3-1.4 / R81 item 1 (Nov 15): REALTIME_V3_MARKET_STATE_SINGLE_PASS=ON computes every shard's next state in one
     # pass over the V3 shared read (OFF, the default: each shard consumer scans every record). Invalid value: fails here.
     single_pass = market_state_single_pass_mode(environment) == "ON"
@@ -2583,7 +2585,7 @@ def _run_market_state(
         root=_journal_root(environment),
         registration=registration,
         source_flow=control.source_flow,
-        **({"reader_factory": PersistentRawJournalReader} if v3_loop else {}),
+        reader_factory=PersistentRawJournalReader,
     )
     hold_controller = (
         _ResidentConsumerHoldController(
@@ -2614,15 +2616,10 @@ def _run_market_state(
         )
     # R67: shards and the router that have no checkpoint start at the journal point two minutes before now instead of
     # offset 0 (see realtime/options_late_start.py). Permanent since r189 (was REALTIME_V3_OPTIONS_LATE_START=ON on
-    # market-state, live since Nov 13).
-    late_start = v3_loop
+    # market-state, live since Nov 13); it applied with the V3 loop, which is the only loop since C9.
     # G102 R67 follow-up: the first-frame start (REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME) is removed in switch
     # batch 2; it never applied live, the late start always ran.
-    late_point = (
-        options_late_start_point(source.path)
-        if late_start
-        else None
-    )
+    late_point = options_late_start_point(source.path)
     if late_point is not None and late_point[2] > 0:
         _LOGGER.warning(
             "advanced_options_market_state_late_start cutoff=%s raw=%s event=%s",
@@ -2663,18 +2660,14 @@ def _run_market_state(
             state=detector_routing_state,
         )
     # Nov 24 (DESIGN pipeline-concurrency 2.8): REALTIME_V3_MARKET_STATE_SHARD_PROCESSES=ON runs one child process per
-    # shard and keeps the router and the window completion here. Unset / OFF, or without the V3 loop, nothing below
-    # this block differs from before. An invalid value fails here.
+    # shard and keeps the router and the window completion here. Unset / OFF, nothing below this block differs from
+    # before. An invalid value fails here.
     if market_state_shard_processes_mode(environment) == "ON":
-        payload = None
-        if not v3_loop:
-            _LOGGER.warning("advanced_options_market_state_shard_processes mode=ON inactive=NEEDS_V3_LOOP")
-        else:
-            payload = _market_state_shard_child_payload(
-                bundle=bundle, binding=binding, environment=environment, selection_plan=selection_plan,
-                layout=layout, owner_id=owner_id, journal_generation=registration.journal_generation,
-                late_point=late_point,
-            )
+        payload = _market_state_shard_child_payload(
+            bundle=bundle, binding=binding, environment=environment, selection_plan=selection_plan,
+            layout=layout, owner_id=owner_id, journal_generation=registration.journal_generation,
+            late_point=late_point,
+        )
         if payload is not None:
             return _run_market_state_shard_parent(
                 payload=payload, bundle=bundle, binding=binding, provider=provider, stop_event=stop_event,
@@ -2816,25 +2809,24 @@ def _run_market_state(
         return reason
 
     completed_offset = 0
-    # V3 loop state (unused in the P8 loop).
-    snapshot_reader = PersistentRawJournalReader(source.path) if v3_loop else None
+    # V3 loop state.
+    snapshot_reader = PersistentRawJournalReader(source.path)
     next_registration_at = 0.0
     next_snapshot_at = 0.0
     last_snapshot_offset = -1
     lease_renewed_at = {shard_id: 0.0 for shard_id in shard_ids}
     idle_wait = V3_MARKET_STATE_IDLE_WAIT_SECONDS[0]
     current = None
-    _LOGGER.warning("advanced_options_market_state_loop mode=%s", "V3" if v3_loop else "P8")
+    _LOGGER.warning("advanced_options_market_state_loop mode=%s", "V3")
     if single_pass:
         _LOGGER.warning(
-            "advanced_options_market_state_single_pass mode=ON shards=%s%s",
+            "advanced_options_market_state_single_pass mode=ON shards=%s",
             len(shard_ids),
-            "" if v3_loop else " inactive=NEEDS_V3_LOOP",
         )
     single_pass_status = None
     try:
         while True:
-            if not v3_loop or time.monotonic() >= next_registration_at:
+            if time.monotonic() >= next_registration_at:
                 current = _registration(
                     provider,
                     registration.journal_generation,
@@ -2866,28 +2858,27 @@ def _run_market_state(
                     "P8 market-state shard lease is unavailable"
                 )
             # V3: one journal read per pass for every consumer and the router, from the lowest committed offset.
-            # A failed shared read falls back to each consumer reading for itself (the P8 path and its error handling).
+            # A failed shared read falls back to each consumer reading for itself (with its own error handling).
             shared = None
-            if v3_loop:
-                offsets = [item.committed_offset for item in consumers.values()]
-                if (
-                    detector_router is not None
-                    and monotonic_now >= routing_retry_not_before
-                ):
-                    offsets.append(
-                        detector_router.state.committed_event_offset
-                    )
-                if offsets:
-                    try:
-                        shared = tuple(source.read_normalized_after(
-                            min(offsets),
-                            limit=10_000,
-                        ))
-                    except Exception:  # noqa: BLE001 - the per-consumer read reports it
-                        shared = None
+            offsets = [item.committed_offset for item in consumers.values()]
+            if (
+                detector_router is not None
+                and monotonic_now >= routing_retry_not_before
+            ):
+                offsets.append(
+                    detector_router.state.committed_event_offset
+                )
+            if offsets:
+                try:
+                    shared = tuple(source.read_normalized_after(
+                        min(offsets),
+                        limit=10_000,
+                    ))
+                except Exception:  # noqa: BLE001 - the per-consumer read reports it
+                    shared = None
             # V3-1.4: one fan-out pass for every shard, else (reason logged on change) each shard as before.
             single = None
-            if single_pass and v3_loop and consumers:
+            if single_pass and consumers:
                 single, status = plan_market_state_single_pass(
                     consumers,
                     layout.shard_map,
@@ -2962,8 +2953,7 @@ def _run_market_state(
                         )
                         made_progress = True
                     if (
-                        not v3_loop
-                        or time.monotonic() - lease_renewed_at[shard_id]
+                        time.monotonic() - lease_renewed_at[shard_id]
                         >= V3_MARKET_STATE_LEASE_RENEW_SECONDS
                     ):
                         if not leases.renew(
@@ -3043,8 +3033,7 @@ def _run_market_state(
                 hold_recorder.check_consumer(resident_hold, normalized_offset=max(committed_offsets.values()))
             # V3: the barrier snapshot when the offset moved, else once a second (a window can become ready later).
             if (
-                not v3_loop
-                or completed_offset != last_snapshot_offset
+                completed_offset != last_snapshot_offset
                 or time.monotonic() >= next_snapshot_at
             ):
                 _snapshot_v3_resident_windows(
@@ -3053,7 +3042,7 @@ def _run_market_state(
                     bundle=bundle,
                     member=ResidentCompletionMember.MARKET_STATE,
                     owner_epoch=owner_epoch,
-                    reader=snapshot_reader or RawJournalReader(source.path),
+                    reader=snapshot_reader,
                     raw_offset=0,
                     normalized_offset=completed_offset,
                     shard_map_sha256_value=layout.shard_map.sha256,
@@ -3089,15 +3078,13 @@ def _run_market_state(
             if not made_progress:
                 if stop_event.is_set():
                     time.sleep(0.05)
-                elif v3_loop:
+                else:
                     # V3: back off while idle (0.1 s growing to 0.5 s); a pass that read records resets it.
                     stop_event.wait(idle_wait)
                     idle_wait = min(
                         V3_MARKET_STATE_IDLE_WAIT_SECONDS[1],
                         idle_wait * 1.5,
                     )
-                else:
-                    stop_event.wait(0.1)
             else:
                 idle_wait = V3_MARKET_STATE_IDLE_WAIT_SECONDS[0]
     finally:
@@ -3263,7 +3250,6 @@ class _FlowVolumeBaselineReconciler:
         bundle,
         source,
         refresh_seconds: float = 0.5,
-        incremental: bool = False,
     ):
         self._session_state = session_state
         self._session_binding = (
@@ -3283,8 +3269,9 @@ class _FlowVolumeBaselineReconciler:
         self._seen_sequence = 0
         self._seen_sha256 = None
         self._pending = {}
-        # V3-1.F (REALTIME_V3_FLOW_LOOP=V3): read only the bindings after the last one seen, when the state can.
-        self._incremental = incremental and hasattr(session_state, "load_downstream_bindings_after")
+        # V3-1.F: read only the bindings after the last one seen, when the state can (the PostgreSQL session state
+        # can; the legacy diagnostic artifact state reads them all). G102 C9 (Nov 28): no switch since the P8 loop went.
+        self._incremental = hasattr(session_state, "load_downstream_bindings_after")
 
     @staticmethod
     def _baselines(downstream):
@@ -3839,14 +3826,13 @@ def _run_flow(
         fenced=False,
     )
     runner = options_flow_runner(runner_environment)
-    flow_mode = flow_loop_mode(environment)
-    _LOGGER.warning("advanced_options_flow_loop mode=%s", flow_mode)
+    # G102 C9 (Nov 28): the V3 flow loop (incremental binding reads) is the only one; REALTIME_V3_FLOW_LOOP is gone.
+    _LOGGER.warning("advanced_options_flow_loop mode=%s", "V3")
     volume_reconciler = (
         _FlowVolumeBaselineReconciler(
             session_state=session_state,
             bundle=bundle,
             source=source,
-            incremental=flow_mode == "V3",
         )
         if bundle.get("orchestration", {}).get("catalog_version")
         == STAGE_CATALOG_VERSION_V5
@@ -4200,6 +4186,9 @@ def _run_window(
                     continue
                 attempt_started = time.monotonic()
                 ended_names = None  # G102 R104: the names an R105 ending names on its attempt line
+                # P1-1 (REALTIME_V3_WINDOW_SET_ASIDE): names the window whose attempt starts, so its rolling check
+                # reads this window's set-aside decision (ON only; nothing is read otherwise).
+                begin_window_attempt(window_key)
                 try:
                     result = run_v3_serial_window(
                         provider=provider,
@@ -4239,6 +4228,11 @@ def _run_window(
                     # Nov 25 (REALTIME_V3_UNDERLYING_ALIGNMENT_RECORD=RECORD only): one line naming each stock whose
                     # price the check refused as not aligned, with the limit it broke. OFF: nothing. Never raises.
                     record_underlying_alignment(window_key, error)
+                    # P1-1 (Nov 28, REALTIME_V3_WINDOW_SET_ASIDE): a name refused as not aligned (option clock more than
+                    # 300 s behind its price) alone, with the residents at the barrier, for the short wait: RECORD one
+                    # WOULD_SET_ASIDE line; ON the same line and the window's next attempt sets the name aside (it is
+                    # UNAVAILABLE for this window, the others complete). OFF: nothing. Never raises.
+                    observe_window_block(window_key, error, dependencies)
                     # G102 R106 degrade (REALTIME_V3_UNDERLYING_DEGRADE), before R102 and R105. ON sets a name above
                     # the limit aside inside the checks themselves, so a block that reaches here is above the cap (or
                     # another reason) and is handled as today. RECORD: one line saying what ON would have done with
@@ -4340,6 +4334,38 @@ def _run_window(
                         window_id=window_binding.window_id,
                         reason=str(error),
                         checked_at=datetime.now(UTC),
+                    )
+                except ValueError as error:
+                    # P0-4 (Nov 28; no switch: a role crash becomes a clean window ending). The native input replay
+                    # of the frozen PLAN diverged before the claim (Nov 27 E:15:25, Nov 24 x3): the role used to end
+                    # (P8_ROLE_FAILED, container restart) and its retry FAILED the window anyway on the persisted
+                    # rolling checkpoint. The window ends now through the same failed-attempt path and the role goes
+                    # on. Any other ValueError ends the role as before.
+                    if not is_native_replay_divergence(error):
+                        raise
+                    result = fail_v3_window_attempt(
+                        provider=provider,
+                        window_id=window_binding.window_id,
+                        reason=str(error),
+                        checked_at=datetime.now(UTC),
+                        reason_codes=(NATIVE_INPUT_REPLAY_DIVERGED,),
+                    )
+                    emit_fault(
+                        kind="WINDOW_ENDED",
+                        severity="DEGRADED",
+                        recoverable=True,
+                        action="WINDOW_FAILED_HOLD_RELEASED",
+                        service="options-window",
+                        key="native-input-replay-diverged",
+                        message=(
+                            f"window {window_key} ended: its native input replay diverged from the frozen PLAN "
+                            f"(an input changed between the PLAN read and the replay); result "
+                            f"{result.get('status')}/{result.get('window_state')}"
+                        )[:300],
+                        context={
+                            "window_id": window_key,
+                            "reason_codes": [NATIVE_INPUT_REPLAY_DIVERGED],
+                        },
                     )
                 results[window_key] = dict(result)
                 _log_window_attempt(

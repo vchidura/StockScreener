@@ -31,6 +31,7 @@ IV = 0.20
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     monkeypatch.delenv(he.OS_HORIZON_EXPRESSION_SETTING, raising=False)
+    monkeypatch.delenv(he.OS_HORIZON_SPREAD_CEILING_SETTING, raising=False)
 
     def reset():
         record._WINDOW.update(key=None, rows={}, pairs=set(), catalogs={}, ranks={})
@@ -430,6 +431,144 @@ def test_the_window_service_refuses_on(monkeypatch):
     monkeypatch.setenv(he.OS_HORIZON_EXPRESSION_SETTING, "ON")
     with pytest.raises(ValueError, match="record-only"):
         he.prepare_os_horizon_expression()
+
+
+# --- P2-4 (fix session Nov 28): the W2 spread ceiling ----------------------------------------------------------------
+
+def _wide(expiry, half_spread=2.0):
+    """The default chain with one expiry's quotes `half_spread` wide on each side."""
+    return [row for row in chain() if row.expiration != expiry] + chain(expiries=(expiry,), half_spread=half_spread)
+
+
+def _by_expiry(entry):
+    return {item["expiry"]: item for item in entry["expressions"]}
+
+
+@pytest.mark.parametrize("raw, expected", [(None, "OFF"), ("", "OFF"), (" off ", "OFF"), ("record", "RECORD"),
+                                           ("On", "ON")])
+def test_spread_ceiling_switch_values(raw, expected):
+    environ = {} if raw is None else {he.OS_HORIZON_SPREAD_CEILING_SETTING: raw}
+    assert he.os_horizon_spread_ceiling_mode(environ).value == expected
+
+
+def test_spread_ceiling_junk_is_refused_at_start_and_off_in_a_window(monkeypatch):
+    monkeypatch.setenv(he.OS_HORIZON_SPREAD_CEILING_SETTING, "MAYBE")
+    with pytest.raises(ValueError, match=he.OS_HORIZON_SPREAD_CEILING_SETTING):
+        he.prepare_os_horizon_expression()
+    assert he._spread_ceiling_in_window(None) is he.OSHorizonSpreadCeilingMode.OFF
+
+
+def test_standard_monthly_and_the_w2_fallback_expiry():
+    assert he.standard_monthly(date(2026, 12, 18)) and not he.standard_monthly(date(2026, 12, 11))
+    assert he.standard_monthly(date(2026, 6, 18))  # Juneteenth, Fri Jun 19 2026: the Thursday before
+    assert he.standard_monthly(date(2025, 4, 17))  # Good Friday Apr 18 2025: the Thursday before
+    assert not he.standard_monthly(date(2026, 4, 16))  # Apr 17 2026 is a session: the Friday is the monthly
+    policy = he.HorizonExpressionPolicy()
+    assert he.monthly_fallback_expiry(EXPIRIES, session=SESSION, tag="W2", policy_value=policy) == date(2026, 12, 18)
+    assert he.monthly_fallback_expiry((date(2026, 12, 11), date(2027, 1, 8)), session=SESSION, tag="W2",
+                                      policy_value=policy) is None
+    # Nov 27 2026 (the live day): W2 = Dec 11, the monthly Dec 18 (21 DTE); never one shorter than the band (11 DTE).
+    assert he.monthly_fallback_expiry((date(2026, 12, 4), date(2026, 12, 11), date(2026, 12, 18)),
+                                      session=date(2026, 11, 27), tag="W2", policy_value=policy) == date(2026, 12, 18)
+    assert he.monthly_fallback_expiry((date(2026, 11, 20), date(2026, 12, 11)), session=date(2026, 11, 13), tag="W2",
+                                      policy_value=policy) is None  # Nov 20 monthly: 7 DTE, below the band
+
+
+def test_spread_ceiling_off_is_todays_record_byte_for_byte():
+    rows = _wide(date(2026, 12, 11))
+    today = he.evaluate_signal(signal(), rows=rows, spot=SPOT, cutoff=CUTOFF)
+    off = he.evaluate_signal(signal(), rows=rows, spot=SPOT, cutoff=CUTOFF,
+                             spread_ceiling=he.OSHorizonSpreadCeilingMode.OFF)
+    assert json.dumps(today, sort_keys=True, default=str) == json.dumps(off, sort_keys=True, default=str)
+    assert "spread_ceiling" not in json.dumps(today) and _by_expiry(today)["2026-12-11"]["spread_of_mid"] > 0.30
+    assert he.window_document(CUTOFF, "w", {}) == he.window_document(
+        CUTOFF, "w", {}, spread_ceiling=he.OSHorizonSpreadCeilingMode.OFF)
+    assert "spread_ceiling" not in he.window_document(CUTOFF, "w", {})
+
+
+def test_spread_ceiling_record_names_the_monthly_and_changes_no_tag():
+    rows = _wide(date(2026, 12, 11))
+    off = he.evaluate_signal(signal(), rows=rows, spot=SPOT, cutoff=CUTOFF)
+    entry = he.evaluate_signal(signal(), rows=rows, spot=SPOT, cutoff=CUTOFF,
+                               spread_ceiling=he.OSHorizonSpreadCeilingMode.RECORD)
+    expressions = _by_expiry(entry)
+    assert [item["tags"] for item in entry["expressions"]] == [item["tags"] for item in off["expressions"]]
+    note = expressions["2026-12-11"].pop("spread_ceiling")
+    assert entry.pop("spread_ceiling") == [note]  # the signal's decision, beside the expression's note
+    assert note["status"] == "WOULD_MOVE" and note["fallback_expiry"] == "2026-12-18" and note["tag"] == "W2"
+    assert note["spread_of_mid"] > he.SPREAD_CEILING_OF_MID >= note["fallback_spread_of_mid"]
+    assert note["fallback_expression_id"] == expressions["2026-12-18"]["expression_id"]
+    assert json.dumps(entry, sort_keys=True, default=str) == json.dumps(off, sort_keys=True, default=str)
+
+
+def test_spread_ceiling_on_moves_w2_to_the_monthly_and_keeps_the_rest():
+    rows = _wide(date(2026, 12, 11))
+    entry = he.evaluate_signal(signal(), rows=rows, spot=SPOT, cutoff=CUTOFF,
+                               spread_ceiling=he.OSHorizonSpreadCeilingMode.ON)
+    expressions = _by_expiry(entry)
+    assert expressions["2026-12-11"]["tags"] == ["MATCHED"]  # the matched horizon stays where it is
+    assert expressions["2026-12-11"]["spread_ceiling"]["status"] == "MOVED"
+    assert expressions["2026-12-18"]["tags"] == ["W2", "W3"]
+    assert expressions["2026-12-18"]["spread_ceiling"]["moved_from"] == "2026-12-11"
+    assert [item["expiry"] for item in entry["expressions"]] == sorted(expressions)
+    # An entry left without tags is dropped: a bullish signal 1.9 % away (MATCHED on Dec 4) has only W2 on Dec 11.
+    rows = _wide(date(2026, 12, 11), half_spread=1.0)
+    bullish = he.evaluate_signal(signal(1, target=712.0, stop=690.0), rows=rows, spot=SPOT, cutoff=CUTOFF)
+    assert _by_expiry(bullish)["2026-12-11"]["tags"] == ["W2"]
+    assert _by_expiry(bullish)["2026-12-11"]["spread_of_mid"] > he.SPREAD_CEILING_OF_MID
+    moved = he.evaluate_signal(signal(1, target=712.0, stop=690.0), rows=rows, spot=SPOT, cutoff=CUTOFF,
+                               spread_ceiling=he.OSHorizonSpreadCeilingMode.ON)
+    tags = {item["expiry"]: item["tags"] for item in moved["expressions"]}
+    assert "2026-12-11" not in tags and "W2" in tags["2026-12-18"]
+    assert [note["status"] for note in moved["spread_ceiling"]] == ["MOVED"]  # kept although its entry is gone
+
+
+def test_spread_ceiling_keeps_w2_when_the_monthly_is_wide_too_absent_or_already_it():
+    both = [row for row in _wide(date(2026, 12, 11)) if row.expiration != date(2026, 12, 18)] + chain(
+        expiries=(date(2026, 12, 18),), half_spread=2.0)
+    entry = he.evaluate_signal(signal(), rows=both, spot=SPOT, cutoff=CUTOFF,
+                               spread_ceiling=he.OSHorizonSpreadCeilingMode.ON)
+    w2 = _by_expiry(entry)["2026-12-11"]
+    assert "W2" in w2["tags"] and w2["spread_ceiling"]["status"] == "FALLBACK_ABOVE_CEILING"
+    assert w2["spread_ceiling"]["fallback_spread_of_mid"] > he.SPREAD_CEILING_OF_MID
+    no_monthly = [row for row in _wide(date(2026, 12, 11)) if row.expiration != date(2026, 12, 18)]
+    entry = he.evaluate_signal(signal(), rows=no_monthly, spot=SPOT, cutoff=CUTOFF,
+                               spread_ceiling=he.OSHorizonSpreadCeilingMode.ON)
+    w2 = next(item for item in entry["expressions"] if "W2" in item["tags"])
+    assert w2["spread_ceiling"]["status"] == "NO_MONTHLY_IN_READ" and w2["spread_ceiling"]["fallback_expiry"] is None
+    only = chain(expiries=(date(2026, 11, 27),)) + chain(expiries=(date(2026, 12, 18),), half_spread=2.0)
+    entry = he.evaluate_signal(signal(), rows=only, spot=SPOT, cutoff=CUTOFF,
+                               spread_ceiling=he.OSHorizonSpreadCeilingMode.ON)
+    w2 = next(item for item in entry["expressions"] if "W2" in item["tags"])
+    assert w2["expiry"] == "2026-12-18" and w2["spread_ceiling"]["status"] == "ALREADY_MONTHLY"
+    entry = he.evaluate_signal(signal(), rows=chain(), spot=SPOT, cutoff=CUTOFF,
+                               spread_ceiling=he.OSHorizonSpreadCeilingMode.ON)
+    assert "spread_ceiling" not in json.dumps(entry)  # under the ceiling: no note at all
+
+
+def test_spread_ceiling_through_the_window_hook_counts_and_names_the_ceiling(monkeypatch):
+    monkeypatch.setenv(he.OS_HORIZON_EXPRESSION_SETTING, "RECORD")
+    rows = _wide(date(2026, 12, 11))
+    lanes = {"OS2": _lane(_invocation(signal()))}
+    lines = {}
+    for mode in ("", "RECORD", "ON"):
+        he._SESSION.update(session=None, recorded=set())
+        monkeypatch.setenv(he.OS_HORIZON_SPREAD_CEILING_SETTING, mode)
+        he.attach_os_horizon_expressions(CatalogCursor(rows), _plan(), lanes)
+        out = []
+        he.record_os_horizon_expressions(cutoff=CUTOFF, window_id="w-1", emit=lambda e, d: out.append(d))
+        lines[mode] = out
+    assert "spread_ceiling" not in json.dumps(lines[""], default=str)
+    assert lines["RECORD"][0]["lanes"]["OS2"]["spread_ceiling"] == {"WOULD_MOVE": 1}
+    assert lines["ON"][0]["lanes"]["OS2"]["spread_ceiling"] == {"MOVED": 1}
+    assert lines["ON"][0]["spread_ceiling"]["mode"] == "ON"
+    assert lines["ON"][0]["spread_ceiling"]["ceiling_of_mid"] == he.SPREAD_CEILING_OF_MID
+    setting = []
+    for environ in ({}, {he.OS_HORIZON_SPREAD_CEILING_SETTING: "RECORD"}):
+        he.log_os_horizon_expression_setting(he.OSHorizonExpressionMode.RECORD, emit=lambda e, d: setting.append(d),
+                                             environ=environ)
+    assert "spread_ceiling" not in setting[0] and setting[1]["spread_ceiling"]["mode"] == "RECORD"
+    assert setting[0]["policy_sha256"] == setting[1]["policy_sha256"] == he.policy()[1]  # the policy is unchanged
 
 
 # --- the offline scorer -------------------------------------------------------------------------------------------------

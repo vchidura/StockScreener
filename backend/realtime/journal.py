@@ -1495,8 +1495,9 @@ class PersistentRawJournalReader(RawJournalReader):
     """V3-1 (Nov 11): the same reads on one read-only connection kept open for a long-lived role, instead of a new
     connection (and three PRAGMAs) per read. No transaction is held between reads (every read fetches all its rows),
     so each read sees the writer's latest commit and WAL checkpoints are not held back. After an SQLite error the
-    connection is dropped and the next read opens a new one. Used only by the V3 market-state loop
-    (REALTIME_V3_MARKET_STATE_LOOP=V3); every other reader keeps a connection per read."""
+    connection is dropped and the next read opens a new one. Used by the long-lived Options roles (the V3 market-state
+    loop, the only one since G102 C9, and the flow role's barrier snapshot); every other reader keeps a connection per
+    read."""
 
     def __init__(
         self,

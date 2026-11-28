@@ -13,8 +13,15 @@ roles as before); RECORD = one `RESIDENT_HOLD_RECORD {json}` line per transition
 - MOVED_AFTER_CUTOFF: the same window's offsets changed after its cutoff (before the cutoff the barrier follows the newest
   event every refresh, so those moves are not logged; after it they are rare and are what Nov 19 needs);
 and one `FAULT` (kind CONSUMER_PAST_HOLD, DEGRADED, WOULD_ACT nothing) plus a `RESIDENT_HOLD_RECORD` line, once per target
-window, when the role's consumer is past the limit it applies. Anything else: the role refuses to start. Never raises
-while recording. No read, no write, no change to what the roles do.
+window, when the role's consumer is past the limit it applies AFTER the window's cutoff. Anything else: the role refuses
+to start. Never raises while recording. No read, no write, no change to what the roles do.
+
+Fix session Nov 28 (P2-2; no switch: it removes a false positive of this record, no role behaviour changes): before the
+cutoff the barrier follows the newest event, so a consumer ahead of the limit seen then is not past the hold. With the
+market-state shard processes (Nov 27: parent + 3 children) the parent compares the children's committed offsets with the
+hold it applied at the start of its pass while the children read newer events, so every window logged one
+CONSUMER_PAST_HOLD FAULT with `after_cutoff: false` (33 on Nov 27, none after a cutoff). Such a check is now skipped and
+does not use up the window's one report; a consumer past the limit after the cutoff is reported exactly as before.
 """
 
 from __future__ import annotations
@@ -112,11 +119,16 @@ class ResidentHoldRecorder:
             return None
 
     def check_consumer(self, hold, *, normalized_offset: int | None = None, raw_offset: int | None = None) -> bool:
-        """True (and one FAULT + one record line per target window) when the consumer is past the limit it applies.
-        Market-state passes its newest committed event offset, flow its fed raw offset. Never raises."""
+        """True (and one FAULT + one record line per target window) when the consumer is past the limit it applies,
+        checked from the window's cutoff on: before it the limit follows the newest event, so nothing is past it (False,
+        and the window's one report is not used up). Market-state passes its newest committed event offset, flow its
+        fed raw offset. Never raises."""
         if not self.active or hold is None:
             return False
         try:
+            now = self._clock()
+            if now < hold.cutoff:  # P2-2 (Nov 28): ahead of a limit that still follows the newest event
+                return False
             past = []
             if normalized_offset is not None and int(normalized_offset) > int(hold.normalized_offset):
                 past.append(("normalized", int(normalized_offset), int(hold.normalized_offset)))
@@ -128,7 +140,6 @@ class ResidentHoldRecorder:
             if target in self._past_reported:
                 return True
             self._past_reported.add(target)
-            now = self._clock()
             context = {"role": self.role, "hold": _hold_document(hold), "checked_at": now.isoformat(),
                        "after_cutoff": now >= hold.cutoff,
                        "past": [{"offset": name, "consumer": value, "limit": limit} for name, value, limit in past]}

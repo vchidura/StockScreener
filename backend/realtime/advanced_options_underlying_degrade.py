@@ -228,8 +228,13 @@ def report_window_degraded(window_id, cutoff, rolling_state, mark_preflight, *, 
         rolling_names = set()
         for name, out, total, reasons in getattr(rolling_state, "degraded_underlyings", ()) or ():
             rolling_names.add(str(name))
-            outcomes.append(member_outcome(name, rule=RULE_ROLLING_HEADS, excluded=out, contracts=total, reasons=reasons,
-                                           reason_codes=("OPTION_CONTRACTS_EXCLUDED_ABOVE_LIMIT",)))
+            # P1-1 (Nov 28): a name the rolling check set aside as not aligned (REALTIME_V3_WINDOW_SET_ASIDE=ON) is
+            # named with that rule and code; R106's names as before.
+            not_aligned = "OPTION_EVENT_UNDERLYING_NOT_ALIGNED" in {str(reason) for reason, _count in reasons}
+            outcomes.append(member_outcome(name, rule="NOT_ALIGNED" if not_aligned else RULE_ROLLING_HEADS, excluded=out,
+                                           contracts=total, reasons=reasons,
+                                           reason_codes=(() if not_aligned
+                                                         else ("OPTION_CONTRACTS_EXCLUDED_ABOVE_LIMIT",))))
         for name, out, total, reasons, rule in getattr(mark_preflight, "degraded_underlyings", ()) or ():
             if str(name) in rolling_names:
                 continue  # already named by the rolling check

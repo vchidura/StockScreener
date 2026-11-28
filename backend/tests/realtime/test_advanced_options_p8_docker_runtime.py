@@ -2469,13 +2469,12 @@ def test_production_live_state_uses_the_current_selection_capture():
     )
 
 
-@pytest.mark.parametrize("loop", ["P8", "V3"])
 def test_market_state_retries_only_failed_logical_shard(
     monkeypatch,
     tmp_path,
-    loop,
 ):
-    """V3-1 (Nov 11): the same outcome on the P8 loop and on the V3 loop (shared read, housekeeping on timers)."""
+    """V3-1 (Nov 11): only the failed logical shard is retried on the V3 loop (shared read, housekeeping on timers).
+    G102 C9 (Nov 28): the V3 loop is the only one; this ran on both loops with the same outcome before."""
     cohort_id = UUID("11111111-1111-1111-1111-111111111111")
     generation = UUID("22222222-2222-2222-2222-222222222222")
     owner_id = UUID("33333333-3333-3333-3333-333333333333")
@@ -2552,8 +2551,8 @@ def test_market_state_retries_only_failed_logical_shard(
 
         def plan_slice(self, *, maximum_records, **shared):
             assert maximum_records == 10_000
-            # The P8 loop calls exactly as before (no records argument); the V3 loop hands over the shared read.
-            assert ("records" in shared) == (loop == "V3")
+            # The V3 loop hands over the shared read.
+            assert "records" in shared
             record_count = int(self.committed_offset == 0)
             return SimpleNamespace(
                 record_count=record_count,
@@ -2701,7 +2700,7 @@ def test_market_state_retries_only_failed_logical_shard(
         bundle={"orchestration": {"catalog_version": "test"}},
         binding=binding,
         provider=Provider(),
-        environment={"REALTIME_V3_MARKET_STATE_LOOP": loop},
+        environment={},
         stop_event=threading.Event(),
         session_state=object(),
     )
