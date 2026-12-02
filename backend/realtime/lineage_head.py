@@ -10,8 +10,12 @@ are still reachable through `rt.bar_current` and the evidence catalog at this ex
 from __future__ import annotations
 
 import hashlib
+import json
+import math
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
+from decimal import Decimal
 from typing import Callable, TypeVar
 
 from .contracts import canonical_json, canonical_sha256
@@ -39,7 +43,89 @@ def require_bounded_payload(
     return payload
 
 
-def require_bounded_manifest(manifest: Mapping[str, object], *, name: str, limit: int = BOUNDED_MANIFEST_BYTES):
+# --- r204 item A (Dec 2): REALTIME_V2_MANIFEST_BOUND_AS_STORED (unset, blank or OFF = r204-base: the canonical-JSON
+# measure above, 16 KiB for a ticker workspace and 10 KiB for the other hot manifests). `rt.portal_snapshot_hot` checks
+# `octet_length(source_manifest::text) <= 16384`: PostgreSQL's jsonb text form (", " and ": " separators, keys by
+# length, numbers as numeric prints them, non-ASCII as UTF-8), about 4 % larger than canonical JSON. Since r203a the
+# workspace guard (16 KiB canonical) let the CHECK trip first, and a CHECK violation fails the whole publication
+# transaction (every ticker) instead of one unavailable ticker. ON measures every hot-snapshot manifest the way the
+# CHECK does (`stored_manifest_bytes`, proven equal to octet_length(m::text) on the Dec 1 copy) and requires it within
+# 16,384 - 512 bytes, so a too-large manifest fails its own producer (one ticker, or the one platform snapshot) before
+# the database can fail the publication. Read per call by the process that projects; any other value raises.
+MANIFEST_BOUND_AS_STORED_SWITCH = "REALTIME_V2_MANIFEST_BOUND_AS_STORED"
+HOT_MANIFEST_CHECK_BYTES = 16 * 1024  # rt.portal_snapshot_hot CHECK (sql_v2/007)
+HOT_MANIFEST_MARGIN_BYTES = 512
+HOT_MANIFEST_STORED_LIMIT = HOT_MANIFEST_CHECK_BYTES - HOT_MANIFEST_MARGIN_BYTES
+
+
+def manifest_bound_as_stored(environ: Mapping[str, str] | None = None) -> bool:
+    """True when REALTIME_V2_MANIFEST_BOUND_AS_STORED is ON; False when unset, blank or OFF; raises otherwise."""
+    raw = (os.environ if environ is None else environ).get(MANIFEST_BOUND_AS_STORED_SWITCH)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "ON"):
+        raise ValueError(f"{MANIFEST_BOUND_AS_STORED_SWITCH} must be OFF or ON, not {raw!r}")
+    return value == "ON"
+
+
+def _jsonb_number(value: int | float) -> str:
+    if isinstance(value, int):
+        return str(value)
+    if not math.isfinite(value):
+        raise ValueError("a jsonb number must be finite")
+    # jsonb keeps a number as numeric: Python's shortest repr parsed by numeric_in and printed by numeric_out is the
+    # plain decimal form (1e-05 -> 0.00001, 1e+16 -> 10000000000000000, 2.0 -> 2.0); numeric has no negative zero.
+    text = format(Decimal(repr(value)), "f")
+    return text[1:] if text.startswith("-") and not Decimal(text) else text
+
+
+def jsonb_text(value: object) -> str:
+    """PostgreSQL's text form of a JSON value (`value::jsonb::text`): what `octet_length(... ::text)` measures. `value`
+    holds JSON types only (dict with str keys, list, str, int, float, bool, None), as `json.loads` returns them."""
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, (int, float)):
+        return _jsonb_number(value)
+    if isinstance(value, str):
+        # escape_json: \" \\ \b \f \n \r \t, other controls as \u00xx, everything else (non-ASCII too) as is.
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(jsonb_text(item) for item in value) + "]"
+    if isinstance(value, dict):
+        # jsonb orders object keys by byte length, then bytewise.
+        keys = sorted(value, key=lambda key: (len(key.encode("utf-8", "surrogatepass")),
+                                              key.encode("utf-8", "surrogatepass")))
+        return "{" + ", ".join(f"{json.dumps(key, ensure_ascii=False)}: {jsonb_text(value[key])}" for key in keys) + "}"
+    raise TypeError(f"not a JSON value: {type(value).__name__}")
+
+
+def stored_manifest_bytes(manifest: Mapping[str, object]) -> int:
+    """`octet_length(source_manifest::text)` of the manifest once written (the writer sends `canonical_json`)."""
+    return len(jsonb_text(json.loads(canonical_json(manifest))).encode("utf-8", "surrogatepass"))
+
+
+# --- end r204 item A
+
+
+def require_bounded_manifest(
+    manifest: Mapping[str, object], *, name: str, limit: int = BOUNDED_MANIFEST_BYTES, hot: bool = True,
+    environ: Mapping[str, str] | None = None,
+):
+    """`hot`: the manifest is written to `rt.portal_snapshot_hot` (every producer's but the screening generation's).
+    r204 A: with REALTIME_V2_MANIFEST_BOUND_AS_STORED ON a hot manifest is measured as the database CHECK measures it
+    and must stay within HOT_MANIFEST_STORED_LIMIT, whatever `limit` says; OFF (or not hot) is the canonical measure
+    against `limit`, as before."""
+    if hot and manifest_bound_as_stored(environ):
+        size = stored_manifest_bytes(manifest)
+        if size > HOT_MANIFEST_STORED_LIMIT:
+            raise ValueError(
+                f"{name} manifest is {size} bytes as stored; a hot snapshot manifest must stay within "
+                f"{HOT_MANIFEST_STORED_LIMIT} (database CHECK {HOT_MANIFEST_CHECK_BYTES} less {HOT_MANIFEST_MARGIN_BYTES})"
+            )
+        return manifest
     size = manifest_bytes(manifest)
     if size > limit:
         raise ValueError(f"{name} manifest is {size} bytes; a lineage-head manifest must stay within {limit}")
@@ -60,7 +146,8 @@ def screening_manifest_limit(members: int) -> int:
 
 def require_bounded_screening_manifest(manifest: Mapping[str, object], *, members: int, name: str = "screening generation"):
     """Fail a producer (or a writer) whose generation manifest grows with bars instead of members."""
-    return require_bounded_manifest(manifest, name=name, limit=screening_manifest_limit(members))
+    # Not a hot manifest: rt.screening_generations (r204 A leaves its canonical bound as it is).
+    return require_bounded_manifest(manifest, name=name, limit=screening_manifest_limit(members), hot=False)
 
 
 def id_set_identity(ids: Iterable[object]) -> dict[str, object]:

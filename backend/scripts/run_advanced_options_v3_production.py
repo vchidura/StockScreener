@@ -527,6 +527,18 @@ def _docker_service_main(argv) -> int | None:
         if service_mode:
             log_o1_o3_activity_shadow_setting(o1_o3_activity_shadow)
         # --- end G106 RB5b
+        # --- G106 W2 / W5 (Dec 2): REALTIME_V3_O1_O3_REST_ACTIVITY and REALTIME_V3_O3_DTE_REVIEW (OFF / RECORD; ON is
+        # refused): an invalid value, a broken policy file, or W2 RECORD without the shadow / RB5 stops the window
+        # service here; RECORD logs one O3_ACTIVITY_POLICY_SETTING line (service mode).
+        from realtime.advanced_options_o3_activity_policy import (
+            log_o3_activity_policy_setting,
+            prepare_o3_activity_policy,
+        )
+
+        o3_rest_activity, o3_dte_review = prepare_o3_activity_policy()
+        if service_mode:
+            log_o3_activity_policy_setting(o3_rest_activity, o3_dte_review)
+        # --- end G106 W2 / W5
         # --- G106 DQ5 (Nov 21): REALTIME_V3_O3_GEOMETRY (OFF / RECORD): an invalid value stops the window service here
         # (never silently OFF); one O3_GEOMETRY_SETTING line names the mode and policy.
         from realtime.advanced_options_o3_geometry import log_o3_geometry_setting, o3_geometry_mode
@@ -545,6 +557,15 @@ def _docker_service_main(argv) -> int | None:
         if service_mode:
             log_rest_cutoff_quotes_setting(rest_cutoff_quotes)
         # --- end G106 X5
+        # --- G106 W1 (Dec 2): REALTIME_V3_REST_CUTOFF_MARK (OFF / RECORD; ON is refused: not built). An invalid value,
+        # a broken policy file or X5 not at RECORD stops the window service here; RECORD logs one
+        # REST_CUTOFF_MARK_SETTING line (service mode).
+        from realtime.options_rest_cutoff_mark import log_rest_cutoff_mark_setting, prepare_rest_cutoff_mark
+
+        rest_cutoff_mark = prepare_rest_cutoff_mark()
+        if service_mode:
+            log_rest_cutoff_mark_setting(rest_cutoff_mark)
+        # --- end G106 W1
         # --- G102 R109 (Nov 21): REALTIME_V3_SLIM_REJECTED_EVIDENCE (OFF / ON): an invalid value stops the window
         # service here (never silently OFF).
         from realtime.advanced_options_slim_evidence import slim_rejected_evidence_enabled

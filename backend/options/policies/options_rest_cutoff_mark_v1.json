@@ -1,0 +1,23 @@
+{
+  "version": "options-rest-cutoff-mark-v1",
+  "description": "G106 W1 / RB10, Dec 2 2026: a REST cutoff mark, its own mark class beside the stream's ADVANCED_NBBO mark. A contract without a fresh streamed NBBO at the window cutoff K may be marked from the window's pinned X5 as-of-K REST quote (options_rest_cutoff_quotes_v1.json) when that quote is no older than maximum_age_seconds. Seeds for the RECORD measurement, not calibrated thresholds.",
+  "applied": false,
+  "mark_source": "REST_CUTOFF",
+  "mark": {
+    "maximum_age_seconds": 5,
+    "rule": "the stream's cutoff-mark rule on the pinned quote: X5 status OK, market time at or before K and no more than maximum_age_seconds before it, both sides positive, ask not below bid, both sizes positive, both exchanges present, received before the pin's freeze; mark = midpoint",
+    "spread": "no mark-level spread or size limit beyond the stream's (as streamed marks); the consuming rule applies its own, e.g. the OS stock-only arm's spread at most 10 % of mid and mid at least 0.25",
+    "never": "a quote observed after the cutoff, a quote that is not pinned for this window, a contract that has a fresh streamed mark"
+  },
+  "record_ages_seconds": [1, 2, 5, 15],
+  "feed": {
+    "priority": ["MONITORED", "NEEDS_STREAM_PROMOTION", "CHAIN_ONLY", "OS_PACKAGE_LEG", "SIGNAL_ROUTE", "O1_PACKAGE_LEG"],
+    "skip": "a leg with a fresh streamed cutoff mark (the window's marked contracts), not every bound leg: a bound contract whose NBBO is older than 1 s at K needs a mark too",
+    "max_unique_contracts": 25,
+    "cap": "under RECORD the window's unique-contract cap is max_unique_contracts (X5 alone: 20); X5's own request caps stay: fetch.max_requests_per_window 30 (25 contracts leave 5 retries) and the session request ceiling 2,400 (77 windows x 25 = 1,925)",
+    "o1_requests_maximum": 60,
+    "route": "SIGNAL_ROUTE = the RB9 route's expression contracts (options_signal_route_v1.json, choose_expression) for the window's kept OS1 signals, on the window's DQ2 chain rows",
+    "route_strikes_per_expiry": 1,
+    "route_order": "the best strike of each chosen expiry, expressions taken round-robin (every expression's first contract before any second one), so X5's cap is shared fairly between kept signals"
+  }
+}

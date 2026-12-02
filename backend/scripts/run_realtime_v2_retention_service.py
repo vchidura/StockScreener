@@ -322,6 +322,8 @@ class PlannerStatistics:
                         checked_at=checked_at,
                         session_open=self._calendar.session_open(day) if trading else None,
                         session_close=self._calendar.session_close(day) if trading else None,
+                        # r204 D: the previous session's Options day partitions (written after their day).
+                        previous_session=self._calendar.previous_session_date(day) if trading else None,
                     )
                 connection.commit()
             except Exception:

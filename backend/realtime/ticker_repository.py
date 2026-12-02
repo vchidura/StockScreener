@@ -1,7 +1,7 @@
 """Bounded target-local producer and stored-only Ticker Workspace reader."""
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 import hashlib
 import logging
@@ -1180,7 +1180,10 @@ class _PartsUnavailable(LookupError):
 @dataclass(slots=True)
 class _SlowPart:
     """A verified slow part (body as read back from jsonb) and, once a page composed from it has loaded, what that
-    first load verified: the setup evidence digests by evidence id (None until then)."""
+    first load verified: the setup evidence digests by evidence id (None until then). r204: `texts` keeps the
+    canonical text of each slow subtree no fast leaf touches (`ticker_page_split.jsonb_composed_sha256`), so a page
+    composed from this part is proven without serializing the part again. The body is never changed or handed out
+    uncopied (`_load_snapshot` deep-copies the page; summary members are only read)."""
 
     snapshot_id: str
     payload: dict
@@ -1188,6 +1191,7 @@ class _SlowPart:
     payload_sha256: str
     generated_at: datetime
     evidence_digests: dict | None = None
+    texts: dict = field(default_factory=dict)
 
 
 _SLOW_PART_SQL = (
@@ -1206,20 +1210,39 @@ _FAST_PARTS_SQL = (
 )
 
 
-def _verified_slow_part(row, slow_id, *, cohort_id, symbol, header):
-    """A slow part row checked against its own digests, its content-addressed id and the fast part's header."""
+def _jsonb_slow_digest(payload, fast_payload, texts, expected):
+    """r204: `canonical_sha256` of a slow body read back from jsonb, assembled along the fast part's paths (fills
+    `texts`). No fast part, a body json.dumps refuses, or any result other than `expected` -> the body is hashed as
+    before (`canonical_sha256` decides; the kept texts are dropped)."""
+    from .ticker_page_split import PageSplitError, jsonb_slow_sha256
+
+    if fast_payload is not None:
+        try:
+            digest = jsonb_slow_sha256(payload, fast_payload, texts)
+        except (TypeError, ValueError, PageSplitError):
+            digest = None
+        if digest == expected:
+            return digest
+        texts.clear()
+    return canonical_sha256(payload)
+
+
+def _verified_slow_part(row, slow_id, *, cohort_id, symbol, header, fast_payload=None):
+    """A slow part row checked against its own digests, its content-addressed id and the fast part's header.
+    r204: `fast_payload` (a fast part naming it) lets the payload digest keep the texts later pages reuse."""
     from .ticker_page_split import TICKER_PAGE_SLOW_VERSION, content_snapshot_id
 
     if row is None or row["payload"] is None or row["source_manifest"] is None:
         raise _PartsUnavailable("SLOW_MISSING")
     manifest, payload = row["source_manifest"], row["payload"]
+    texts = {}
     if (
         str(row["snapshot_id"]) != slow_id or str(row["cohort_id"]) != str(cohort_id)
         or row["snapshot_type"] != TICKER_PAGE_SLOW_VERSION or row["snapshot_key"] != symbol
         or str(content_snapshot_id(cohort_id, TICKER_PAGE_SLOW_VERSION, symbol, row["source_manifest_sha256"],
                                    row["payload_sha256"])) != slow_id
         or canonical_sha256(manifest) != row["source_manifest_sha256"]
-        or canonical_sha256(payload) != row["payload_sha256"]
+        or _jsonb_slow_digest(payload, fast_payload, texts, row["payload_sha256"]) != row["payload_sha256"]
         or row["source_manifest_sha256"] != header.get("slow_manifest_sha256")
         or row["payload_sha256"] != header.get("slow_payload_sha256")
         or manifest.get("version") != TICKER_PAGE_SLOW_VERSION or manifest.get("ticker") != symbol
@@ -1227,7 +1250,8 @@ def _verified_slow_part(row, slow_id, *, cohort_id, symbol, header):
         or manifest.get("source_generation") != row["source_generation"]
     ):
         raise _PartsUnavailable("SLOW_MISMATCH")
-    return _SlowPart(slow_id, payload, row["source_manifest_sha256"], row["payload_sha256"], row["generated_at"])
+    return _SlowPart(slow_id, payload, row["source_manifest_sha256"], row["payload_sha256"], row["generated_at"],
+                     texts=texts)
 
 
 def _split_header(fast_row, page_id, *, symbol):
@@ -1250,14 +1274,22 @@ def _split_header(fast_row, page_id, *, symbol):
 
 
 def _composed_payload(fast_row, slow, header, page_id, *, cohort_id, symbol):
-    """The page payload composed from a checked fast row and slow part; its digest and rebuilt id must be the page's."""
-    from .ticker_page_split import PageSplitError, compose_page, page_snapshot_id
+    """The page payload composed from a checked fast row and slow part; its digest and rebuilt id must be the page's.
+    r204: the digest is `canonical_sha256(composed)` assembled from the slow part's kept texts and the fast leaves
+    (`jsonb_composed_sha256`, byte-identical for jsonb bodies); any other result is checked by hashing the composed
+    page whole, as before."""
+    from .ticker_page_split import PageSplitError, compose_page, jsonb_composed_sha256, page_snapshot_id
 
     try:
         composed = compose_page(slow.payload, fast_row["payload"])
     except PageSplitError:
         raise _PartsUnavailable("COMPOSE_FAILED") from None
-    digest = canonical_sha256(composed)
+    try:
+        digest = jsonb_composed_sha256(slow.payload, fast_row["payload"], slow.texts)
+    except (TypeError, ValueError, PageSplitError):
+        digest = None
+    if digest != header.get("page_payload_sha256"):
+        digest = canonical_sha256(composed)  # the canonical digest decides
     if (digest != header.get("page_payload_sha256")
             or str(page_snapshot_id(cohort_id, symbol, fast_row["source_manifest_sha256"], digest)) != str(page_id)):
         raise _PartsUnavailable("COMPOSE_MISMATCH")
@@ -1358,6 +1390,21 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
     def _load_lock(self, key):
         with self._cache_guard:
             return self._snapshot_load_locks.setdefault(key, Lock())
+
+    SUMMARY_MEMBER_LOCKS = 16
+
+    def _summary_member_lock(self, key):
+        """r204: the lock of one summary's member part (`workspace_publication`, page split switch DUAL / ON)."""
+        with self._cache_guard:
+            locks = getattr(self, "_summary_member_locks", None)
+            if locks is None:
+                locks = self._summary_member_locks = {}
+            lock = locks.get(key)
+            if lock is None:
+                while len(locks) >= self.SUMMARY_MEMBER_LOCKS:
+                    locks.pop(next(iter(locks)))
+                lock = locks[key] = Lock()
+            return lock
 
     def _chart(self, payload, interval):
         """One interval's chart points, composed from `rt.bar_current` as of the release lineage head and
@@ -1918,26 +1965,27 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 continue
             fast_rows[page_id] = (ticker, row)
         wanted = {}
-        for page_id, (ticker, _row) in fast_rows.items():
+        for page_id, (ticker, fast_row) in fast_rows.items():
             key = (str(cohort_id), ticker, str(headers[page_id]["slow_snapshot_id"]))
             if self._slow_cache.get(key) is None:
-                wanted[key[2]] = (ticker, headers[page_id])
+                wanted[key[2]] = (ticker, headers[page_id], fast_row["payload"])
         if wanted:
             cursor.execute(_SLOW_PART_SQL, (sorted(wanted), str(cohort_id), TICKER_PAGE_SLOW_VERSION, cutoff))
             for row in cursor.fetchall():
-                ticker, header = wanted.get(str(row["snapshot_id"]), (None, None))
+                ticker, header, fast_payload = wanted.get(str(row["snapshot_id"]), (None, None, None))
                 if ticker is None:
                     continue
                 try:
                     slow = _verified_slow_part(row, str(row["snapshot_id"]), cohort_id=cohort_id, symbol=ticker,
-                                               header=header)
+                                               header=header, fast_payload=fast_payload)
                 except _PartsUnavailable:
                     continue
                 self._slow_cache.put((str(cohort_id), ticker, slow.snapshot_id), slow)
         composed = {}
         for page_id, (ticker, row) in fast_rows.items():
             try:
-                slow = self._slow_part(cursor, headers[page_id], cohort_id=cohort_id, symbol=ticker, cutoff=cutoff)
+                slow = self._slow_part(cursor, headers[page_id], cohort_id=cohort_id, symbol=ticker, cutoff=cutoff,
+                                       fast_payload=row["payload"])
                 payload, _digest = _composed_payload(row, slow, headers[page_id], page_id, cohort_id=cohort_id,
                                                      symbol=ticker)
             except _PartsUnavailable as error:
@@ -2155,37 +2203,43 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 # so it is kept per summary snapshot and digest. `_summary_snapshot` above still checks the summary's
                 # identity, references and corporate actions on every read.
                 member_key = (str(cohort_id), str(row["snapshot_id"]), row["payload_sha256"], running_close)
-                kept = (self._summary_member_cache.get(member_key)
-                        if getattr(self, "_read_cache_v2", False) else None)
-                if kept is not None:
-                    setup_evidence_refs, price_market_time = deepcopy(kept[0]), kept[1]
-                else:
-                    cursor.execute(
-                        "SELECT snapshot.snapshot_key AS ticker, snapshot.payload->'multi' AS multi, "
-                        "COALESCE(snapshot.payload->'evidence_index', snapshot.payload->'evidence') AS evidence, "
-                        + ("snapshot.payload->'quote' AS quote, " if running_close else "") +
-                        "snapshot.source_manifest->'reference' AS reference "
-                        "FROM " + SNAPSHOT_RELATION + " "
-                        "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_id=ANY(%s::uuid[])",
-                        (str(cohort_id), TICKER_WORKSPACE_VERSION, [item["snapshot_id"] for item in workspaces]),
-                    )
-                    members = cursor.fetchall()
-                    if len(members) != len(workspaces):
-                        # r203: members published by their parts are composed (their slow parts cached).
-                        members = list(members) + self._split_summary_members(
-                            cursor, cohort_id, workspaces, members, cutoff, running_close)
-                        order = {item["ticker"]: index for index, item in enumerate(workspaces)}
-                        members.sort(key=lambda item: order.get(item["ticker"], len(order)))  # the summary's order
-                    if len(members) != len(workspaces):
-                        raise ValueError("Ticker summary member evidence is missing")
-                    setup_evidence_refs = {item["ticker"]: _release_setup_refs(
-                        cursor, item, cohort_id=cohort_id, security_id=item["reference"]["security_id"], cutoff=cutoff,
-                        frames=("1d",),
-                    )["1d"] for item in members}
-                    if running_close:
-                        price_market_time = _running_close_market_time(payload, members)
-                    if getattr(self, "_read_cache_v2", False):
-                        self._summary_member_cache.put(member_key, (deepcopy(setup_evidence_refs), price_market_time))
+                # r204: with the page split switch DUAL / ON, one reader at a time composes a new summary's member part
+                # (147 pages); readers that arrive meanwhile (All Tickers, Market Board, Stocks Research, ...) wait for
+                # it and take it from the member cache. OFF: no lock, as before.
+                single_flight = (getattr(self, "_read_cache_v2", False)
+                                 and getattr(self, "_page_split_mode", "OFF") != "OFF")
+                with (self._summary_member_lock(member_key) if single_flight else nullcontext()):
+                    kept = (self._summary_member_cache.get(member_key)
+                            if getattr(self, "_read_cache_v2", False) else None)
+                    if kept is not None:
+                        setup_evidence_refs, price_market_time = deepcopy(kept[0]), kept[1]
+                    else:
+                        cursor.execute(
+                            "SELECT snapshot.snapshot_key AS ticker, snapshot.payload->'multi' AS multi, "
+                            "COALESCE(snapshot.payload->'evidence_index', snapshot.payload->'evidence') AS evidence, "
+                            + ("snapshot.payload->'quote' AS quote, " if running_close else "") +
+                            "snapshot.source_manifest->'reference' AS reference "
+                            "FROM " + SNAPSHOT_RELATION + " "
+                            "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_id=ANY(%s::uuid[])",
+                            (str(cohort_id), TICKER_WORKSPACE_VERSION, [item["snapshot_id"] for item in workspaces]),
+                        )
+                        members = cursor.fetchall()
+                        if len(members) != len(workspaces):
+                            # r203: members published by their parts are composed (their slow parts cached).
+                            members = list(members) + self._split_summary_members(
+                                cursor, cohort_id, workspaces, members, cutoff, running_close)
+                            order = {item["ticker"]: index for index, item in enumerate(workspaces)}
+                            members.sort(key=lambda item: order.get(item["ticker"], len(order)))  # the summary's order
+                        if len(members) != len(workspaces):
+                            raise ValueError("Ticker summary member evidence is missing")
+                        setup_evidence_refs = {item["ticker"]: _release_setup_refs(
+                            cursor, item, cohort_id=cohort_id, security_id=item["reference"]["security_id"], cutoff=cutoff,
+                            frames=("1d",),
+                        )["1d"] for item in members}
+                        if running_close:
+                            price_market_time = _running_close_market_time(payload, members)
+                        if getattr(self, "_read_cache_v2", False):
+                            self._summary_member_cache.put(member_key, (deepcopy(setup_evidence_refs), price_market_time))
         read_state = row.get("_retained_read_state")
         availability_interval = (
             "1d"
@@ -2643,7 +2697,7 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             raise ValueError("Ticker payload does not match its selected snapshot")
         return row
 
-    def _slow_part(self, cursor, header, *, cohort_id, symbol, cutoff):
+    def _slow_part(self, cursor, header, *, cohort_id, symbol, cutoff, fast_payload=None):
         """The verified slow part a fast header names, from `_slow_cache` or read (one statement)."""
         from .ticker_page_split import TICKER_PAGE_SLOW_VERSION
 
@@ -2652,7 +2706,8 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
         slow = self._slow_cache.get(key)
         if slow is None:
             cursor.execute(_SLOW_PART_SQL, ([slow_id], str(cohort_id), TICKER_PAGE_SLOW_VERSION, cutoff))
-            slow = _verified_slow_part(cursor.fetchone(), slow_id, cohort_id=cohort_id, symbol=symbol, header=header)
+            slow = _verified_slow_part(cursor.fetchone(), slow_id, cohort_id=cohort_id, symbol=symbol, header=header,
+                                       fast_payload=fast_payload)
             self._slow_cache.put(key, slow)
         elif (slow.payload_sha256, slow.manifest_sha256) != (header.get("slow_payload_sha256"),
                                                             header.get("slow_manifest_sha256")):
@@ -2670,7 +2725,8 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                                                  fast_snapshot_id(snapshot_id)))
         fast = cursor.fetchone()
         header = _split_header(fast, snapshot_id, symbol=symbol)
-        slow = self._slow_part(cursor, header, cohort_id=cohort_id, symbol=symbol, cutoff=cutoff)
+        slow = self._slow_part(cursor, header, cohort_id=cohort_id, symbol=symbol, cutoff=cutoff,
+                               fast_payload=fast["payload"])
         payload, digest = _composed_payload(fast, slow, header, snapshot_id, cohort_id=cohort_id, symbol=symbol)
         row = dict(fast, snapshot_id=str(snapshot_id), snapshot_type=TICKER_WORKSPACE_VERSION, payload=payload,
                    payload_sha256=digest)
@@ -2770,7 +2826,9 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             )
             if (
                 canonical_sha256(manifest) != row["source_manifest_sha256"]
-                or canonical_sha256(payload) != row["payload_sha256"]
+                # r204: a composed page's digest was just computed from this same object (`_composed_payload`,
+                # checked against the fast part's header and the page id); a stored page is hashed as before.
+                or (slow is None and canonical_sha256(payload) != row["payload_sha256"])
                 or manifest["version"] != TICKER_WORKSPACE_VERSION or payload["version"] != TICKER_WORKSPACE_VERSION
                 or payload["ticker"] != symbol or manifest["reference"]["ticker"] != symbol
                 or manifest["source_manifest_sha256"]

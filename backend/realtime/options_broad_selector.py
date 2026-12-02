@@ -699,10 +699,13 @@ def select_candidates_v2(
     retained: Mapping[str, int] | None = None,
     retention_windows: int = 6,
     incomplete_underlyings: Collection[str] = (),
+    relative_compare=None,
 ) -> Selection:
     """This window's candidates under the v2 policy. Same contract as `options_broad_scan.select_candidates`:
     `retained` in, the next window's `retained` out; monitored legs, stock-signal contracts, quote-only top-ups and
-    retained candidates are added outside the pools."""
+    retained candidates are added outside the pools. `relative_compare` (G106 RB8 RECORD, W11; None = OFF: nothing
+    is collected and the measurement has no new key): called once with every (change, trailing) the route could
+    evaluate, its result goes to `measurement["relative_baseline_compare"]`; it never changes a candidate."""
     bound_quote, bound_trade = frozenset(bound_quote), frozenset(bound_trade)
     bound = bound_quote | bound_trade
     monitored, stock_signal = frozenset(monitored), frozenset(stock_signal)
@@ -720,6 +723,7 @@ def select_candidates_v2(
     relative_counts: dict[str, int] = {}
     items: list = []
     record_only: list = []
+    compared: list | None = None if relative_compare is None else []
     for change in changes:
         states[change.state] = states.get(change.state, 0) + 1
         observation = change.observation
@@ -740,6 +744,10 @@ def select_candidates_v2(
         totals["traded"] += 1
         totals["volume"] += change.volume
         totals["premium"] += change.estimated_premium or Decimal(0)
+        if compared is not None and policy.routes[SOURCE_RELATIVE] != "OFF":
+            trail = trailing.get(ticker)
+            if trail is not None and trail.state == "OK":
+                compared.append((change, trail))
         match = match_routes(change, policy=policy, baseline=baseline, session_date=session_date,
                              trailing=trailing.get(ticker), counts=relative_counts)
         if match is None:
@@ -873,6 +881,13 @@ def select_candidates_v2(
                   "quote_only": len(bound_quote - bound_trade),
                   "quote_only_in_chain": sum(1 for ticker in bound_quote - bound_trade if ticker in by_ticker)},
     }
+    if compared is not None:
+        try:
+            measurement["relative_baseline_compare"] = relative_compare(
+                compared, policy=policy, legacy=baseline, session_date=session_date)
+        except Exception as error:  # noqa: BLE001 - a RECORD comparison never changes the selection
+            measurement["relative_baseline_compare"] = {"mode": "RECORD", "status": "FAILED",
+                                                        "error": f"{type(error).__name__}: {error}"[:160]}
     ordered = sorted(candidates.values(), key=lambda candidate: candidate.priority)
     return Selection(ordered, measurement, next_retained)
 

@@ -48,8 +48,19 @@ O3 (`price_credit_vertical`, `credit_vertical_pairs`, `select_o3_candidates`, th
 | OFF (default, unset, blank) | nothing: no read, no memory, no line, the lanes exactly as before |
 | RECORD | the read, the comparison and one `O1_O3_ACTIVITY_SHADOW_RECORD` line per window; lanes, evidence, identities,
            packages and alerts exactly as OFF |
-| ON | refused: not built |
+| ON | G106 W2 (r204, Dec 2 2026): BUILT FOR O3, REFUSED AT THE WINDOW SERVICE'S START until W2 is accepted. Under ON
+       the O3 producer stores RB5's selection itself (before its pass, `pin_activity_selection`), reads its rows and
+       gives every watched leg without an O1 flow-event source an O1 `ActivitySource` from its activity row
+       (`advanced_options_o3_activity_policy.rest_activity_sources`: newest REST trade, SNAPSHOT day volume, the
+       reference state's dated prior OI); O3's own pass (and refill) then judges with O1 + REST sources at O3's 7-30
+       DTE, and its records are stored as today. The RECORD line runs as under RECORD. O1 stays as today under ON: O1
+       is an observation lane, the shadow measures gained 0 / lost 0 on its events, and its decision on activity
+       needs the activity selection in O1's native input identity (the native loader), which is not built. |
 Anything else stops the window service at start.
+
+G106 W2 RECORD (`REALTIME_V3_O1_O3_REST_ACTIVITY`, `advanced_options_o3_activity_policy`): the assembly hook hands this
+window's rows and bound set to `attach_rest_marks` (which reads X5's pin once, after X5) and the record hook writes its
+`O1_O3_REST_ACTIVITY_RECORD` line first. With that switch OFF both calls return at once.
 """
 from __future__ import annotations
 
@@ -107,25 +118,41 @@ _OCC = re.compile(r"^O:([A-Z][A-Z0-9.]*?)(\d{6})([CP])(\d{8})$")
 class O1O3ActivityShadowMode(str, Enum):
     OFF = "OFF"
     RECORD = "RECORD"
+    ON = "ON"  # G106 W2 (Dec 2): built for O3, refused at the service's start until accepted
+
+
+ON_NOT_ACCEPTED = (
+    f"{SETTING}=ON is built for O3 (G106 W2: the O3 producer judges with O1 + REST activity sources) but refused "
+    "until W2 is accepted: the replay acceptance (O3 candidates with an activity source and a W1 mark, no lost O1 "
+    "selection) and RECORD sessions with REALTIME_V3_O1_O3_REST_ACTIVITY first; use RECORD"
+)
 
 
 def o1_o3_activity_shadow_mode(environ: Mapping[str, str] | None = None) -> O1O3ActivityShadowMode:
-    """`REALTIME_V3_O1_O3_ACTIVITY_SHADOW`; unset or blank is OFF. ON is refused (not built); anything else raises."""
+    """`REALTIME_V3_O1_O3_ACTIVITY_SHADOW`; unset or blank is OFF; OFF, RECORD or ON (ON is refused by the start
+    check, `prepare_o1_o3_activity_shadow`); anything else raises."""
     raw = (os.environ if environ is None else environ).get(SETTING)
     value = (raw or "").strip().upper() or O1O3ActivityShadowMode.OFF.value
-    if value == "ON":
-        raise ValueError(f"{SETTING} must be OFF or RECORD, not {raw!r} (ON is refused: the O1 / O3 activity input "
-                         "is not built, only its RECORD shadow)")
     try:
         return O1O3ActivityShadowMode(value)
     except ValueError:
-        raise ValueError(f"{SETTING} must be OFF or RECORD, not {raw!r}") from None
+        raise ValueError(f"{SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+
+
+def o1_o3_activity_shadow_on(environ: Mapping[str, str] | None = None) -> bool:
+    """The O3 producer's read of ON. Never raises (an invalid value was refused at start)."""
+    try:
+        return o1_o3_activity_shadow_mode(environ) is O1O3ActivityShadowMode.ON
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def prepare_o1_o3_activity_shadow(environ: Mapping[str, str] | None = None) -> O1O3ActivityShadowMode:
-    """The window service's start check: raises on an invalid value (the service stops), RECORD loads the rule's
-    modules here, not in the first window."""
+    """The window service's start check: raises on an invalid value and on ON (built, not accepted: the service
+    stops), RECORD loads the rule's modules here, not in the first window."""
     mode = o1_o3_activity_shadow_mode(environ)
+    if mode is O1O3ActivityShadowMode.ON:
+        raise ValueError(ON_NOT_ACCEPTED)
     if mode is O1O3ActivityShadowMode.RECORD:
         try:
             from options import dual_origin  # noqa: F401
@@ -598,6 +625,13 @@ def attach_o1_o3_activity_shadow(cursor, plan, o1, *, environ: Mapping[str, str]
             except Exception as error:  # noqa: BLE001 - one lane's failure is its reason on the line
                 document[lane] = {"status": f"FAILED:{type(error).__name__}", "error": str(error)[:200]}
         _STATE["document"] = document
+        # --- G106 W2 (Dec 2): REALTIME_V3_O1_O3_REST_ACTIVITY (OFF = returns at once). RECORD: this window's rows and
+        # bound set for the O1_O3_REST_ACTIVITY_RECORD line, and (after X5, once) the pinned REST cutoff marks.
+        from .advanced_options_o3_activity_policy import attach_rest_marks
+
+        attach_rest_marks(cursor, plan, rows=rows, bound=bound, marked=marked, inputs=inputs,
+                          manifest=read.manifest if read.usable else None, environ=environ)
+        # --- end G106 W2
     except Exception as error:  # noqa: BLE001 - the shadow never fails an assembly
         if cutoff_text is not None and (_STATE["key"] is None or _STATE["key"][1] != cutoff_text):
             _STATE.update(key=(None, cutoff_text), read=None, reads=0, assemblies=0)
@@ -608,6 +642,14 @@ def record_o1_o3_activity_shadow(*, cutoff: datetime, window_id: str | None = No
                                  environ: Mapping[str, str] | None = None, emit: Callable = _emit) -> dict | None:
     """After the window's run: OFF -> None at once. RECORD -> one O1_O3_ACTIVITY_SHADOW_RECORD line for this cutoff
     (status NO_ASSEMBLY when nothing was kept), then the window's state is cleared. Never raises."""
+    # --- G106 W2 (Dec 2): REALTIME_V3_O1_O3_REST_ACTIVITY (OFF = returns at once). RECORD: its line first. ---
+    try:
+        from .advanced_options_o3_activity_policy import record_o3_activity_policy
+
+        record_o3_activity_policy(cutoff=cutoff, window_id=window_id, environ=environ)
+    except Exception:  # noqa: BLE001
+        pass
+    # --- end G106 W2
     if _off(environ):
         return None
     try:
@@ -619,7 +661,7 @@ def record_o1_o3_activity_shadow(*, cutoff: datetime, window_id: str | None = No
         if _O3_NOTE["key"] is not None and _O3_NOTE["key"][1] == cutoff.isoformat():
             _O3_NOTE.update(key=None, inputs=None)
         document = dict(document or {"status": "NO_ASSEMBLY"})
-        document.update(contract=VERSION, mode=O1O3ActivityShadowMode.RECORD.value, applied=False,
+        document.update(contract=VERSION, mode=o1_o3_activity_shadow_mode(environ).value, applied=False,
                         policy_sha256=POLICY_SHA256, cutoff=cutoff.isoformat(), window_id=window_id, reads=reads,
                         assemblies=assemblies)
         emit(RECORD_EVENT, document)
@@ -635,6 +677,7 @@ def record_o1_o3_activity_shadow(*, cutoff: datetime, window_id: str | None = No
 __all__ = [
     "NOT_BOUND", "NO_FLOW_EVENT", "O1O3ActivityShadowMode", "POLICY", "POLICY_SHA256", "RECORD_EVENT", "SETTING",
     "SETTING_EVENT", "attach_o1_o3_activity_shadow", "log_o1_o3_activity_shadow_setting",
-    "note_o3_activity_shadow_inputs", "o1_merged_source", "o1_o3_activity_shadow_mode", "o1_participation",
+    "note_o3_activity_shadow_inputs", "o1_merged_source", "o1_o3_activity_shadow_mode", "o1_o3_activity_shadow_on",
+    "o1_participation",
     "o1_row_rule", "o3_merged_quote", "prepare_o1_o3_activity_shadow", "record_o1_o3_activity_shadow",
 ]

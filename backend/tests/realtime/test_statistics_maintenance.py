@@ -43,7 +43,9 @@ def refresh(rows, checked_at):
 
 
 def test_the_watch_list_follows_the_month():
-    assert watched_tables(OPEN) == ("bar_catalog", "bar_head", "bar_revisions_p20261101")
+    # r204 D: the Options breadth tables joined the fixed list (their session-day partitions: test_statistics_maintenance_dec2).
+    assert watched_tables(OPEN) == ("bar_catalog", "bar_head", "option_breadth_current", "option_breadth_daily",
+                                    "bar_revisions_p20261101")
     assert watched_tables(datetime(2026, 12, 1, 0, 5, tzinfo=UTC))[-1] == "bar_revisions_p20261201"
 
 

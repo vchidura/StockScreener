@@ -26,6 +26,8 @@ Anything else raises (a window fails before any write, the API refuses to start)
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import time
@@ -248,6 +250,128 @@ def jsonb_order(value):
     if isinstance(value, list):
         return [jsonb_order(item) for item in value]
     return value
+
+
+# ---- r204 (Dec 2): digests of parts read back from jsonb, without re-serializing the slow part ---------------------
+#
+# A reader proves every page it composes: the slow part's digest once, then the composed page's digest - each a
+# `canonical_sha256` of ~116-119 KB (~2.2 ms each; 147 pages per new summary, measured on the Dec 1 copy). Bodies read
+# back from jsonb are plain JSON trees (dict with str keys, list, str, int, float, bool, None), for which
+# `canonical_json` is exactly `json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=True)` (the
+# `_canonical_value` walk changes nothing). So the canonical text of a dict is "{" + its sorted "key":text pairs + "}"
+# and of a list "[" + the texts + "]", and the text of a slow subtree that no fast leaf touches is the same in every
+# page composed from that slow part. `jsonb_slow_sha256` / `jsonb_composed_sha256` assemble the texts and keep each
+# untouched slow subtree's text in `texts` (one dict per slow part: subtree texts keyed by the subtree's id, and each
+# descended dict's untouched `"key":text` pairs keyed ("pairs", id); the reader keeps the slow body and its `texts`
+# together, never changes the body and never hands it out uncopied), so after the first page of a slow part only the
+# fast leaves are serialized. The digests are byte-for-byte those of `canonical_sha256` for plain JSON (tests: the
+# fixture pages and generated trees; replay on the real Dec 1 parts). Only for bodies decoded from jsonb: the reader
+# compares the result with the stored digest and, on any difference (or a TypeError for a value json.dumps refuses),
+# hashes the body with `canonical_sha256` before it decides - so this path can only make a check faster, never pass a
+# body the canonical digest would refuse.
+
+_ABSENT = object()
+
+
+def _plain_json(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+# What json.dumps(..., ensure_ascii=True) writes for a scalar, without a json.dumps call per leaf (its C string encoder;
+# int and float as the encoder writes them).
+_encode_string = json.encoder.encode_basestring_ascii
+_INFINITY = float("inf")
+
+
+def _value_text(value) -> str:
+    kind = type(value)
+    if kind is str:
+        return _encode_string(value)
+    if kind is bool:
+        return "true" if value else "false"
+    if kind is int:
+        return int.__repr__(value)
+    if kind is float:
+        if value != value:
+            return "NaN"
+        if value == _INFINITY:
+            return "Infinity"
+        if value == -_INFINITY:
+            return "-Infinity"
+        return float.__repr__(value)
+    if value is None:
+        return "null"
+    if kind is dict or kind is list:
+        return _plain_json(value)
+    raise TypeError(f"not a jsonb body: {kind.__name__}")
+
+
+def _subtree_text(node, texts) -> str:
+    kind = type(node)
+    if kind is dict or kind is list:
+        key = id(node)
+        text = texts.get(key)
+        if text is None:
+            text = texts[key] = _plain_json(node)
+        return text
+    return _value_text(node)
+
+
+def _assembled_text(slow, overlay, texts, merge) -> str:
+    """The canonical text of `merge_overlay(slow, overlay)` (merge) or of `slow` alone (not merge, descending along the
+    overlay's paths so the untouched subtrees' texts are shared with the composed pages)."""
+    if overlay is _ABSENT:
+        return _subtree_text(slow, texts)
+    if type(slow) is dict and type(overlay) is dict:
+        # `"key":text` of this slow dict's children no fast leaf touches, kept like the subtree texts
+        pairs = texts.get(("pairs", id(slow)))
+        if pairs is None:
+            pairs = texts[("pairs", id(slow))] = {}
+        parts = []
+        for key in (sorted(slow.keys() | overlay.keys()) if merge else sorted(slow)):
+            if type(key) is not str:
+                raise TypeError("not a jsonb body: a key is not a string")
+            if key in overlay:
+                if key in slow:
+                    parts.append(_encode_string(key) + ":" + _assembled_text(slow[key], overlay[key], texts, merge))
+                else:
+                    parts.append(_encode_string(key) + ":" + _value_text(overlay[key]))
+                continue
+            pair = pairs.get(key)
+            if pair is None:  # the pair keeps the child's text (not kept a second time by the child's id)
+                pair = pairs[key] = _encode_string(key) + ":" + _value_text(slow[key])
+            parts.append(pair)
+        return "{" + ",".join(parts) + "}"
+    if type(slow) is list and type(overlay) is list and len(overlay) <= len(slow):
+        return "[" + ",".join(
+            _assembled_text(item, overlay[index] if index < len(overlay) and overlay[index] != {} else _ABSENT, texts,
+                            merge)
+            for index, item in enumerate(slow)) + "]"
+    if not merge:
+        return _subtree_text(slow, texts)
+    raise PageSplitError("fast overlay collides with a slow leaf")
+
+
+def _overlay_of(fast_payload):
+    if type(fast_payload) is not dict:
+        raise PageSplitError("page parts must be objects")
+    return {key: value for key, value in fast_payload.items() if key != SPLIT_HEADER_KEY}
+
+
+def jsonb_slow_sha256(slow_payload, fast_payload, texts) -> str:
+    """`canonical_sha256(slow_payload)` for a slow body read back from jsonb, filling `texts` (see above)."""
+    if type(slow_payload) is not dict:
+        raise PageSplitError("page parts must be objects")
+    text = _assembled_text(slow_payload, _overlay_of(fast_payload), texts, False)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def jsonb_composed_sha256(slow_payload, fast_payload, texts) -> str:
+    """`canonical_sha256(compose_page(slow_payload, fast_payload))` for parts read back from jsonb, reusing `texts`."""
+    if type(slow_payload) is not dict:
+        raise PageSplitError("page parts must be objects")
+    text = _assembled_text(slow_payload, _overlay_of(fast_payload), texts, True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 # ---- the parts of one page -----------------------------------------------------------------------------------------

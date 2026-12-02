@@ -1,0 +1,33 @@
+{
+  "version": "o3-activity-policy-v1",
+  "description": "G106 W2 (RB5b next step) and W5 (O3 policy review), r204, Dec 2 2026. Measurements for the O1 / O3 lanes on the REST activity rows (RB4, rt.option_contract_activity) and the W1 REST cutoff marks, RECORD only. Seeds, not calibrated thresholds.",
+  "applied": false,
+  "rest_source": {
+    "rule": "an O3 leg (a watched contract) with no O1 flow-event source at the cutoff takes an O1 ActivitySource built from its activity row: market time = the row's newest eligible REST trade (at or before the cutoff, at most maximum_trade_age_seconds old), day volume = the chain snapshot's (state SNAPSHOT only), open interest = the window's reference-state open interest with its settlement session (the dated prior OI O1's events carry); the activity row's own open interest is never used",
+    "precedence": "O1_EVENT_SOURCE_FIRST",
+    "maximum_trade_age_seconds": 1800,
+    "selection": "RB5's stored selection of the window (rt.option_activity_selections, consumer OS_ACTIVITY_INPUT); when the producer runs before RB5 has pinned it, the same rule unpinned (batches committed at or before the cutoff - 5 s, newest fetch within 15 minutes), labelled PRODUCER_UNPINNED and compared with the stored selection on the window's line"
+  },
+  "o1_rest_mark": {
+    "rule": "an activity row outside the bound set that passes O1's participation rule (RB5b's row rule: OI > 0, day volume / OI >= 3, a trade in the last 30 minutes, the liquidity floor) is counted gained when the window's pinned X5 quote gives it a W1 REST cutoff mark (options_rest_cutoff_mark_v1.json)"
+  },
+  "o3_rest_mark": {
+    "rule": "an O3 pair with a leg outside the bound set (RB5b's broad pairs, leg gate passed) is counted gained when every such leg has a W1 REST cutoff mark and the pair prices (price_credit_vertical) with the REST bid / ask and the activity row's day volume and open interest"
+  },
+  "variants": [
+    {"name": "POLICY_O1_REST", "minimum_dte": 7, "maximum_dte": 30, "sources": "O1_REST", "switch": "REST"},
+    {"name": "D1_6_O1", "minimum_dte": 1, "maximum_dte": 6, "sources": "O1", "switch": "REVIEW"},
+    {"name": "D1_6_O1_REST", "minimum_dte": 1, "maximum_dte": 6, "sources": "O1_REST", "switch": "REVIEW"},
+    {"name": "D0_O1", "minimum_dte": 0, "maximum_dte": 0, "sources": "O1", "switch": "REVIEW"},
+    {"name": "D0_O1_REST", "minimum_dte": 0, "maximum_dte": 0, "sources": "O1_REST", "switch": "REVIEW"},
+    {"name": "D31_45_O1", "minimum_dte": 31, "maximum_dte": 45, "sources": "O1", "switch": "REVIEW"},
+    {"name": "D31_45_O1_REST", "minimum_dte": 31, "maximum_dte": 45, "sources": "O1_REST", "switch": "REVIEW"}
+  ],
+  "variant_rule": "each variant is the DQ5 geometry walk (o3_geometry_v1: every further-OTM watched wing within 2 % of spot, a dated activity source on a leg, today's pricing and leg floors, executable credit, direction, invalidation, shorts outside it, today's order) on the watched contracts of its DTE band, walked through every O3 producer check until 2 pass per underlying. Outside O3's 7-30 entry DTE, a pair whose only failure is O3's own DTE check ('O3 entry DTE is outside policy') counts as would-select for that band; every other check still decides",
+  "keep_per_underlying": 2,
+  "budget_ms": 3000,
+  "budget_scope": "CUMULATIVE_SCREENS_AND_EVALUATIONS_OF_ALL_VARIANTS_PER_WINDOW",
+  "listed": 12,
+  "dte_histogram": [[0, 0], [1, 6], [7, 30], [31, 45], [46, 3650]],
+  "execution_permission": false
+}

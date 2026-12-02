@@ -35,6 +35,21 @@ the provider's delta (RB1). Numbers in `options/policies/options_signal_route_v1
 Any other value stops the scheduler at start (the broad scan it runs inside always runs since switch batch 2); so does
 a policy file whose content is not the pinned one. Never fails a capture, a window or a cycle: a failed read or
 computation requests nothing and says why on the line.
+
+G106 W3 (Dec 2 2026): the route aligned with r200. Since Nov 30 the window keeps only the OS1 signals whose bar is a
+setup of `os_setup_quality_v1` (plus the window's one-bar held-gap OS1 signals) and drops every OS2 signal
+(`advanced_options_os_setup_quality.apply_setup_rule`); the route above still routed every OS1 / OS2 signal, and on
+Dec 1 the window cap cut 2,907 of 5,031 chosen contracts (37 %) for signals the window never keeps.
+`REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT`, read by the Options scheduler at start (only while the route runs):
+| OFF (default, unset, blank) | the route as above, byte for byte |
+| RECORD | the route as above, and the KEPT route beside it on the same line (`kept_route`): the window's own setup rule
+           on the session's 5m closes (one more read, the window's, under its own 2 s timeout), OS2 dropped, the kept
+           OS1 signals and held gaps routed, what the cap cuts and which contracts would be requested |
+| ON | the kept route IS the route: its signals, expressions and requested contracts (so the trade pass fetches only
+       kept-signal contracts when the route is ON; with the route at RECORD it stays a line) |
+Any other value stops the scheduler at start. A failed setup read leaves the kept route without signals (ON: nothing
+requested) and says why. The window role sends the same kept-signal contracts to X5 (G106 W1,
+`options_rest_cutoff_mark`, source SIGNAL_ROUTE), from its own chain rows.
 """
 from __future__ import annotations
 
@@ -55,6 +70,9 @@ from .fault_journal import emit_fault
 
 UTC = timezone.utc
 SIGNAL_ROUTE_SETTING = "REALTIME_V3_OPTIONS_SIGNAL_ROUTE"
+SIGNAL_ROUTE_KEPT_SETTING = "REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT"
+KEPT_VERSION = "options-signal-route-kept-v1"
+KEPT_LISTED = 40
 SIGNAL_ROUTE_SETTING_EVENT = "OPTIONS_SIGNAL_ROUTE_SETTING"
 SIGNAL_ROUTE_RECORD_EVENT = "OPTIONS_SIGNAL_ROUTE_RECORD"
 SIGNAL_ROUTE_FAILED_EVENT = "OPTIONS_SIGNAL_ROUTE_RECORD_FAILED"
@@ -104,6 +122,17 @@ def parse_signal_route_mode(raw: object) -> SignalRouteMode:
         return SignalRouteMode(value)
     except ValueError:
         raise ValueError(f"{SIGNAL_ROUTE_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+
+
+def signal_route_kept_mode(environ: Mapping[str, str] | None = None) -> SignalRouteMode:
+    """`REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT` (G106 W3); unset or blank is OFF; anything but OFF, RECORD or ON
+    raises."""
+    raw = (os.environ if environ is None else environ).get(SIGNAL_ROUTE_KEPT_SETTING)
+    value = (raw or "").strip().upper() or SignalRouteMode.OFF.value
+    try:
+        return SignalRouteMode(value)
+    except ValueError:
+        raise ValueError(f"{SIGNAL_ROUTE_KEPT_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
 
 
 def signal_route_mode(environ: Mapping[str, str] | None = None) -> SignalRouteMode:
@@ -225,6 +254,7 @@ def prepare_signal_route(environ: Mapping[str, str] | None = None) -> SignalRout
     mode = signal_route_mode(environ)
     if mode is not SignalRouteMode.OFF:
         signal_route_policy()
+        signal_route_kept_mode(environ)  # G106 W3: an invalid value stops the scheduler here
     return mode
 
 
@@ -489,6 +519,51 @@ def plan_window(signals: Sequence[RouteSignal], observations: Sequence, *, sessi
                       tuple(streamed), capability)
 
 
+# ---- the kept route (G106 W3, pure) -------------------------------------------------------------------------------------
+
+@dataclass(slots=True)
+class KeptRoute:
+    """The route of the signals the window keeps: OS1 at a setup of os_setup_quality_v1, the held gaps, no OS2."""
+    detected: dict
+    dropped: dict
+    held_gaps: int
+    signals: list[RouteSignal]
+    plan: WindowPlan | None
+    status: str = STATUS_OK
+    reason: str | None = None
+
+
+def _route_signal(signal, first_window: bool) -> RouteSignal:
+    from .advanced_options_os_participation import signal_levels
+
+    return RouteSignal(signal.detector_id, signal.underlyer, int(signal.direction), str(signal.signal_id),
+                       signal.market_time, signal.valid_until, bool(first_window), signal.trigger_price, signal.stop,
+                       signal.target, signal.prior_close, signal.threshold, signal_levels(signal))
+
+
+def kept_signals(signals: Sequence[RouteSignal], names: Mapping[str, Mapping], *, setup_plan=None,
+                 ) -> tuple[list[RouteSignal], dict, int]:
+    """The window's rule on the route's signals: OS2 dropped, OS1 kept when its bar is a setup, plus the held-gap
+    one-bar OS1 signals (built by the window's own `held_gap_signals` when `setup_plan` is given).
+    Returns (kept, dropped counts, held gaps)."""
+    from .advanced_options_os_setup_quality import held_gap_signals, keep_setup_signals
+
+    os1 = [(signal, signal.first_window) for signal in signals if signal.detector == "OS1"]
+    kept = [signal for signal, _first in keep_setup_signals({"OS1": os1}, names)["OS1"]]
+    held = []
+    if setup_plan is not None:
+        try:
+            held = [_route_signal(signal, first) for signal, first in held_gap_signals(setup_plan, names)]
+        except Exception:  # noqa: BLE001 - no held gaps this window, as the window when its build fails
+            held = []
+    ids = {signal.signal_id for signal in kept}
+    out = [signal for signal in held if signal.signal_id not in ids] + kept
+    out.sort(key=lambda item: (item.underlyer, item.detector, item.market_time, item.signal_id))
+    dropped = {"OS2": sum(1 for signal in signals if signal.detector == "OS2"),
+               "OS1_NOT_A_SETUP": len(os1) - len(kept)}
+    return out, dropped, len(out) - len(kept)
+
+
 # ---- the read ---------------------------------------------------------------------------------------------------------
 
 @dataclass(slots=True)
@@ -513,12 +588,42 @@ class SignalBars:
     daily_seconds: float
     intraday_bars: int
     intraday_gaps: tuple[str, ...]
+    # G106 W3 (REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT RECORD / ON only): the window's setup-rule names
+    # ({ticker: band and session closes}), the names without them, and a failed read's reason. None when OFF.
+    setup_names: Mapping | None = None
+    setup_missing: Mapping | None = None
+    setup_error: str | None = None
+
+
+def _setup_plan(*, equity_cutoff: datetime, decision_at: datetime, security_ids: Mapping, underlyings: Sequence[str]):
+    """The few plan fields the window's setup rule reads (`advanced_options_os_setup_quality`)."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        cutoff=decision_at, equity_input_receipt=SimpleNamespace(cutoff=equity_cutoff),
+        enrollment=SimpleNamespace(equity_plan=SimpleNamespace(security_ids=dict(security_ids))),
+        control_plane=SimpleNamespace(session_date=equity_cutoff.date(),
+                                      universe=SimpleNamespace(option_underlyings=tuple(underlyings))))
+
+
+def read_setup_names_cursor(cursor, *, equity_cutoff: datetime, known_by: datetime, security_ids: Mapping,
+                            underlyings: Sequence[str], daily: Mapping) -> tuple[dict, dict]:
+    """G106 W3: the window's setup-rule inputs (`_session_names`: the band from the 15 prior daily bars and the
+    session's final live 5m closes known by `known_by`), the window's own read and code."""
+    from .advanced_options_os_setup_quality import _session_names
+
+    plan = _setup_plan(equity_cutoff=equity_cutoff, decision_at=equity_cutoff, security_ids=security_ids,
+                       underlyings=underlyings)
+    usable = [{"known_by": known_by, "by_ticker": {ticker: daily.get(ticker, ()) for ticker in underlyings}}]
+    return _session_names(cursor, plan, usable)
 
 
 def read_signal_bars_cursor(cursor, *, equity_cutoff: datetime, context: Mapping, policy: SignalRoutePolicy,
-                            cache: DailyCache, clock: Callable[[], float] = time.monotonic) -> SignalBars:
+                            cache: DailyCache, clock: Callable[[], float] = time.monotonic,
+                            setup: bool = False) -> SignalBars:
     """The window role's OS inputs for the scheduler (dict cursor, read-only transaction, own statement timeout):
-    the receipt's known-by time, the 15 prior daily bars (cached per session), the session's last 5m bars."""
+    the receipt's known-by time, the 15 prior daily bars (cached per session), the session's last 5m bars. `setup`
+    (G106 W3, the kept route only): also the window's setup-rule names."""
     from options.calendar import OptionExchangeCalendar
 
     from .advanced_options_native_loader import _equity_bar
@@ -594,18 +699,28 @@ def read_signal_bars_cursor(cursor, *, equity_cutoff: datetime, context: Mapping
     bars = {ticker: (*daily[ticker], *intraday.get(ticker, ())) for ticker in underlyings if ticker in daily}
     gaps = tuple(sorted(ticker for ticker in underlyings
                         if not any(item[0].bar_end == equity_cutoff for item in intraday.get(ticker, ()))))
+    setup_fields = {}
+    if setup:
+        try:
+            names, setup_missing = read_setup_names_cursor(
+                cursor, equity_cutoff=equity_cutoff, known_by=known_by, security_ids=security_ids,
+                underlyings=underlyings, daily=daily)
+            setup_fields = {"setup_names": names, "setup_missing": dict(sorted(setup_missing.items()))}
+        except Exception as error:  # noqa: BLE001 - the kept route then has no signals and says why
+            setup_fields = {"setup_names": {}, "setup_missing": {},
+                            "setup_error": f"{type(error).__name__}: {error}"[:200]}
     return SignalBars(bars, known_by, dict(sorted(missing.items())), read, cached, daily_seconds,
-                      sum(len(rows) for rows in intraday.values()), gaps)
+                      sum(len(rows) for rows in intraday.values()), gaps, **setup_fields)
 
 
 def read_signal_bars(provider, *, equity_cutoff: datetime, context: Mapping, policy: SignalRoutePolicy,
-                     cache: DailyCache) -> SignalBars:
+                     cache: DailyCache, setup: bool = False) -> SignalBars:
     """One read-only transaction on the scheduler's pool (a failure raises; the caller records it)."""
     from .database_access_v2 import APP_ROLE
 
     with provider.transaction(APP_ROLE, read_only=True, dict_cursor=True) as unit:
         return read_signal_bars_cursor(unit.cursor, equity_cutoff=equity_cutoff, context=context, policy=policy,
-                                       cache=cache)
+                                       cache=cache, **({"setup": True} if setup else {}))
 
 
 # ---- the recorder -----------------------------------------------------------------------------------------------------
@@ -631,6 +746,7 @@ class WindowRoute:
     plan: WindowPlan | None = None
     read_seconds: float | None = None
     compute_seconds: float | None = None
+    kept: KeptRoute | None = None       # G106 W3: REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT RECORD / ON only
 
     @property
     def stock_signal(self) -> frozenset:
@@ -666,8 +782,10 @@ class SignalRouteRecorder:
     def __init__(self, mode: SignalRouteMode | str, *, policy: SignalRoutePolicy | None = None, reader=None,
                  emit: Callable[[str, Mapping[str, object]], None] = _print_line,
                  fault: Callable[..., object] = emit_fault, dte_of: Callable[[date, date], int | None] | None = None,
-                 calendar=None) -> None:
+                 calendar=None, kept: SignalRouteMode | str | None = None) -> None:
         self.mode = parse_signal_route_mode(mode)
+        # G106 W3: REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT (None / OFF = the route as before).
+        self.kept_mode = SignalRouteMode.OFF if kept is None else parse_signal_route_mode(kept)
         self.policy = policy if policy is not None or self.mode is SignalRouteMode.OFF else signal_route_policy()
         self._reader = read_signal_bars if reader is None else reader
         self._emit, self._fault = emit, fault
@@ -682,6 +800,9 @@ class SignalRouteRecorder:
             "mode": self.mode.value, "setting": SIGNAL_ROUTE_SETTING, "version": VERSION,
             "applied": self.mode is SignalRouteMode.ON, "policy": dict(self.policy.document),
             "policy_sha256": self.policy.sha256,
+            **({} if self.kept_mode is SignalRouteMode.OFF else {
+                "kept_mode": self.kept_mode.value, "kept_setting": SIGNAL_ROUTE_KEPT_SETTING,
+                "kept_version": KEPT_VERSION}),
         })
 
     def _session_close(self, session_date: date) -> datetime:
@@ -705,9 +826,10 @@ class SignalRouteRecorder:
             decision_at = context.get("decision_at") or equity_cutoff
             route.decision_at = decision_at
             read_started = time.monotonic()
+            kept_on = self.kept_mode is not SignalRouteMode.OFF
             try:
                 bars = self._reader(provider, equity_cutoff=equity_cutoff, context=context, policy=self.policy,
-                                    cache=self._daily)
+                                    cache=self._daily, **({"setup": True} if kept_on else {}))
             except Exception as error:  # noqa: BLE001 - nothing is requested this window
                 route.status, route.reason = STATUS_READ_FAILED, f"{type(error).__name__}: {error}"[:200]
                 return route
@@ -721,10 +843,32 @@ class SignalRouteRecorder:
             route.plan = plan_window(
                 signals, [change.observation for change in changes], session_date=session_date, policy=self.policy,
                 dte_of=self._dte, bound_quote=bound_quote, bound_trade=bound_trade)
+            if kept_on:  # G106 W3: the route of the signals the window keeps
+                route.kept = self._kept_route(signals, bars, changes=changes, session_date=session_date,
+                                              equity_cutoff=equity_cutoff, decision_at=decision_at, context=context,
+                                              bound_quote=bound_quote, bound_trade=bound_trade)
+                if self.kept_mode is SignalRouteMode.ON:
+                    route.plan = route.kept.plan
             route.compute_seconds = round(time.monotonic() - compute_started, 3)
         except Exception as error:  # noqa: BLE001 - never the window
             route.status, route.reason, route.plan = STATUS_FAILED, f"{type(error).__name__}: {error}"[:200], None
         return route
+
+    def _kept_route(self, signals, bars, *, changes, session_date, equity_cutoff, decision_at, context, bound_quote,
+                    bound_trade) -> KeptRoute:
+        """G106 W3: the kept signals and their plan. A missing setup read leaves no kept signal (said on the line)."""
+        names = getattr(bars, "setup_names", None)
+        detected = {detector: sum(1 for signal in signals if signal.detector == detector) for detector in DETECTORS}
+        error = getattr(bars, "setup_error", None)
+        if names is None or error:
+            return KeptRoute(detected, {"ALL": len(signals)}, 0, [], None, STATUS_READ_FAILED,
+                             error or "NO_SETUP_NAMES")
+        setup_plan = _setup_plan(equity_cutoff=equity_cutoff, decision_at=decision_at,
+                                 security_ids=dict(context["security_ids"]), underlyings=tuple(names))
+        kept, dropped, held = kept_signals(signals, names, setup_plan=setup_plan)
+        plan = plan_window(kept, [change.observation for change in changes], session_date=session_date,
+                           policy=self.policy, dte_of=self._dte, bound_quote=bound_quote, bound_trade=bound_trade)
+        return KeptRoute(detected, dropped, held, kept, plan)
 
     def finish(self, route: WindowRoute, *, selection, window_id: str | None, changes: Sequence = (),
                coverage: Mapping | None = None) -> dict[str, object]:
@@ -834,7 +978,33 @@ class SignalRouteRecorder:
             ] for request in plan.expressions],
             "requested": [] if plan is None else list(plan.requested),
             "compute_seconds": route.compute_seconds,
+            **({} if self.kept_mode is SignalRouteMode.OFF else {"kept_route": self._kept_document(route)}),
             "seconds": round(time.monotonic() - route.started, 3),
+        }
+
+    def _kept_document(self, route: WindowRoute) -> dict:
+        """G106 W3: the kept route's block of the line (RECORD: beside the route; ON: the route above is this one)."""
+        kept = route.kept
+        bars = route.bars
+        document = {"mode": self.kept_mode.value, "version": KEPT_VERSION,
+                    "decides": self.kept_mode is SignalRouteMode.ON,
+                    "setup": None if bars is None else {
+                        "names": None if bars.setup_names is None else len(bars.setup_names),
+                        "missing": dict(bars.setup_missing or {}), "error": bars.setup_error}}
+        if kept is None:
+            return {**document, "status": route.status, "reason": route.reason}
+        plan = kept.plan
+        requested = [] if plan is None else list(plan.requested)
+        return {
+            **document, "status": kept.status, "reason": kept.reason, "detected": kept.detected,
+            "dropped": kept.dropped, "held_gap_signals": kept.held_gaps, "kept": len(kept.signals),
+            "kept_signals": [[signal.underlyer, signal.direction, signal.signal_id, signal.market_time.isoformat(),
+                              signal.first_window] for signal in kept.signals[:KEPT_LISTED]],
+            "expressions": 0 if plan is None else len(plan.expressions),
+            "chosen": 0 if plan is None else sum(len(request.expression.chosen) for request in plan.expressions),
+            "requested": len(requested), "cut_by_window_cap": 0 if plan is None else plan.cut_by_window_cap,
+            "stream_trades": 0 if plan is None else len(plan.stream_trades),
+            "requested_contracts": requested,
         }
 
     def _safe_emit(self, event, document) -> None:
@@ -856,15 +1026,18 @@ def start_signal_route(mode: SignalRouteMode | str | None = None, **kwargs) -> S
     mode = signal_route_mode() if mode is None else parse_signal_route_mode(mode)
     if mode is SignalRouteMode.OFF:
         return None
+    if "kept" not in kwargs:  # G106 W3: the kept route's switch, read with the route's
+        kwargs["kept"] = signal_route_kept_mode()
     route = SignalRouteRecorder(mode, **kwargs)
     route.start()
     return route
 
 
 __all__ = [
-    "ContractPick", "DailyCache", "Expression", "POLICY_PATH", "POLICY_SHA256", "RouteSignal", "SIGNAL_ROUTE_RECORD_EVENT",
-    "SIGNAL_ROUTE_SETTING", "SignalBars", "SignalRouteMode", "SignalRoutePolicy", "SignalRouteRecorder", "TradingDte",
+    "ContractPick", "DailyCache", "Expression", "KeptRoute", "POLICY_PATH", "POLICY_SHA256", "RouteSignal",
+    "SIGNAL_ROUTE_KEPT_SETTING", "SIGNAL_ROUTE_RECORD_EVENT", "SIGNAL_ROUTE_SETTING", "SignalBars", "SignalRouteMode", "SignalRoutePolicy", "SignalRouteRecorder", "TradingDte",
     "WindowPlan", "WindowRoute", "check_contract", "choose_expression", "load_policy", "parse_signal_route_mode",
-    "plan_window", "prepare_signal_route", "read_signal_bars", "read_signal_bars_cursor", "route_signals",
-    "signal_route_mode", "signal_route_policy", "start_signal_route",
+    "kept_signals", "plan_window", "prepare_signal_route", "read_setup_names_cursor", "read_signal_bars",
+    "read_signal_bars_cursor", "route_signals", "signal_route_kept_mode", "signal_route_mode", "signal_route_policy",
+    "start_signal_route",
 ]

@@ -53,7 +53,8 @@ R_STALE, R_TYPE, R_DTE, R_QUOTE, R_MID, R_SPREAD, R_FLOOR, R_NO_DELTA, R_DELTA =
     "AFTER_CUTOFF", "OTHER_TYPE", "DTE", "NO_QUOTE", "MID_LOW", "SPREAD_WIDE", "FLOOR", "DELTA_MISSING", "DELTA")
 
 # One window at a time per process (the window assembles its inputs up to three times and has two OS lanes).
-_WINDOW: dict = {"key": None, "requests": {}, "printed": set()}
+# `entries` (Dec 2, G106 W1): each signal's line entry, read by the REST cutoff mark record (memory only).
+_WINDOW: dict = {"key": None, "requests": {}, "printed": set(), "entries": {}}
 
 
 def mode(environ: Mapping[str, str] | None = None) -> str:
@@ -202,7 +203,7 @@ def record_os_chain_price(cursor, plan, detector: str, live: Sequence, outcomes:
         cutoff, session_date = plan.cutoff, plan.control_plane.session_date
         key = (str(plan.control_plane.cohort_id), cutoff.isoformat())
         if _WINDOW["key"] != key:
-            _WINDOW.update(key=key, requests={}, printed=set())
+            _WINDOW.update(key=key, requests={}, printed=set(), entries={})
         document.update(cutoff=cutoff.isoformat(), session=str(session_date))
         watched = dict(getattr(vertical, "by_ticker", None) or {})
         spots_in = {str(k).upper(): float(v) for k, v in (getattr(vertical, "spots", None) or {}).items() if v}
@@ -232,6 +233,7 @@ def record_os_chain_price(cursor, plan, detector: str, live: Sequence, outcomes:
                 cutoff=cutoff, session_date=session_date)
             entry["requested"] = [f"{role}:{contract}" for role, contract in legs]
             _WINDOW["requests"][(detector, str(signal.signal_id))] = legs
+            _WINDOW.setdefault("entries", {})[(detector, str(signal.signal_id))] = entry
             counts["signals"] += 1
             counts[entry["case"].lower()] += 1
             counts["requested_legs"] += len(legs)

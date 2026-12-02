@@ -577,7 +577,8 @@ def test_the_window_runs_the_step_after_its_first_assembly_and_before_the_plan_f
 
     source = inspect.getsource(window.build_and_run_p8_serial_window)
     preflight = source.index("native_candidate,\n    ).preflight()")
-    step = source.index("run_window_rest_cutoff_quotes(provider, native_candidate, window_id=binding.window_id)")
+    step = source.index("run_window_rest_cutoff_quotes(provider, native_candidate, window_id=binding.window_id, "
+                        "preflight=native_preflight)")
     freeze = source.index("native_plan = freeze_advanced_options_native_input_plan(")
     assert preflight < source.index('_stop_checkpoint(stop_requested, "NATIVE_PREFLIGHT")') < step < freeze
 

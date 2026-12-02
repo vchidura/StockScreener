@@ -1238,7 +1238,8 @@ def build_and_run_p8_serial_window(
     # pin. The lanes, the plan and every identity are untouched; never raises. ON is refused at the service's start. ---
     from .options_rest_cutoff_quotes import run_window_rest_cutoff_quotes
 
-    run_window_rest_cutoff_quotes(provider, native_candidate, window_id=binding.window_id)
+    # G106 W1 (Dec 2): the first assembly feeds REALTIME_V3_REST_CUTOFF_MARK=RECORD (OFF: not read).
+    run_window_rest_cutoff_quotes(provider, native_candidate, window_id=binding.window_id, preflight=native_preflight)
     # --- end G106 X5 ---
     native_plan = freeze_advanced_options_native_input_plan(
         native_candidate,

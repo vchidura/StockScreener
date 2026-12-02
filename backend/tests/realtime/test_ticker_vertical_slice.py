@@ -1202,15 +1202,20 @@ def test_ticker_payload_is_bound_before_current_pointer_rotation(monkeypatch):
     reader = RealtimeTickerWorkspaceRepository(store.cursor)
     original = next(snapshot for snapshot in ticker_snapshots() if snapshot.snapshot_key == "AAPL")
     current_key = (str(COHORT_ID), TICKER_WORKSPACE_VERSION, "AAPL")
-    identity = reader._snapshot_identity
+    # r203 (Dec 1 review): `_snapshot` resolves through `_snapshot_identity_ex`; patching the old wrapper left the
+    # rotation un-injected, so the race is injected there and the injection is asserted.
+    identity = reader._snapshot_identity_ex
+    rotations = []
 
     def rotate(*args, **kwargs):
         selected = identity(*args, **kwargs)
         store.current[current_key] = "missing-new-release"
+        rotations.append(args[0] if args else kwargs.get("symbol"))
         return selected
 
-    monkeypatch.setattr(reader, "_snapshot_identity", rotate)
+    monkeypatch.setattr(reader, "_snapshot_identity_ex", rotate)
     result = reader.read("AAPL", "quote", cohort_id=COHORT_ID, available_by=OBSERVED_AT)
+    assert rotations == ["AAPL"]
     assert result == original.payload["quote"]
     assert any("snapshot.snapshot_id=%s" in sql for sql in store.statements)
 

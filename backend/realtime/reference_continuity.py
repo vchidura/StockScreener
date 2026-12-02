@@ -1,9 +1,28 @@
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from uuid import UUID
 
 from .contracts import canonical_sha256
+
+# r204 item B (Dec 2): REALTIME_V2_MANIFEST_CHAIN_DIGEST (unset, blank or OFF = r204-base: a chained manifest carries
+# `history_scope_chain` as the list of every scope payload; ON = the digest form under the same key, an object
+# {version, depth, head, sha256} (`equity_history.history_scope_chain_digest`), about 390 bytes however deep the chain;
+# a chain the digest cannot carry exactly keeps the list). The identity is the same in both forms. Readers accept both
+# forms whatever the switch says. Read per call by every process that builds a portal or screening manifest; any other
+# value raises.
+MANIFEST_CHAIN_DIGEST_SWITCH = "REALTIME_V2_MANIFEST_CHAIN_DIGEST"
+
+
+def manifest_chain_digest(environ=None) -> bool:
+    """True when REALTIME_V2_MANIFEST_CHAIN_DIGEST is ON; False when unset, blank or OFF; raises otherwise."""
+    raw = (os.environ if environ is None else environ).get(MANIFEST_CHAIN_DIGEST_SWITCH)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "ON"):
+        raise ValueError(f"{MANIFEST_CHAIN_DIGEST_SWITCH} must be OFF or ON, not {raw!r}")
+    return value == "ON"
 
 
 def classify_reference_identity_continuity(prior, latest, cutoff):
@@ -130,12 +149,19 @@ def reference_continuity_manifest_fields(inputs):
     }
 
 
-def source_manifest_continuity_fields(inputs):
+def source_manifest_continuity_fields(inputs, environ=None):
     fields = reference_continuity_manifest_fields(inputs)
     if len(inputs.history_scopes) > 1:
         fields["history_scope_chain"] = [
             scope.payload() for scope in inputs.history_scopes
         ]
+        if manifest_chain_digest(environ):
+            from .equity_history import history_scope_chain_digest
+
+            try:
+                fields["history_scope_chain"] = history_scope_chain_digest(fields["history_scope_chain"])
+            except ValueError:
+                pass  # r204 B: a chain the digest cannot carry exactly keeps the list form
     return fields
 
 
@@ -169,7 +195,24 @@ def source_manifest_identity_cursor(
     cutoff,
 ):
     history_chain = manifest.get("history_scope_chain", ())
-    if history_chain:
+    if isinstance(history_chain, Mapping):
+        # r204 B: the digest form; the chain is resolved from the database and proven equal to the digest, whose
+        # sha256 is the list form's canonical_sha256 (the same identity input).
+        from .equity_history import validate_equity_history_scope_digest_cursor
+
+        chain_known_by = manifest.get("known_by") or cutoff
+        if isinstance(chain_known_by, str):
+            chain_known_by = datetime.fromisoformat(chain_known_by)
+        scopes = validate_equity_history_scope_digest_cursor(
+            cursor,
+            cohort_id=UUID(str(manifest["cohort_id"])),
+            checked_at=chain_known_by,
+            expected_digest=history_chain,
+        )
+        if scopes[0].binding_sha256 != history_binding_sha256:
+            raise ValueError("publication history scope chain changed")
+        history_binding_sha256 = history_chain["sha256"]
+    elif history_chain:
         from .equity_history import validate_equity_history_scope_chain_cursor
 
         # Readers pass the key with no value when the release recorded no known_by.

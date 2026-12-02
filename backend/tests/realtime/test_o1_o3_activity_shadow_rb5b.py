@@ -241,13 +241,16 @@ def test_the_switch(raw, expected):
 
 @pytest.mark.parametrize("raw", ["ON", " on ", "YES", "1", "RECORDED", "TRUE"])
 def test_on_and_invalid_values_are_refused(raw):
+    # G106 W2 (Dec 2): ON is built for O3 and parses, but the window service's start check still refuses it.
+    if raw.strip().upper() == "ON":
+        assert shadow.o1_o3_activity_shadow_mode({SETTING: raw}) is shadow.O1O3ActivityShadowMode.ON
+        with pytest.raises(ValueError, match="refused until W2 is accepted"):
+            shadow.prepare_o1_o3_activity_shadow({SETTING: raw})
+        return
     with pytest.raises(ValueError, match=SETTING):
         shadow.o1_o3_activity_shadow_mode({SETTING: raw})
     with pytest.raises(ValueError, match=SETTING):
         shadow.prepare_o1_o3_activity_shadow({SETTING: raw})
-    if raw.strip().upper() == "ON":
-        with pytest.raises(ValueError, match="not built"):
-            shadow.o1_o3_activity_shadow_mode({SETTING: raw})
 
 
 def test_the_window_service_checks_the_switch_at_start_and_logs_record():

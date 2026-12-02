@@ -873,6 +873,7 @@ class BroadScanRecorder:
         selector_policy=None,
         selector_baseline=None,
         signal_route=None,
+        relative_compare=None,
     ) -> None:
         self.mode = BroadScanMode.RECORD
         self.rest_trades = rest_trades
@@ -884,6 +885,9 @@ class BroadScanRecorder:
         # `options_broad_selector.select_candidates_v2` with its policy file and baseline.
         self.selector = selector
         self._selector_policy, self._selector_baseline = selector_policy, selector_baseline
+        # G106 RB8 (W11): the own-baseline RECORD comparison (`options_relative_baseline`); None when
+        # REALTIME_V3_OPTIONS_RELATIVE_BASELINE is OFF, and then the selector call and every line are as before.
+        self._relative_compare = relative_compare
         trail = None
         if selector != "V1":
             from .options_broad_selector import Trail
@@ -897,7 +901,7 @@ class BroadScanRecorder:
 
     def start(self) -> None:
         # The start line keeps its RECORD form (the pass policy, the selector and the trade pass it announces).
-        self._safe_emit(BROAD_SCAN_SETTING_EVENT, {
+        document = {
             "mode": self.mode.value, "setting": BROAD_SCAN_SETTING, "version": VERSION, "applied": False,
             "policy": POLICY, "policy_sha256": POLICY_SHA256,
             "rest_trades": None if self.rest_trades is None else self.rest_trades.mode.value,
@@ -907,7 +911,10 @@ class BroadScanRecorder:
             "selector_baseline": None if self._selector_baseline is None else {
                 "version": self._selector_baseline.version, "file_sha256": self._selector_baseline.file_sha256,
                 "content_sha256": self._selector_baseline.content_sha256, "buckets": len(self._selector_baseline)},
-        })
+        }
+        if self._relative_compare is not None:  # RB8 RECORD only: OFF adds nothing to the start line
+            document["relative_baseline_compare"] = self._relative_compare.start_document()
+        self._safe_emit(BROAD_SCAN_SETTING_EVENT, document)
 
     # -- the capture's observer ---------------------------------------------------------------------------------------
     def observe_capture(self, captured, *, capture_id, started_at, observed_at, equity_cutoff) -> None:
@@ -1051,6 +1058,7 @@ class BroadScanRecorder:
                 incomplete_underlyings={name for name, item in buffer.captures.items()
                                         if item.get("state") != "COMPLETE"},
                 **signal_request,
+                **({} if self._relative_compare is None else {"relative_compare": self._relative_compare}),
             )
             if trail_restored is not None:
                 selection.measurement["trail_restored"] = trail_restored
@@ -1116,6 +1124,17 @@ def start_broad_scan(**kwargs) -> BroadScanRecorder:
         if kwargs["selector"] == SELECTOR_V2:
             kwargs.setdefault("selector_policy", selector_policy())
             kwargs.setdefault("selector_baseline", selector_baseline())
+            # G106 RB8 (W11): REALTIME_V3_OPTIONS_RELATIVE_BASELINE; OFF = None (nothing read, nothing passed).
+            from .options_relative_baseline import start_relative_baseline_compare
+
+            compare = start_relative_baseline_compare()
+            if compare is not None:
+                kwargs.setdefault("relative_compare", compare)
+        else:
+            # Validated whatever the selector (an invalid value or ON stops the service at start); V1 has no route.
+            from .options_relative_baseline import relative_baseline_mode
+
+            relative_baseline_mode()
     recorder = BroadScanRecorder(**kwargs)
     recorder.start()
     return recorder

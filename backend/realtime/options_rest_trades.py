@@ -1546,6 +1546,7 @@ class RestTradesRecorder:
         fault: Callable[..., object] = emit_fault,
         classify: Callable[[tuple[int, ...]], str] | None = None,
         cancel_netting: CancelNettingMode | str | None = None,
+        trade_side: object | None = None,
     ) -> None:
         self.mode = RestTradesMode.RECORD
         # G106 RB3c: None reads REALTIME_V3_OPTIONS_REST_CANCEL_NETTING (validated at scheduler start).
@@ -1553,6 +1554,14 @@ class RestTradesRecorder:
                                else parse_cancel_netting_mode(cancel_netting))
         self._emit, self._fault = emit, fault
         self._classify = classify
+        # G106 RB12 (W10): None reads REALTIME_V3_OPTIONS_REST_TRADE_SIDE (OFF = None: nothing runs, nothing is
+        # added anywhere; RECORD = the side recorder after each committed batch; ON or anything else raises at start).
+        # A test or a replay passes the recorder itself, or "OFF" / "RECORD".
+        if trade_side is None or isinstance(trade_side, str):
+            from .options_rest_trade_side import start_trade_side
+
+            trade_side = start_trade_side(trade_side)
+        self.trade_side = trade_side
         # Nov 26 2026: the effective pass policy, fixed for the process (the first-page cap setting is read once).
         self._policy, self._policy_sha256 = pass_policy()
         self._session: date | None = None
@@ -1577,6 +1586,8 @@ class RestTradesRecorder:
                 "mode": self.cancel_netting.value, "setting": CANCEL_NETTING_SETTING,
                 "version": CANCEL_NETTING_VERSION, "policy": CANCEL_NETTING_POLICY,
                 "policy_sha256": CANCEL_NETTING_POLICY_SHA256}
+        if self.trade_side is not None:  # RB12 RECORD only: OFF adds nothing to the start line
+            document["trade_side"] = self.trade_side.start_document()
         self._safe_emit(REST_TRADES_SETTING_EVENT, document)
 
     def run_window(self, provider, *, session_date: date, equity_cutoff: datetime, window_id: str | None,
@@ -1895,10 +1906,19 @@ class RestTradesRecorder:
             document["pacing"] = {"max_requests_per_second": int(rate), "waits": pacer.waits,
                                   "wait_seconds": round(pacer.wait_seconds, 3)}
         self._emit(REST_TRADES_RECORD_EVENT, document)
-        return {"status": "RECORDED", "mode": self.mode.value, "applied": False, "batch_sequence": sequence,
-                "state": document["state"], "requests": outcome.requests, "trades_new": store["new"],
-                "late_arrivals": store["late"], "stopped": outcome.stopped, "carried_forward": len(carried_out),
-                "seconds": seconds}
+        result = {"status": "RECORDED", "mode": self.mode.value, "applied": False, "batch_sequence": sequence,
+                  "state": document["state"], "requests": outcome.requests, "trades_new": store["new"],
+                  "late_arrivals": store["late"], "stopped": outcome.stopped, "carried_forward": len(carried_out),
+                  "seconds": seconds}
+        if self.trade_side is not None:
+            # G106 RB12 RECORD (W10): side the executions this batch saw first and log one line; after the commit,
+            # never fails the pass (OFF: no key here, nothing runs).
+            result["trade_side"] = self.trade_side.record_batch(
+                provider, session_date=session_date, batch_id=batch_id, batch_sequence=sequence, window_id=window_id,
+                equity_cutoff=equity_cutoff, clock=clock, api_key=api_key, transport_factory=transport_factory,
+                cohort_id=cohort_id, authorization_reference=authorization_reference,
+                authorized_until=authorized_until)
+        return result
 
     def _safe_emit(self, event, document) -> None:
         try:

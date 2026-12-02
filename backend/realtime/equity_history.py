@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from collections.abc import Mapping
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
 from options.calendar import OptionExchangeCalendar
@@ -324,6 +324,114 @@ def validate_equity_history_scope_chain_cursor(
             "Equity history scope chain is truncated"
         )
     return expected
+
+
+# --- r204 item B (Dec 2): the digest form of a manifest's history scope chain. The list form carries every scope the
+# cohort's history binding walks back through (one ~225-byte entry per session since the Nov 2 recovery root: 22 on
+# Dec 1, about 4.9 KB of every Ticker workspace, summary, Pattern Watch, Stock Alerts and Dashboard manifest). The
+# digest form carries the depth, the head (newest) scope and sha256 = canonical_sha256(list form), which is exactly the
+# value the source manifest identity binds (`history_binding_sha256` of a chained manifest), so the identity is the
+# same whichever form a page carries. A reader resolves the chain from the database as the list form's reader does
+# (`validate_equity_history_scope_chain_cursor`: same statement, same checks, same visibility clock) and compares
+# depth, head and digest. Readers accept both forms always; REALTIME_V2_MANIFEST_CHAIN_DIGEST picks what writers write.
+HISTORY_SCOPE_CHAIN_DIGEST_VERSION = "history_scope_chain_digest_v1"
+_DIGEST_FIELDS = frozenset({"version", "depth", "head", "sha256"})
+
+
+def history_scope_chain_digest(chain) -> dict[str, object]:
+    """The digest form of a list-form chain (scope payloads, newest first). Raises ValueError unless every payload is
+    already in the form a reader rebuilds (UTC instants, `EquityHistoryScope.payload()`): the writer then keeps the list."""
+    scopes = [EquityHistoryScope.from_payload(value) for value in chain]
+    payloads = [scope.payload() for scope in scopes]
+    if (
+        payloads != [dict(value) for value in chain]
+        or any(scope.history_before.utcoffset() != timedelta(0) for scope in scopes)
+        or not 1 < len(payloads) <= MAXIMUM_HISTORY_BINDING_DEPTH
+    ):
+        raise ValueError("Equity history scope chain digest input is invalid")
+    return {
+        "version": HISTORY_SCOPE_CHAIN_DIGEST_VERSION,
+        "depth": len(payloads),
+        "head": payloads[0],
+        "sha256": canonical_sha256(payloads),
+    }
+
+
+def validate_equity_history_scope_digest_cursor(
+    cursor,
+    *,
+    cohort_id: UUID,
+    checked_at: datetime,
+    expected_digest: Mapping,
+) -> tuple[EquityHistoryScope, ...]:
+    """The chain a digest-form manifest names, resolved from the database and proven equal to the digest (depth, head,
+    sha256 of the payloads). Raises like `validate_equity_history_scope_chain_cursor` on an incomplete, diverged or
+    truncated chain."""
+    if (
+        checked_at.tzinfo is None
+        or checked_at.utcoffset() is None
+        or not isinstance(expected_digest, Mapping)
+        or set(expected_digest) != _DIGEST_FIELDS
+        or expected_digest["version"] != HISTORY_SCOPE_CHAIN_DIGEST_VERSION
+        or type(expected_digest["depth"]) is not int
+        or not 1 < expected_digest["depth"] <= MAXIMUM_HISTORY_BINDING_DEPTH
+        or not isinstance(expected_digest["sha256"], str)
+        or len(expected_digest["sha256"]) != 64
+        or any(value not in "0123456789abcdef" for value in expected_digest["sha256"])
+        or not isinstance(expected_digest["head"], Mapping)
+    ):
+        raise ValueError("Equity history scope chain digest validation is invalid")
+    head = EquityHistoryScope.from_payload(expected_digest["head"])
+    scope = _history_binding_scope_cursor(cursor, cohort_id)
+    visited = {cohort_id}
+    cutoff = None
+    chain = []
+    for _depth in range(expected_digest["depth"]):
+        if (
+            scope["source_cohort_id"] is None
+            or scope["binding_created_at"] > checked_at
+        ):
+            raise EquityHistoryIdentityError(
+                "Equity history scope chain is incomplete"
+            )
+        source_id = UUID(str(scope["source_cohort_id"]))
+        if (
+            scope["source_manifest_sha256"]
+            != scope["actual_source_manifest_sha256"]
+            or source_id in visited
+        ):
+            raise EquityHistoryIdentityError(
+                "Equity history source identity diverged"
+            )
+        cutoff = (
+            min(cutoff, scope["history_before"])
+            if cutoff is not None
+            else scope["history_before"]
+        )
+        # The digest was taken over the writer's payloads (UTC timestamps: the processes run with timezone=UTC);
+        # the instant is normalized so a reader session in another time zone still hashes the same text.
+        chain.append(EquityHistoryScope(
+            source_id,
+            ProviderTier(scope["source_provider_tier"]),
+            cutoff.astimezone(timezone.utc),
+            str(scope["binding_sha256"]),
+        ))
+        visited.add(source_id)
+        scope = _history_binding_scope_cursor(cursor, source_id)
+    if (
+        scope["source_cohort_id"] is not None
+        and scope["binding_created_at"] <= checked_at
+    ):
+        raise EquityHistoryIdentityError(
+            "Equity history scope chain is truncated"
+        )
+    if (
+        chain[0] != head
+        or canonical_sha256([value.payload() for value in chain]) != expected_digest["sha256"]
+    ):
+        raise EquityHistoryIdentityError("Equity history scope chain changed")
+    return tuple(chain)
+# --- end r204 item B
 
 
 def resolve_equity_history_scopes_cursor(

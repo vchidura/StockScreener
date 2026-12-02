@@ -58,6 +58,12 @@ The cutoff mark rule (shared with ON)
        and all-leg qualification on REST marks, the pin in the native input identity (with a discovery assembly before
        the freezing one), package evidence and publication with the freshness and monitoring checks above |
 Anything else stops the window service at start.
+
+G106 W1 (Dec 2 2026): `REALTIME_V3_REST_CUTOFF_MARK=RECORD` (`options_rest_cutoff_mark`, needs this switch at RECORD)
+adds three sources after these (OS_PACKAGE_LEG, SIGNAL_ROUTE, O1_PACKAGE_LEG: the legs that block packages), skips only
+legs with a fresh streamed mark, raises the unique-contract cap to its policy's 25 (within this policy's 30 requests a
+window and the session ceiling) and writes one REST_CUTOFF_MARK_RECORD line after the pin. Unset / OFF: this step
+exactly as above.
 """
 from __future__ import annotations
 
@@ -1055,10 +1061,13 @@ def _coverage(outcomes: Sequence[QuoteOutcome], cutoff: datetime, policy: Cutoff
 
 
 class _WindowStep:
-    def __init__(self, provider, plan, *, window_id, environ, clock, transport_factory, emit, fault, policy, mode):
+    def __init__(self, provider, plan, *, window_id, environ, clock, transport_factory, emit, fault, policy, mode,
+                 mark_context=None):
         self.provider, self.plan, self.window_id = provider, plan, window_id
         self.environ, self.clock, self.emit, self.fault = environ, clock, emit, fault
         self.transport_factory, self.policy, self.mode = transport_factory, policy, mode
+        # G106 W1 (Dec 2): REALTIME_V3_REST_CUTOFF_MARK RECORD only (None = OFF: the step as before).
+        self.mark_context = mark_context
         control = plan.control_plane
         self.session_date, self.cohort_id, self.cutoff = control.session_date, control.cohort_id, plan.cutoff
         self.base = {"mode": mode.value, "version": VERSION, "policy_sha256": policy.sha256, "applied": False,
@@ -1108,8 +1117,18 @@ class _WindowStep:
         monitored_state["requests"] = len(monitored)
         promotion, rb5_state = rb5_promotion_requests(self.cohort_id, self.cutoff)
         chain_only, chain_state = chain_only_requests(self.plan)
-        promotion_set = build_promotion_set((*monitored, *promotion, *chain_only), bound=bound,
-                                            cap=self.policy.max_unique_contracts, priority=self.policy.priority)
+        # G106 W1 (Dec 2): REALTIME_V3_REST_CUTOFF_MARK=RECORD adds the contracts that block packages (OS / O1 debit
+        # vertical legs, the stock-only chain picks, the RB9 route's kept-signal contracts) after X5's own sources,
+        # within X5's caps, and skips only legs with a fresh streamed mark (a bound contract with a stale quote needs a
+        # mark too). OFF (no context): exactly the set as before.
+        documents = {"monitored": monitored_state, "rb5": rb5_state, "chain_only": chain_state}
+        extra, set_bound, priority, cap = (), bound, self.policy.priority, self.policy.max_unique_contracts
+        if self.mark_context is not None:
+            extra, documents["rest_cutoff_mark"] = self.mark_context.feed_requests()
+            set_bound, priority = tuple(self.mark_context.marked), self.mark_context.policy.priority
+            cap = min(self.mark_context.policy.max_unique_contracts, self.policy.max_requests_per_window)
+        promotion_set = build_promotion_set((*monitored, *promotion, *chain_only, *extra), bound=set_bound,
+                                            cap=cap, priority=priority)
         provider_budget = self.plan.control_plane.provider_budget
         ceiling = session_request_ceiling(self.policy, self.environ)
         budget = cutoff_quotes_budget(
@@ -1128,16 +1147,14 @@ class _WindowStep:
         else:
             report = self.fetch(promotion_set.contracts, budget=budget, deadline=deadline)
         fetch_seconds = round(time.monotonic() - fetch_started, 3)
-        stored = self.store(promotion_set, report, budget=budget, documents={
-            "monitored": monitored_state, "rb5": rb5_state, "chain_only": chain_state})
+        stored = self.store(promotion_set, report, budget=budget, documents=documents)
         coverage, listed = _coverage(report.outcomes, self.cutoff, self.policy)
         for item in listed:
             item["sources"] = list(promotion_set.sources.get(item["contract"], ()))
         receipts = [outcome.received_at for outcome in report.outcomes if outcome.received_at is not None]
         return self.line({
             "status": stored["status"], "pin": stored["pin"],
-            "promotion": {**promotion_set.document(), "sources": {"monitored": monitored_state, "rb5": rb5_state,
-                                                                    "chain_only": chain_state},
+            "promotion": {**promotion_set.document(), "sources": documents,
                           "streamed_legs_skipped": sum(1 for _request, reason in promotion_set.dropped
                                                        if reason == "ALL_LEGS_STREAMED")},
             "fetch": {"requests": report.requests, "retries": report.retries,
@@ -1315,11 +1332,28 @@ class _WindowStep:
                 "seconds": round(time.monotonic() - since, 3)}
 
 
+def _rest_cutoff_mark_context(provider, plan, preflight, environ, clock):
+    """G106 W1 (Dec 2): the REST cutoff mark's window context when REALTIME_V3_REST_CUTOFF_MARK is RECORD; None
+    otherwise (OFF, ON refused at start, an invalid value refused at start) and before the cutoff (the step reads
+    nothing then). Never raises."""
+    try:
+        from .options_rest_cutoff_mark import RestCutoffMarkMode, rest_cutoff_mark_mode, window_context
+
+        mark_mode = rest_cutoff_mark_mode(environ)
+        if mark_mode is not RestCutoffMarkMode.RECORD or clock() < plan.cutoff:
+            return None
+        return window_context(provider, plan, preflight, mode=mark_mode)
+    except Exception:  # noqa: BLE001 - the mark record is evidence only; X5 runs as before
+        return None
+
+
 def run_window_rest_cutoff_quotes(provider, plan, *, window_id=None, environ: Mapping[str, str] | None = None,
                                   clock: Callable[[], datetime] = _now, transport_factory=None,
-                                  emit: Callable = _emit, fault: Callable | None = None) -> dict | None:
+                                  emit: Callable = _emit, fault: Callable | None = None,
+                                  preflight=None) -> dict | None:
     """The window's step, after its first native assembly and before its plan freezes. OFF: None at once (nothing read,
-    nothing fetched, no line). RECORD: fetch, store, pin, one line; the window and its lanes unchanged. Never raises."""
+    nothing fetched, no line). RECORD: fetch, store, pin, one line; the window and its lanes unchanged. Never raises.
+    `preflight` (the first assembly) feeds REALTIME_V3_REST_CUTOFF_MARK=RECORD (OFF: not read)."""
     try:
         mode = rest_cutoff_quotes_mode(environ)
     except ValueError:
@@ -1334,9 +1368,15 @@ def run_window_rest_cutoff_quotes(provider, plan, *, window_id=None, environ: Ma
                                 "cutoff": plan.cutoff.isoformat(), "window_id": None if window_id is None
                                 else str(window_id)})
             return {"status": "ON_NOT_BUILT"}
+        mark_context = _rest_cutoff_mark_context(provider, plan, preflight, environ, clock)
         step = _WindowStep(provider, plan, window_id=window_id, environ=environ, clock=clock,
-                           transport_factory=transport_factory, emit=emit, fault=fault, policy=policy, mode=mode)
+                           transport_factory=transport_factory, emit=emit, fault=fault, policy=policy, mode=mode,
+                           mark_context=mark_context)
         record = step.run()
+        if mark_context is not None:  # G106 W1: one REST_CUTOFF_MARK_RECORD line after the pin; never raises
+            from .options_rest_cutoff_mark import record_window
+
+            record_window(mark_context, provider, plan, window_id=window_id, x5=record, emit=emit)
         return {"status": record.get("status"), "pin": record.get("pin"),
                 "coverage": record.get("coverage"), "fetch": record.get("fetch")}
     except Exception as error:  # noqa: BLE001 - the step never fails a window

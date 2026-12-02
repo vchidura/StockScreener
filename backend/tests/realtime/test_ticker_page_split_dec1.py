@@ -55,7 +55,11 @@ from tests.realtime.test_ticker_vertical_slice import (
 SWITCH = TICKER_PAGE_SPLIT_SWITCH
 BACKEND = Path(__file__).resolve().parents[2]
 MEMBERS = tuple(sorted(snapshot.snapshot_key for snapshot in ticker_snapshots()))
-GOLDEN = Path(__file__).with_name("r203_off_parity_r202.json")
+# r204 (Dec 2): the OFF reference is now r204-base (= live r203a). The r203a line changed ticker_projection.py, whose source
+# hash is part of every page manifest, so the r202 golden no longer applies; r204_off_parity_base.json was produced with this
+# harness from the r204-base worktree (r203 + the repaired vertical-slice test + the r203a line), and r204-merged with every
+# r204 switch unset produced the identical file.
+GOLDEN = Path(__file__).with_name("r204_off_parity_base.json")
 CLOCK = dict(available_by=OBSERVED_AT, cohort_id=COHORT_ID)
 
 
