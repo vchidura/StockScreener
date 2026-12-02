@@ -56,6 +56,10 @@ from realtime.daily_products_launcher import (  # noqa: E402
 )
 from realtime.database_access_v2 import APP_ROLE  # noqa: E402
 from realtime import window_memory  # noqa: E402
+from realtime.equity_first_window_warmup import (  # noqa: E402
+    FirstWindowWarmup,
+    WarmupDatabase,
+)
 from realtime.equity_pipeline_config import (  # noqa: E402
     RealtimeV2PipelineConfig,
     RealtimeV2Process,
@@ -63,6 +67,8 @@ from realtime.equity_pipeline_config import (  # noqa: E402
 from realtime.session_windows import advanced_session_windows  # noqa: E402
 from scripts.run_realtime_v2_advanced_equity_window import (  # noqa: E402
     _provider,
+    adopt_warm_pair,
+    drop_stale_warm_pair,
     main as run_window,
 )
 
@@ -516,6 +522,12 @@ def main(
     # R78 (Nov 14): the daily products job (REALTIME_V2_DAILY_PRODUCTS=STRATEGIES|JOB), a separate limited process
     # started between windows; unset, the launcher does nothing.
     daily_products = DailyProductsLauncher(report_directory=args.report_directory)
+    # r202 (Dec 1, REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP=ON): the session's first window gets a pair computed at
+    # activation (realtime/equity_first_window_warmup.py). Unset / OFF: `consider` returns at once and `before_window`
+    # finds no warm-up - no thread, no connection, no line.
+    warmup = FirstWindowWarmup(
+        database_factory=lambda: WarmupDatabase(config.app_dsn), clock=utc_now,
+    ) if continuous else None
     try:
         while not stop.is_set():
             now = utc_now()
@@ -777,6 +789,12 @@ def main(
                             initial_session = False
                     stop.wait(args.poll_seconds)
                     continue
+            if warmup is not None:
+                # r202: starts the warm-up once, when today's cohort exists and its first window is still ahead.
+                warmup.consider(
+                    cohort_id=scope["cohort_id"], session=session_date, first_window=all_windows[0],
+                    first_due_cutoff=first_cutoff, now=now, on_start=drop_stale_warm_pair,
+                )
             due = order_advanced_due_windows(
                 window for window in windows
                 if window.available_after <= now
@@ -917,6 +935,9 @@ def main(
                         reason_code="WINDOW_EXECUTION_STARTED",
                         checked_at=now,
                     )
+                if warmup is not None:
+                    # r202: a READY warm-up pair becomes this cohort's warm pair; a running one is abandoned (no wait).
+                    warmup.before_window(scope["cohort_id"], window.cutoff, adopt=adopt_warm_pair)
                 result = run_window(
                     _window_arguments(
                         args,
@@ -982,6 +1003,8 @@ def main(
         return 0
     finally:
         daily_products.stop()  # review P2-5: no job or worker outlives the scheduler
+        if warmup is not None:
+            warmup.close()  # r202: a running warm-up stops at its next checkpoint (daemon thread)
         pool.closeall()
 
 

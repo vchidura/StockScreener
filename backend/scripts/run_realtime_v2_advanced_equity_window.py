@@ -526,23 +526,39 @@ class _WarmProjection:
 
     P0-5 (Nov 28, `realtime/window_memory.py`): REALTIME_V2_WARM_PAIR_KEEP=ON keeps the pair of a failed warm window
     that never touched it (`untouched`: no bar load, no projection cycle - Nov 27 E:15:15 / 15:35 / 17:05 failed at
-    the input gate); RECORD records it and drops as before; unset / OFF drops as before."""
+    the input gate); RECORD records it and drops as before; unset / OFF drops as before.
+
+    r202 (Dec 1, REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP=ON, `realtime/equity_first_window_warmup.py`): the scheduler
+    `adopt`s the pair its warm-up computed at the session open right before the cohort's first window, which then takes
+    it as warm (cutoff > open). `prewarmed` marks such a pair until a window completes with it: that window is still
+    the process's first window of the cohort for the Dashboard rule (`dashboard_due`). Never set with the knob OFF."""
 
     def __init__(self):
         self.cohort_id = None
         self.cutoff = None
         self.state = None
         self.loader = None
+        self.prewarmed = False
 
     def take(self, cohort_id, cutoff):
         if self.cohort_id == cohort_id and self.cutoff is not None and cutoff > self.cutoff:
             return self.state, self.loader, True
         return TickerProjectionState(), ScreeningInputLoader(), False
 
+    def adopt(self, cohort_id, cutoff, state, loader):
+        """r202: install a warm-up pair for `cohort_id` at `cutoff` (the open). Refused (False) when this process
+        already holds a pair of that cohort: a window of it ran here, and its pair is newer than the open."""
+        if self.cohort_id == cohort_id and self.state is not None:
+            return False
+        self.cohort_id, self.cutoff, self.state, self.loader = cohort_id, cutoff, state, loader
+        self.prewarmed = True
+        return True
+
     def settle(self, cohort_id, cutoff, state, loader, *, warm, complete, untouched=False):
         if warm:
             if complete:
                 self.cutoff = cutoff
+                self.prewarmed = False
             else:
                 mode = (window_memory.switch_mode(window_memory.WARM_PAIR_KEEP_SWITCH) if untouched
                         else window_memory.OFF)
@@ -557,12 +573,33 @@ class _WarmProjection:
         # start, or a new cohort); an older or equal cutoff (retry, recovery) leaves the warm pair as it was.
         if complete and (self.cohort_id != cohort_id or self.cutoff is None or cutoff > self.cutoff):
             self.cohort_id, self.cutoff, self.state, self.loader = cohort_id, cutoff, state, loader
+            self.prewarmed = False
 
     def drop(self):
         self.cohort_id = self.cutoff = self.state = self.loader = None
+        self.prewarmed = False
 
 
 _WARM = _WarmProjection()
+
+
+def drop_stale_warm_pair(cohort_id) -> bool:
+    """r202: when the first-window warm-up of `cohort_id` starts (not before open - 25 min, when the previous session's
+    close recovery has stopped), drop a pair this process holds for another cohort (a scheduler that ran through the
+    night keeps the previous session's): no window can take it any more (`take` serves only its own cohort), and the
+    process then never holds two pairs. Today it is replaced at the first window's settle (HELD_PAIR_REPLACED)."""
+    if _WARM.state is None or _WARM.cohort_id == cohort_id:
+        return False
+    stale_cohort, stale_cutoff = _WARM.cohort_id, _WARM.cutoff
+    _WARM.drop()
+    window_memory.reclaim_released_pair(cohort_id=stale_cohort, cutoff=stale_cutoff, reason="WARMUP_STALE_PAIR_DROPPED")
+    return True
+
+
+def adopt_warm_pair(cohort_id, cutoff, state, loader) -> bool:
+    """r202: the scheduler hands the warm-up's pair over right before the cohort's first window (main thread)."""
+    drop_stale_warm_pair(cohort_id)
+    return _WARM.adopt(cohort_id, cutoff, state, loader)
 
 
 DASHBOARD_REFRESH_SWITCH = "REALTIME_V2_DASHBOARD_REFRESH"
@@ -590,13 +627,16 @@ def dashboard_due(cutoff, *, warm: bool) -> bool:
 def main(argv=None) -> int:
     args = parse_args(argv)
     ticker_state, screening_loader, warm = _WARM.take(args.cohort_id, args.cutoff)
+    # r202: a pair the first-window warm-up built is warm for the projection, but its window is still the process's
+    # first of the cohort for the Dashboard (always False with REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP unset / OFF).
+    prewarmed = warm and _WARM.prewarmed
     held = _WARM.state
     token = window_memory.PairToken(ticker_state, screening_loader)
     complete = returned = False
     try:
         code = _main(
             args, ticker_state=ticker_state, screening_loader=screening_loader,
-            dashboard_due=dashboard_due(args.cutoff, warm=warm),
+            dashboard_due=dashboard_due(args.cutoff, warm=warm and not prewarmed),
         )
         complete = code == 0
         returned = True

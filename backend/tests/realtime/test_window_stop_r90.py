@@ -176,15 +176,30 @@ def test_claimed_window_stop_bound():
     for kind in (AdvancedOptionsProcessKind.FLOW, AdvancedOptionsProcessKind.MARKET_STATE,
                  AdvancedOptionsProcessKind.INGRESS):
         assert runtime._role_stop_seconds(kind, {}) == 60
+        # Nov 30: the session window's own end gives the drain bound (the journal seal), a SIGTERM keeps 60 s.
+        assert runtime._role_stop_seconds(kind, {}, window_ended=True) == runtime.P8_ROLE_DRAIN_STOP_SECONDS == 600
+    assert runtime._role_stop_seconds(AdvancedOptionsProcessKind.WINDOW, {}, window_ended=True) == 170
     assert runtime.P8_WINDOW_CLAIMED_STOP_SECONDS < 180  # inside the window's compose stop grace
 
 
 def test_service_loop_uses_the_bound():
     source = inspect.getsource(runtime.run_p8_docker_service)
-    assert "stop_seconds = _role_stop_seconds(kind, service_environment)" in source
+    assert "stop_seconds = _role_stop_seconds(kind, service_environment, window_ended=window_ended)" in source
     assert "stop_deadline = time.monotonic() + stop_seconds" in source
-    # The stop line is the WINDOW's only (every other role: the bound is 60 s, no line).
-    assert "if stop_seconds != P8_ROLE_STOP_SECONDS:" in source
+    # window_ended is set only where the session window's stop time is reached, never by a signal.
+    assert "if observed >= window_stop:\n                window_ended = True\n                stop.set()" in source
+    # The drain line (INGRESS / MARKET_STATE / FLOW at the session end) and the WINDOW's stop line.
+    assert "if stop_seconds == P8_ROLE_DRAIN_STOP_SECONDS:" in source
+    assert "elif stop_seconds != P8_ROLE_STOP_SECONDS:" in source
+
+
+def test_session_end_seal_hashes_outside_the_transaction():
+    from realtime import advanced_options_p8_roles as roles
+
+    source = inspect.getsource(roles)
+    assert source.count("sealed_files_sha256=_journal_file_sha256(path)") == 0
+    assert source.count("sealed_files_sha256 = _journal_file_sha256(path)") == 2
+    assert source.count("sealed_files_sha256=sealed_files_sha256,") == 2
 
 
 # --- the stop signal handler takes no lock (the R90 root cause) --------------------------------------------------

@@ -1702,41 +1702,86 @@ def create_realtime_portal_app(
                 logging.getLogger(__name__).exception("Realtime ticker batch set-based read failed")
                 raise unavailable(error) from error
 
+        def compact(report):
+            try:
+                return read_compact(tickers, contract, available_by=available_by, cohort_id=cohort_id,
+                                    read_mode=read_mode, report=report, **params)
+            except PortalReadCapacityTimeout as error:
+                raise unavailable(error) from error
+
         # Nov 28 (P1-3): REALTIME_V2_API_BATCH_SET_READS (ticker_batch_reads), read per request. OFF (unset) = the
         # per-member reads, as before; RECORD = they answer and the set-based read is logged against them; ON = the
         # set-based read answers. A repository without it, or a read it does not cover, is read per member.
+        # r202 (Dec 1): REALTIME_V2_API_BATCH_READ_MODEL (ticker_batch_reads), read per request. OFF (unset) = as
+        # above; RECORD = the answer above is served and the read from the release's TICKER_QUOTES_V1 snapshot is
+        # logged against it; ON = that read answers (the body names it in `read_model`), and a release without the
+        # snapshot, a read it does not cover or any error other than a full read slot answers as above.
+        from .ticker_batch_reads import batch_read_model_mode, note_read_model, read_model_record_line
+
         try:
             mode = batch_set_reads_mode()
+            model = batch_read_model_mode()
         except ValueError as error:
             raise unavailable(error) from error
         read_batch = getattr(repositories.ticker_workspace, "read_batch", None)
-        answer = set_based() if mode == "ON" and read_batch is not None else None
+        read_compact = getattr(repositories.ticker_workspace, "read_batch_compact", None)
+        answer, served = None, {}
+        if model == "ON" and read_compact is not None:
+            report = {}
+            try:
+                answer = compact(report)
+            except HTTPException:
+                raise
+            except Exception:  # noqa: BLE001 - the read model never fails a read the payloads can answer
+                logging.getLogger(__name__).warning("API_BATCH_READ_MODEL unavailable; reading the payloads",
+                                                    exc_info=True)
+                report["reason"], answer = "ERROR", None
+            note_read_model(report)
+            if answer is not None:
+                served = {"read_model": {key: report.get(key) for key in (
+                    "source", "snapshot_id", "compact_members", "payload_members")}}
         if answer is None:
             started = time.perf_counter()
-            values, failed = per_member()
-            if mode == "RECORD" and read_batch is not None:
+            answer = set_based() if mode == "ON" and read_batch is not None else None
+            if answer is None:
+                values, failed = per_member()
                 today_seconds = time.perf_counter() - started
+                if mode == "RECORD" and read_batch is not None:
+                    try:
+                        started = time.perf_counter()
+                        recorded = set_based()
+                        if recorded is not None:
+                            logging.getLogger(__name__).warning(record_batch_line(
+                                contract, read_mode, tickers, (values, failed), recorded, today_seconds,
+                                time.perf_counter() - started))
+                    except Exception:  # noqa: BLE001 - RECORD never changes today's answer
+                        logging.getLogger(__name__).warning("API_BATCH_SET_READS_RECORD unavailable", exc_info=True)
+            else:
+                values, failed = answer
+                today_seconds = time.perf_counter() - started
+            if model == "RECORD" and read_compact is not None:
+                report = {}
                 try:
                     started = time.perf_counter()
-                    recorded = set_based()
-                    if recorded is not None:
-                        logging.getLogger(__name__).warning(record_batch_line(
-                            contract, read_mode, tickers, (values, failed), recorded, today_seconds,
-                            time.perf_counter() - started))
+                    recorded = compact(report)
+                    logging.getLogger(__name__).warning(read_model_record_line(
+                        contract, read_mode, tickers, (values, failed), recorded, today_seconds,
+                        time.perf_counter() - started, report))
                 except Exception:  # noqa: BLE001 - RECORD never changes today's answer
-                    logging.getLogger(__name__).warning("API_BATCH_SET_READS_RECORD unavailable", exc_info=True)
+                    logging.getLogger(__name__).warning("API_BATCH_READ_MODEL_RECORD unavailable", exc_info=True)
         else:
             values, failed = answer
         if tickers and not values:
             raise HTTPException(503, "Realtime ticker batch read has no available member")
-        return tickers, values, failed, available_by
+        return tickers, values, failed, available_by, served
 
     @app.get("/api/stocks/quotes")
     def stock_quotes(cohort_id: UUID, read_mode: Literal["current", "retained", "session_close"] = "retained"):
         """Nov 24 (serving S3): every member's quote in one answer; each value equals `/api/stock/{ticker}/quote`."""
-        tickers, values, failed, available_by = ticker_batch(cohort_id, read_mode, "quote")
+        tickers, values, failed, available_by, served = ticker_batch(cohort_id, read_mode, "quote")
         return {"contract": "realtime-stock-quotes-v1", "cohort_id": str(cohort_id), "read_mode": read_mode,
-                "read_at": available_by.isoformat(), "tickers": list(tickers), "quotes": values, "unavailable": failed}
+                "read_at": available_by.isoformat(), "tickers": list(tickers), "quotes": values, "unavailable": failed,
+                **served}
 
     @app.get("/api/stocks/session-bars")
     def stock_session_bars(
@@ -1745,10 +1790,11 @@ def create_realtime_portal_app(
     ):
         """Nov 24 (serving S3): every member's one-day chart in one answer; each value equals
         `/api/stock/{ticker}/chart?period=1d&interval=5m`."""
-        tickers, values, failed, available_by = ticker_batch(cohort_id, read_mode, "chart", interval=interval, period="1d")
+        tickers, values, failed, available_by, served = ticker_batch(
+            cohort_id, read_mode, "chart", interval=interval, period="1d")
         return {"contract": "realtime-stock-session-bars-v1", "cohort_id": str(cohort_id), "read_mode": read_mode,
                 "interval": interval, "period": "1d", "read_at": available_by.isoformat(), "tickers": list(tickers),
-                "bars": values, "unavailable": failed}
+                "bars": values, "unavailable": failed, **served}
 
     # Nov 24 (serving S2/S4): REALTIME_V2_API_RESPONSE_CACHE / REALTIME_V2_API_REQUEST_LOG, read once; both unset add
     # nothing. Added last, so they sit outside the cohort middleware and see every request.
@@ -1760,8 +1806,12 @@ def create_realtime_portal_app(
             for part in (identity.equity, identity.options)
         )
 
+    # Dec 1 (r202): REALTIME_V2_API_READ_CACHE_V2=ON keys an Options read (`_is_options_read`, the rule the cohort
+    # middleware names its cohort by) by the Options part of this identity and any other read by the Equity part
+    # (portal_api_serving.publication_scope); OFF keys every answer by both, as before.
     app.state.serving = install_serving(
         app, publication_identity=None if repositories.portal_identity is None else publication_identity,
+        options_read=_is_options_read,
     )
 
     return app

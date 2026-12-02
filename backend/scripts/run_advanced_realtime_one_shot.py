@@ -575,6 +575,8 @@ def _validate_equity_portal(plan, release_id):
                 (plan["equity"]["cohort_id"],),
             )
             screening = cursor.fetchone()
+            # r203: a workspace page a release names by its parts (`representation: SPLIT`) has no catalog row of
+            # its own, so the inner catalog join leaves it out; only Stock Alerts and the strategies are read here.
             cursor.execute(
                 "SELECT entry.value->>'snapshot_type' AS snapshot_type,"
                 "entry.value->>'snapshot_key' AS snapshot_key,"

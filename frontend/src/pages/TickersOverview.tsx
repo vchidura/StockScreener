@@ -53,7 +53,7 @@ function TickersOverview() {
   const [maThreshold, setMaThreshold] = useState(3)
   const [presetFilter, setPresetFilter] = useState('')
   const [presetPct, setPresetPct] = useState(5)
-  const { pinned: scanDate, runningSession } = useSessionDate()
+  const { pinned: scanDate, liveSession: livePriceSession } = useSessionDate()
   const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set(DEFAULT_HIDDEN_COLUMNS))
   const [showColPicker, setShowColPicker] = useState(false)
 
@@ -65,7 +65,8 @@ function TickersOverview() {
     enabled: !realtimeOnly,
   })
   const storedRows = realtimeOnly ? realtimeQuery.data?.overview : overviewQuery.data
-  const liveSession = realtimeOnly && (!scanDate || scanDate === runningSession) ? runningSession ?? null : null
+  // Dec 1: the store's live-price session: from the open with REALTIME_V2_API_LIVE_1M_QUOTES=ON, else the running one.
+  const liveSession = realtimeOnly && (!scanDate || scanDate === livePriceSession) ? livePriceSession ?? null : null
   const liveTickers = useMemo(() => (storedRows ?? []).map(row => row.ticker), [storedRows])
   const live = useLivePrices(liveTickers, liveSession)
   const data = useMemo(() => (storedRows ?? []).map(row => (

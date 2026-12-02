@@ -16,15 +16,83 @@ flow from Nov 21) would have started a consumer without a checkpoint at offset 0
 minutes. It never applied live (`from_first_frame=False` every day: the first binding came 7-12 minutes after the
 journal start), so switch batch 2 (Nov 27 2026) removed it and kept the path that ran: the late start above, always.
 The key is no longer read (a value still set is ignored); the journal's age is not read either.
+
+r202 "optact" (Dec 1 2026): `REALTIME_V3_P8_STATE_AT_ACTIVATION` (OFF | BIND | ON; unset = OFF), set on the
+market-state and flow services. OFF: nothing here or in the roles differs from before.
+- BIND and ON: the market-state and flow roles bind at the session's first attached downstream binding (the moment the
+  ingress role binds, ~3 minutes after the first Equity cutoff) instead of waiting for that window's release (the
+  Options cutoff, E+300 s at most), see `advanced_options_p8_roles._v3_role_binding`. Both keep the late start above.
+- ON only: the flow consumer with no checkpoint starts at the journal's first frame (`options_journal_start_point`)
+  when the journal began at most OPTIONS_JOURNAL_START_MAX_AGE ago, so the session's stored prints (Tide, the
+  since-open Flow read) cover the stream from its start instead of from two minutes before the bind; an older journal
+  (a late bind or a restart without a checkpoint later in the day) late-starts as above. Market-state keeps the late
+  start: it serves only the current state, and its detector router is the CPU-bound reader (cpus 2.0 cap).
+BIND is the fallback when the flow replay from the journal start proves too slow for the first window's barrier.
+Any other value fails at the role's start.
 """
 from __future__ import annotations
 
+import logging
+import os
 from datetime import datetime, timedelta, timezone
 
 from .journal import RawJournalReader
 
 OPTIONS_LATE_START_LOOKBACK = timedelta(seconds=120)
 WARMING_LATE_START = "WARMING_LATE_START"
+
+P8_STATE_AT_ACTIVATION_ENVIRONMENT = "REALTIME_V3_P8_STATE_AT_ACTIVATION"
+# The longest journal the flow consumer replays from its first frame (ON only). Bound at the first attach (~14:38 UTC)
+# the journal is ~6-8 minutes old (Nov 30: stream 14:32:23); a longer replay could hold the first window's barrier.
+OPTIONS_JOURNAL_START_MAX_AGE = timedelta(minutes=10)
+JOURNAL_START = "JOURNAL_START"
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def p8_state_at_activation_mode(environment=None) -> str:
+    """REALTIME_V3_P8_STATE_AT_ACTIVATION: OFF (unset, the default), BIND or ON; any other value raises (the role
+    refuses to start rather than run silently OFF)."""
+    raw = (os.environ if environment is None else environment).get(P8_STATE_AT_ACTIVATION_ENVIRONMENT)
+    value = "" if raw is None else str(raw).strip().upper()
+    if value in ("", "OFF"):
+        return "OFF"
+    if value in ("BIND", "ON"):
+        return value
+    raise ValueError(f"{P8_STATE_AT_ACTIVATION_ENVIRONMENT} must be OFF, BIND or ON, not {str(raw)[:40]!r}")
+
+
+def options_journal_start_point(path, *, environment=None, now: datetime | None = None):
+    """ON only: (journal start, 0, 0) when the journal began at most OPTIONS_JOURNAL_START_MAX_AGE before `now`, i.e.
+    the consumer with no checkpoint starts at the journal's first frame (offsets 0: the normal start, no late cutoff).
+    None otherwise - OFF or BIND (the journal is not read), an older journal, a journal with no start, or any read
+    failure - and the caller late-starts exactly as before."""
+    if p8_state_at_activation_mode(environment) != "ON":
+        return None
+    checked = now or datetime.now(timezone.utc)
+    try:
+        started = RawJournalReader(path).started_at()
+    except Exception as error:  # noqa: BLE001 - the late start is the fallback
+        _LOGGER.warning(
+            "P8_STATE_AT_ACTIVATION start=LATE_POINT reason=JOURNAL_START_UNREADABLE error=%s",
+            f"{type(error).__name__}: {str(error)[:160]}",
+        )
+        return None
+    if started is None:
+        return None
+    age = checked - started
+    if age > OPTIONS_JOURNAL_START_MAX_AGE:
+        _LOGGER.warning(
+            "P8_STATE_AT_ACTIVATION start=LATE_POINT reason=JOURNAL_OLDER_THAN_MAX journal_started_at=%s "
+            "age_seconds=%.1f max_seconds=%d",
+            started.isoformat(), age.total_seconds(), int(OPTIONS_JOURNAL_START_MAX_AGE.total_seconds()),
+        )
+        return None
+    _LOGGER.warning(
+        "P8_STATE_AT_ACTIVATION start=%s journal_started_at=%s age_seconds=%.1f",
+        JOURNAL_START, started.isoformat(), age.total_seconds(),
+    )
+    return started, 0, 0
 
 
 OPTIONS_STALE_CHECKPOINT_AGE = timedelta(minutes=10)

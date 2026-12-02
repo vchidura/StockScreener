@@ -30,9 +30,29 @@ export interface LivePrice {
 const QUOTE_POLL_MS = 60_000
 const newYorkDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' })
 
+/**
+ * Dec 1: a '1m_live' quote carries the day's bar so far, built from the same final 1-minute bars as its price, so its
+ * open, high, low and volume are today's from the open (the session bars hold the last session's until the first 5m
+ * publication, and lag the price by up to five minutes after it).
+ */
+const minuteSessionBar = (quote: LatestQuote) => (quote.source === '1m_live' && quote.session_bar ? quote.session_bar : null)
+
 /** Today's price and session range, or null when the quote is from an earlier session. */
 export function toLivePrice(quote: LatestQuote, bars: ChartDataPoint[] | undefined, session: string): LivePrice | null {
   if (quote.trade_date !== session) return null
+  const day = minuteSessionBar(quote)
+  if (day) {
+    return {
+      ticker: quote.ticker,
+      price: quote.price,
+      changePercent: quote.change_percent,
+      asOf: quote.as_of,
+      open: day.open,
+      high: day.high,
+      low: day.low,
+      volume: day.volume,
+    }
+  }
   const today = (bars ?? []).filter(bar => newYorkDate.format(new Date(bar.time * 1000)) === session)
   return {
     ticker: quote.ticker,
@@ -125,6 +145,18 @@ export const formatLiveTime = (asOf: string) => `${new Intl.DateTimeFormat('en-U
   timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit',
 }).format(new Date(asOf))} ET`
 
+/**
+ * The session live prices follow, from a closing-sessions answer. Dec 1: an API that names `running_session` (the
+ * exchange session open at its clock, REALTIME_V2_API_LIVE_1M_QUOTES=ON) is followed from the open, before today's
+ * first window publishes; without the field, today's publication decides, as before.
+ */
+export function runningSessionOf(data: {
+  running_session?: string | null; current_session?: string | null; current_is_session_close?: boolean
+} | undefined): string | null {
+  if (typeof data?.running_session === 'string' && data.running_session) return data.running_session
+  return data?.current_is_session_close === false ? data.current_session ?? null : null
+}
+
 /** Today while its session runs, on any page. Null once its close is saved, or outside the realtime portal. */
 export function useRunningSession(): string | null {
   const { data } = useQuery({
@@ -134,7 +166,7 @@ export function useRunningSession(): string | null {
     refetchInterval: QUOTE_POLL_MS,
     enabled: import.meta.env.VITE_REALTIME_ONLY === 'true',
   })
-  return data?.current_is_session_close === false ? data.current_session ?? null : null
+  return runningSessionOf(data)
 }
 
 /** One ticker's failed read leaves that row on the last close; it never blanks the page. */
@@ -167,6 +199,14 @@ export async function batched<T>(
   return settled(tickers, read)
 }
 
+/** The newest `as_of` of today's quotes (`needsBars`: of those without their own 1m session bar), or null. */
+export function newestAsOf(quotes: Map<string, LatestQuote> | undefined, session: string | null, needsBars: boolean): string | null {
+  const times = [...(quotes?.values() ?? [])]
+    .filter(quote => quote.trade_date === session && !(needsBars && minuteSessionBar(quote)))
+    .map(quote => quote.as_of)
+  return times.length ? times.reduce((newest, time) => (Date.parse(time) > Date.parse(newest) ? time : newest)) : null
+}
+
 export function useLivePrices(tickers: string[], session: string | null) {
   const scope = tickers.join(',')
   const active = session !== null && tickers.length > 0
@@ -178,14 +218,14 @@ export function useLivePrices(tickers: string[], session: string | null) {
     placeholderData: previous => previous,
   })
   // Quotes are cheap and tell us when a window has published; bars are read only then.
-  const asOf = useMemo(() => {
-    const times = [...(quotes?.values() ?? [])].filter(quote => quote.trade_date === session).map(quote => quote.as_of)
-    return times.length ? times.reduce((newest, time) => (Date.parse(time) > Date.parse(newest) ? time : newest)) : null
-  }, [quotes, session])
+  const asOf = useMemo(() => newestAsOf(quotes, session, false), [quotes, session])
+  // Dec 1: a '1m_live' quote brings its own session range, so only the other quotes of today ask for the bars (with
+  // every quote on 1m the bars are not read at all; without '1m_live' quotes this is `asOf`, as before).
+  const barsAsOf = useMemo(() => newestAsOf(quotes, session, true), [quotes, session])
   const { data: bars } = useQuery({
-    queryKey: ['live-bars', session, scope, asOf],
+    queryKey: ['live-bars', session, scope, barsAsOf],
     queryFn: () => batched(tickers, getSessionBarsBatch, ticker => getChartData(ticker, '1d', '5m')),
-    enabled: active && asOf !== null,
+    enabled: active && barsAsOf !== null,
     staleTime: Infinity,
     placeholderData: previous => previous,
   })

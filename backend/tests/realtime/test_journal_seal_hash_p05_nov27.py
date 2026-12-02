@@ -34,4 +34,5 @@ def test_no_seal_reads_the_whole_journal():
     source = inspect.getsource(roles)
     assert "hashlib.sha256(path.read_bytes()).hexdigest()\n" not in source          # the old sealing expressions
     assert "sealed_files_sha256=hashlib" not in source
-    assert source.count("sealed_files_sha256=_journal_file_sha256(path)") == 2
+    # Nov 30: both seals hash before their transaction (`sealed_files_sha256 = _journal_file_sha256(path)`).
+    assert source.count("sealed_files_sha256 = _journal_file_sha256(path)") == 2

@@ -112,19 +112,70 @@ _CHART_LINEAGE = (
 )
 
 
+# r203 (Dec 1, REALTIME_V2_TICKER_PAGE_SPLIT=ON): a release may name a workspace page by its parts (entry
+# `representation: SPLIT`). Such a page has no hot row of its own: its fast part (id derived from the page id; it holds
+# the page manifest and `chart_refs`) and its slow part (named by the fast part's `split` header; it holds
+# `evidence_index`) stand for it. Without such an entry the statements above run unchanged.
+_SPLIT_ENTRIES = (
+    "SELECT entry.value->>'snapshot_id' AS snapshot_id,entry.value->>'snapshot_key' AS ticker "
+    "FROM rt.portal_release_current AS pointer "
+    "JOIN rt.portal_releases AS release ON release.release_id=pointer.release_id AND release.cutoff=pointer.cutoff "
+    "CROSS JOIN LATERAL jsonb_array_elements(release.manifest->'snapshots') AS entry(value) "
+    "WHERE pointer.cohort_id=%s AND entry.value->>'snapshot_type'='TICKER_WORKSPACE_V1' "
+    "AND entry.value->>'representation'='SPLIT' ORDER BY 2"
+)
+_CURRENT_WORKSPACES_SPLIT = (
+    "current_workspaces AS (SELECT hot.snapshot_id,hot.snapshot_key AS ticker,hot.payload,hot.source_manifest "
+    "FROM rt.portal_release_current AS pointer "
+    "JOIN rt.portal_releases AS release ON release.release_id=pointer.release_id AND release.cutoff=pointer.cutoff "
+    "CROSS JOIN LATERAL jsonb_array_elements(release.manifest->'snapshots') AS entry(value) "
+    "JOIN rt.portal_snapshot_hot AS hot ON hot.snapshot_id=(entry.value->>'snapshot_id')::uuid "
+    "AND hot.cohort_id=pointer.cohort_id "
+    "WHERE pointer.cohort_id=%s AND entry.value->>'snapshot_type'='TICKER_WORKSPACE_V1' "
+    "AND COALESCE(entry.value->>'representation','FULL')<>'SPLIT' "
+    "UNION ALL SELECT part.page_id AS snapshot_id,fast.snapshot_key AS ticker,"
+    "jsonb_build_object('chart_refs',fast.payload->'chart_refs','evidence_index',slow.payload->'evidence_index') "
+    "AS payload,fast.source_manifest "
+    "FROM unnest(%s::uuid[],%s::uuid[]) AS part(page_id,fast_id) "
+    "JOIN rt.portal_snapshot_hot AS fast ON fast.snapshot_id=part.fast_id AND fast.cohort_id=%s "
+    "AND fast.snapshot_type='TICKER_PAGE_FAST_V1' AND fast.payload->'split'->>'page_snapshot_id'=part.page_id::text "
+    "JOIN rt.portal_snapshot_hot AS slow ON slow.snapshot_id=(fast.payload->'split'->>'slow_snapshot_id')::uuid "
+    "AND slow.cohort_id=fast.cohort_id AND slow.snapshot_type='TICKER_PAGE_SLOW_V1') "
+)
+
+
+def _split_pages(cursor, cohort: str):
+    """[(page id, fast part id, ticker)] of the current release's workspaces named by their parts."""
+    from realtime.ticker_page_split import fast_snapshot_id
+
+    return [(row["snapshot_id"], str(fast_snapshot_id(row["snapshot_id"])), row["ticker"])
+            for row in query_rows(cursor, _SPLIT_ENTRIES, (cohort,))]
+
+
 def by_reference_integrity(cursor, cohort: str) -> dict:
     """Do the current workspaces' references still resolve? Evidence ids must exist with the pinned type and
     payload hash; each chart group's count and chain digest must equal its published lineage head (a bar
-    revised or retired since publication shows up here as drift, and the reader refuses that chart)."""
-    evidence = query_rows(cursor, _EVIDENCE_REFERENCES, (cohort, cohort))
-    groups = query_rows(cursor, _CHART_LINEAGE, (cohort,))
+    revised or retired since publication shows up here as drift, and the reader refuses that chart).
+
+    r203: pages named by their parts are audited through them (`split_workspaces`; a page whose parts are missing is
+    listed in `split_workspaces_without_parts`)."""
+    split = _split_pages(cursor, cohort)
+    if split:
+        pages, parts = [page for page, _fast, _ticker in split], [fast for _page, fast, _ticker in split]
+        workspaces = (cohort, pages, parts, cohort)
+        evidence = query_rows(cursor, _EVIDENCE_REFERENCES.replace(_CURRENT_WORKSPACES, _CURRENT_WORKSPACES_SPLIT),
+                              (*workspaces, cohort))
+        groups = query_rows(cursor, _CHART_LINEAGE.replace(_CURRENT_WORKSPACES, _CURRENT_WORKSPACES_SPLIT), workspaces)
+    else:
+        evidence = query_rows(cursor, _EVIDENCE_REFERENCES, (cohort, cohort))
+        groups = query_rows(cursor, _CHART_LINEAGE, (cohort,))
     drifted = [
         {"ticker": row["ticker"], "interval": row["chart_interval"], "published_count": row["published_count"],
          "current_count": row["current_count"]}
         for row in groups
         if row["current_count"] != row["published_count"] or row["current_chain"] != row["published_chain"]
     ]
-    return {
+    report = {
         "workspaces": len({row["ticker"] for row in (*evidence, *groups)}),
         "evidence_referenced": sum(row["referenced"] for row in evidence),
         "evidence_missing": sum(row["missing"] for row in evidence),
@@ -133,6 +184,12 @@ def by_reference_integrity(cursor, cohort: str) -> dict:
         "chart_groups": len(groups),
         "chart_groups_drifted": drifted,
     }
+    if split:
+        audited = {row["ticker"] for row in (*evidence, *groups)}
+        report.update(split_workspaces=len(split),
+                      split_workspaces_without_parts=sorted(ticker for _page, _fast, ticker in split
+                                                            if ticker not in audited))
+    return report
 
 
 def _scale(rows) -> list[dict]:

@@ -76,13 +76,21 @@ P8_ROLE_STOP_SECONDS = 60
 # OFF (default): 60 s as before for every role.
 P8_WINDOW_CLAIMED_STOP_SECONDS = 170
 P8_ROLE_STOP_POLL_SECONDS = 5
+# Nov 30 2026: at every session end since at least Nov 18 the INGRESS, MARKET_STATE and FLOW roles raised "did not stop
+# within its bound" and Docker restarted them: INGRESS hashes the whole ~10-11 GB journal before it seals it (while the
+# acquisition runs its own full PRAGMA quick_check over the same file), and MARKET_STATE / FLOW wait for that seal. When
+# the stop is the session window's own end (not a SIGTERM), these roles get this drain bound instead of 60 s; the lease
+# is still renewed every P8_ROLE_STOP_POLL_SECONDS. A SIGTERM stop keeps 60 s (the compose stop grace).
+P8_ROLE_DRAIN_STOP_SECONDS = 600
 
 
-def _role_stop_seconds(kind, environment) -> int:
+def _role_stop_seconds(kind, environment, *, window_ended: bool = False) -> int:
     # G102 R90 safe stop: permanent on the window since r189 (was REALTIME_V3_WINDOW_SAFE_STOP=ON there).
-    if kind is not AdvancedOptionsProcessKind.WINDOW:
-        return P8_ROLE_STOP_SECONDS
-    return P8_WINDOW_CLAIMED_STOP_SECONDS
+    if kind is AdvancedOptionsProcessKind.WINDOW:
+        return P8_WINDOW_CLAIMED_STOP_SECONDS
+    if window_ended:
+        return P8_ROLE_DRAIN_STOP_SECONDS
+    return P8_ROLE_STOP_SECONDS
 
 
 P8_EFFECT_DENIALS = {
@@ -2205,9 +2213,11 @@ def run_p8_docker_service(
         if lease is None:
             raise RuntimeError(f"P8 {kind.value} lease ownership changed")
         role_thread.start()
+        window_ended = False
         while not stop.is_set():
             observed = _utc(clock(), "clock")
             if observed >= window_stop:
+                window_ended = True
                 stop.set()
                 break
             with connection:
@@ -2269,8 +2279,16 @@ def run_p8_docker_service(
         # B14a (Nov 6): at the 21:05 decision stop all four roles outlived a 10 s join (one ingress pass writes the
         # session row and snapshots the journal) and restarted with an error. Wait up to P8_ROLE_STOP_SECONDS,
         # renewing the lease so the role's last writes keep their owner epoch.
-        stop_seconds = _role_stop_seconds(kind, service_environment)
-        if stop_seconds != P8_ROLE_STOP_SECONDS:
+        stop_seconds = _role_stop_seconds(kind, service_environment, window_ended=window_ended)
+        if stop_seconds == P8_ROLE_DRAIN_STOP_SECONDS:
+            print(json.dumps({
+                "event": "p8_role_session_end_drain",
+                "kind": kind.value,
+                "observed_at": _utc(clock(), "clock").isoformat(),
+                "role_alive": role_thread.is_alive(),
+                "bound_seconds": stop_seconds,
+            }, sort_keys=True), flush=True)
+        elif stop_seconds != P8_ROLE_STOP_SECONDS:
             # G102 R90 (WINDOW with REALTIME_V3_WINDOW_SAFE_STOP=ON only): when the service loop saw the stop.
             print(json.dumps({
                 "event": "p8_window_service_stop",

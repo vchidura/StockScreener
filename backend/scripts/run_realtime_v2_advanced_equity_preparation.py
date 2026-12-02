@@ -484,9 +484,10 @@ def main(argv=None):
                 poll_seconds=args.poll_seconds,
                 now=_now(),
             )
+            rollover_progressed = False
             if result.status == "IDLE" and _now() >= next_rollover_at:
                 rollover_result = _run_rollover(rollover)
-                progressed = rollover_result == "PROGRESSED"
+                progressed = rollover_progressed = rollover_result == "PROGRESSED"
                 next_rollover_at = _now() + timedelta(
                     seconds=(
                         COMPLETED_CHUNK_PAUSE_SECONDS
@@ -497,7 +498,10 @@ def main(argv=None):
                 if progressed:
                     wait_seconds = COMPLETED_CHUNK_PAUSE_SECONDS
             # The end-of-day maintenance slot. Idle only, so never during a session.
-            if result.status == "IDLE" and _now() >= next_fed_calendar_at:
+            # Nov 30 2026: not while the post-close rollover is progressing. The rollover does one action per pass, so the
+            # first idle pass after the close ran one 1D action and then this slot (fed, earnings ~5 min, fundamentals)
+            # held the other 293 1D / 1MO actions until 21:12; R77's last close attempt is ~38 min after the close.
+            if result.status == "IDLE" and _now() >= next_fed_calendar_at and not rollover_progressed:
                 print(json.dumps(
                     run_fed_calendar_refresh(provider, clock=_now),
                     sort_keys=True,

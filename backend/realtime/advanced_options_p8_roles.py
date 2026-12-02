@@ -145,7 +145,7 @@ from .database_access_v2 import (
     V2ConnectionProvider,
 )
 from .materialization import MaterializerShardMap, initial_materializer_state
-from .options_late_start import options_late_start_point
+from .options_late_start import options_late_start_point, p8_state_at_activation_mode
 from .journal import PersistentRawJournalReader, RawJournalReader
 from .migrations import EXPECTED_V2_DATABASE_NAME
 from .normalizer import InstrumentAdmission, NORMALIZER_VERSION
@@ -965,15 +965,52 @@ def _wait_v3_binding(provider, binding, bundle, stop_event):
     raise RuntimeError("P8 role stopped before exact E binding")
 
 
+_STATE_AT_ACTIVATION_KINDS = (
+    AdvancedOptionsProcessKind.MARKET_STATE,
+    AdvancedOptionsProcessKind.FLOW,
+)
+
+
 def _v3_role_binding(
     provider,
     binding,
     bundle,
     stop_event,
     kind: AdvancedOptionsProcessKind,
+    *,
+    state_at_activation: str = "OFF",
 ):
+    """The binding a resident role runs with. INGRESS: the attached template at once. MARKET_STATE / FLOW: the first
+    window already released (`_wait_v3_binding`, which waits for one).
+
+    r202 optact, REALTIME_V3_P8_STATE_AT_ACTIVATION=BIND or ON (`state_at_activation`): MARKET_STATE / FLOW look once;
+    a window already released is used exactly as before (a restart in the session), else they take the attached
+    template, as INGRESS does, and start now instead of at that window's release. The loops are session-scoped
+    (targets, hold and completions come from the session authorization; the binding gives only session-level identity:
+    cohort, plan, journal, contracts and shard map), and at the session's first attach the template IS the binding the
+    wait would return at the first release (the same per-E production binding of the same window)."""
     if kind is AdvancedOptionsProcessKind.INGRESS:
         return binding
+    if state_at_activation in ("BIND", "ON") and kind in _STATE_AT_ACTIVATION_KINDS:
+        from .advanced_options_p8_production import (
+            load_v3_pending_window_bindings,
+        )
+
+        released = load_v3_pending_window_bindings(
+            provider=provider,
+            binding=binding,
+            bundle=bundle,
+            available_at=datetime.now(UTC),
+        )
+        chosen = released[0] if released else binding
+        _LOGGER.warning(
+            "P8_STATE_AT_ACTIVATION mode=%s kind=%s bound=%s window_id=%s",
+            state_at_activation,
+            kind.value,
+            "RELEASED_WINDOW" if released else "ATTACHED_TEMPLATE",
+            chosen.window_id,
+        )
+        return chosen
     return _wait_v3_binding(
         provider,
         binding,
@@ -1320,13 +1357,16 @@ def _run_v3_acquisition_observer(
         raw_offset=last_raw_offset,
         event_offset=last_event_offset,
     ):
+        # Nov 30: hash the ~10-11 GB journal before the transaction, not inside it (minutes of I/O at the session end
+        # held the seal transaction open); same digest, the transaction now only writes the seal.
+        sealed_files_sha256 = _journal_file_sha256(path)
         with provider.transaction(APP_ROLE) as unit:
             seal_advanced_journal_cursor(
                 unit.cursor,
                 registration.journal_generation,
                 raw_committed_offset=last_raw_offset,
                 normalized_committed_offset=last_event_offset,
-                sealed_files_sha256=_journal_file_sha256(path),
+                sealed_files_sha256=sealed_files_sha256,
                 checked_at=datetime.now(UTC),
             )
     return {
@@ -1757,13 +1797,14 @@ def _run_ingress(
     }
     if channels != {MarketChannel.TRADE, MarketChannel.QUOTE}:
         raise RuntimeError("P8 ingress did not capture exact T/Q membership")
+    sealed_files_sha256 = _journal_file_sha256(path)  # Nov 30: outside the transaction (see the observer seal)
     with provider.transaction(APP_ROLE) as unit:
         seal_advanced_journal_cursor(
             unit.cursor,
             registration.journal_generation,
             raw_committed_offset=final.last_raw_offset,
             normalized_committed_offset=final.last_event_offset,
-            sealed_files_sha256=_journal_file_sha256(path),
+            sealed_files_sha256=sealed_files_sha256,
             checked_at=datetime.now(UTC),
         )
     evidence = {
@@ -4479,6 +4520,12 @@ def run_p8_role(
 ):
     if state_observer is not None and not callable(state_observer):
         raise TypeError("P8 role state observer is invalid")
+    # r202 optact: read before any wait or database work, so an invalid value refuses the role at its start.
+    state_at_activation = (
+        p8_state_at_activation_mode(environment)
+        if kind in _STATE_AT_ACTIVATION_KINDS
+        else "OFF"
+    )
     v3 = (
         bundle.get("orchestration", {}).get("catalog_version")
         == STAGE_CATALOG_VERSION_V5
@@ -4581,6 +4628,7 @@ def run_p8_role(
                 bundle,
                 stop_event,
                 kind,
+                state_at_activation=state_at_activation,
             )
             if state_observer is not None:
                 state_observer(

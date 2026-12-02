@@ -3,7 +3,7 @@ revision's companies.
 
 When (R10, Nov 11): the preparation role checks in its first idle slot after a start and then every 30 minutes
 (`FED_CALENDAR_CHECK_INTERVAL`); it fetches only when due (`fundamentals_refresh_due_cursor`: a company without valid
-coverage, or whose newest check predates the last completed close), and a failed fetch waits
+coverage through the coming session's close, or whose newest check predates the last completed close), and a failed fetch waits
 `FUNDAMENTALS_RETRY_BACKOFF` (1 hour). So it normally runs once after each close, but a start or deploy before the open
 whose coverage predates the last close fetches statements at once (about 4 provider requests).
 
@@ -29,7 +29,7 @@ from .contracts import canonical_sha256
 from research.gics_sectors import effective_sector
 from .database_access_v2 import APP_ROLE
 from .earnings_calendar_refresh import _universe, desired_equity_members_cursor
-from .fed_calendar_refresh import latest_completed_session_close
+from .fed_calendar_refresh import coming_session_close, coverage_valid_until, latest_completed_session_close
 from .reference_adapters import _fundamental_report_fact
 from .reference_facts import ReferenceFact, ReferenceFactRelation
 from .reference_repository import persist_reference_facts_cursor
@@ -152,10 +152,13 @@ def fundamentals_refresh_due_cursor(cursor, *, now: datetime, calendar: OptionEx
                                                                            values))
         rows[str(row["security_id"])] = row
     last_close = latest_completed_session_close(now, calendar)
+    # Nov 30: due also when the coverage ends before the coming close (an early-close Friday's 3-day coverage ran out
+    # at 18:12 on Monday, inside the session, where the idle-slot refresh cannot renew it).
+    coming_close = coming_session_close(now, calendar)
     for security in securities.values():
         row = rows.get(str(security.security_id)) or {}
         checked, valid = row.get("checked_at"), row.get("valid_until")
-        if checked is None or valid is None or valid <= now or checked < last_close:
+        if checked is None or valid is None or valid <= coming_close or checked < last_close:
             return True
     return False
 
@@ -181,7 +184,7 @@ def refresh_fundamentals(provider, *, clock: Callable[[], datetime], transport,
         fetch_balance_sheets=transport.fetch_balance_sheets,
         fetch_cash_flow_statements=transport.fetch_cash_flow_statements,
         fetch_filing_index=transport.fetch_filing_index,
-        created_at=now, valid_until=now + FUNDAMENTALS_VALIDITY,
+        created_at=now, valid_until=coverage_valid_until(now, exchange, FUNDAMENTALS_VALIDITY),
     )
     with provider.transaction(APP_ROLE) as unit:
         persist_reference_facts_cursor(unit.cursor, facts)

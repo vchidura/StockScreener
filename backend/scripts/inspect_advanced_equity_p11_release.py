@@ -18,6 +18,7 @@ from realtime.contracts import canonical_sha256  # noqa: E402
 from realtime.reference_continuity import (  # noqa: E402
     source_manifest_identity_cursor,
 )
+from realtime.ticker_page_split import fast_snapshot_id  # noqa: E402
 from realtime.ticker_projection import TICKER_WORKSPACE_VERSION  # noqa: E402
 from realtime.ticker_repository import publication_source_cutoff  # noqa: E402
 from scripts.prepare_advanced_equity_p11_publication_authority import (  # noqa: E402
@@ -41,7 +42,8 @@ def main(argv=None) -> int:
             cursor = unit.cursor
             cursor.execute(
                 "SELECT release.cohort_id::text,release.cutoff,"
-                "entry.value->>'snapshot_id' AS snapshot_id "
+                "entry.value->>'snapshot_id' AS snapshot_id,"
+                "entry.value->>'representation' AS representation "
                 "FROM rt.portal_releases AS release "
                 "CROSS JOIN LATERAL jsonb_array_elements("
                 "release.manifest->'snapshots') AS entry(value) "
@@ -57,6 +59,13 @@ def main(argv=None) -> int:
             release = cursor.fetchone()
             if release is None:
                 raise ValueError("P11 release ticker entry is unavailable")
+            # r203: a page the release names by its parts is read from its fast part, which holds the page
+            # manifest and quote (same identity predicates).
+            split = release.get("representation") == "SPLIT"
+            body_id = (
+                str(fast_snapshot_id(release["snapshot_id"])) if split
+                else release["snapshot_id"]
+            )
             cursor.execute(
                 "SELECT catalog.snapshot_id::text,"
                 "catalog.provider_tier,catalog.source_generation,"
@@ -76,7 +85,7 @@ def main(argv=None) -> int:
                 "LEFT JOIN rt.cohort_history_bindings AS binding "
                 "ON binding.target_cohort_id=cohort.cohort_id "
                 "WHERE catalog.snapshot_id=%s",
-                (release["snapshot_id"],),
+                (body_id,),
             )
             row = cursor.fetchone()
             if row is None:
@@ -138,7 +147,12 @@ def main(argv=None) -> int:
             == int(row["source_generation"])
         ),
     }
+    split_fields = (
+        {"representation": "SPLIT", "page_snapshot_id": release["snapshot_id"]}
+        if split else {}
+    )
     print(json.dumps({
+        **split_fields,
         "release_id": str(args.release_id),
         "snapshot_id": str(row["snapshot_id"]),
         "ticker": args.ticker.strip().upper(),

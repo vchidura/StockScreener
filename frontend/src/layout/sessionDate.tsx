@@ -31,6 +31,12 @@ type SessionDateStore = {
   dataInterval: string | null
   /** Today while its session runs, on pages that read live windows. Null otherwise. */
   runningSession: string | null
+  /**
+   * Dec 1: the session live prices follow on those pages: `runningSession`, or from the open the API's
+   * `running_session` (REALTIME_V2_API_LIVE_1M_QUOTES=ON) before today's first window publishes. Date pickers and the
+   * pages' own session logic keep `runningSession`.
+   */
+  liveSession: string | null
 }
 
 /**
@@ -84,6 +90,9 @@ export function SessionDateProvider({ children, enabled = true }: { children: Re
   const followsRunningSession = isTicker || isAllTickers || isPattern
   const sessions = useMemo(() => listedSessions(data, followsRunningSession), [data, followsRunningSession])
   const runningSession = followsRunningSession && data?.current_is_session_close === false ? data.current_session ?? null : null
+  // Dec 1: the rule of livePrices.runningSessionOf (kept here without importing the price services).
+  const liveSession = !followsRunningSession ? null
+    : typeof data?.running_session === 'string' && data.running_session ? data.running_session : runningSession
 
   // Switching interval can strand the pinned session: today exists for 5m but not yet for 1d.
   useEffect(() => {
@@ -146,7 +155,8 @@ export function SessionDateProvider({ children, enabled = true }: { children: Re
     dataAsOf: data?.data_as_of ?? null,
     dataInterval: data?.data_interval ?? null,
     runningSession,
-  }), [pinned, date, sessions, index, step, reset, choose, isStrategy, isTicker, isPattern, isAllTickers, persistedSelection, error, isFetching, selectedInterval, requestInterval, data, runningSession])
+    liveSession,
+  }), [pinned, date, sessions, index, step, reset, choose, isStrategy, isTicker, isPattern, isAllTickers, persistedSelection, error, isFetching, selectedInterval, requestInterval, data, runningSession, liveSession])
 
   return <SessionDateContext.Provider value={value}>{children}</SessionDateContext.Provider>
 }

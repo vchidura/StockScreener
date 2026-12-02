@@ -37,8 +37,11 @@ from .worker_database import RealtimeProcessDatabase
 
 
 MAX_PORTAL_SNAPSHOT_BATCH = 100
-# Per-ticker workspaces are hot only; a session-close release never embeds them.
-PER_TICKER_SNAPSHOT_TYPES = frozenset({"TICKER_PAGE", "TICKER_WORKSPACE_V1"})
+# Per-ticker workspaces are hot only; a session-close release never embeds them. r203: so are the parts a split
+# workspace page is stored as (ticker_page_split: TICKER_PAGE_FAST_V1 per page, TICKER_PAGE_SLOW_V1 per ticker).
+PER_TICKER_SNAPSHOT_TYPES = frozenset({
+    "TICKER_PAGE", "TICKER_WORKSPACE_V1", "TICKER_PAGE_FAST_V1", "TICKER_PAGE_SLOW_V1",
+})
 
 
 def _utc(value: datetime, name: str) -> datetime:

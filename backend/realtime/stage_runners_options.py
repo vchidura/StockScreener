@@ -97,7 +97,12 @@ from .orchestration_repository import (
     CycleReceiptSpec,
 )
 from .runner_environment import RunnerEnvironment
-from .options_late_start import WARMING_LATE_START, options_checkpoint_stale, options_late_start_point
+from .options_late_start import (
+    WARMING_LATE_START,
+    options_checkpoint_stale,
+    options_journal_start_point,
+    options_late_start_point,
+)
 from .stage_orchestrator import StageCancelled, StageContext, StageOutcome, StageRunner
 from .stage_runners_equity import STAGE_CANCELLED
 from .stage_graph import STAGE_CATALOG_VERSION_V4, STAGE_CATALOG_VERSION_V5
@@ -906,7 +911,9 @@ def _start_session(environment: RunnerEnvironment, settings: OptionsFlowSettings
         # (The G102 R67 follow-up first-frame start, REALTIME_V3_CONSUMER_START_FROM_FIRST_FRAME, is removed in switch
         # batch 2: it never applied live.)
         if late_start:
-            point = options_late_start_point(source_path)
+            # r202 optact: REALTIME_V3_P8_STATE_AT_ACTIVATION=ON and a journal at most 10 minutes old give (journal
+            # start, 0, 0), the normal start at the first frame; None otherwise, and the late start runs as before.
+            point = options_journal_start_point(source_path) or options_late_start_point(source_path)
             if point[1] > 0:
                 start_offset = point[1]
                 late_cutoff = point[0]

@@ -1,7 +1,7 @@
 """P4C stored Advanced Options projections and inert publisher handoff."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time as clock_time, timedelta, timezone
@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import re
+from threading import Lock
 from typing import Mapping
 from uuid import NAMESPACE_URL, UUID, uuid5
 from zoneinfo import ZoneInfo
@@ -2607,6 +2608,29 @@ def _stored_page_row(row):
     return dict(zip(names, row, strict=True))
 
 
+# Dec 1 (r202, REALTIME_V2_API_READ_CACHE_V2=ON): the verified page payloads of the newest releases (~3.5 MB of JSON
+# text each), so a read of a release already loaded neither fetches nor hashes its three page artifacts again.
+PAGE_RELEASE_CACHE_SIZE = 4
+_PAGE_RELEASE_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
+_PAGE_RELEASE_CACHE_GUARD = Lock()
+
+
+def _cached_page_release(key):
+    with _PAGE_RELEASE_CACHE_GUARD:
+        value = _PAGE_RELEASE_CACHE.get(key)
+        if value is not None:
+            _PAGE_RELEASE_CACHE.move_to_end(key)
+        return value
+
+
+def _keep_page_release(key, value) -> None:
+    with _PAGE_RELEASE_CACHE_GUARD:
+        _PAGE_RELEASE_CACHE[key] = value
+        _PAGE_RELEASE_CACHE.move_to_end(key)
+        while len(_PAGE_RELEASE_CACHE) > PAGE_RELEASE_CACHE_SIZE:
+            _PAGE_RELEASE_CACHE.popitem(last=False)
+
+
 def load_advanced_options_page_release_cursor(
     cursor,
     *,
@@ -2620,6 +2644,39 @@ def load_advanced_options_page_release_cursor(
         raise ValueError("Advanced Options page artifact kind is invalid")
     checked = _utc(available_by, "available_by")
     exact_cutoff = _utc(release_cutoff, "release_cutoff")
+    from .read_cache_v2 import read_cache_v2_enabled
+
+    if not read_cache_v2_enabled():
+        verified = _verified_page_release_cursor(
+            cursor, cohort_id=cohort_id, checked=checked, release_id=release_id, exact_cutoff=exact_cutoff)
+        return None if verified is None else _page_release_answer(verified, artifact_kind, checked)
+    # Dec 1 (r202): a release's rows and page snapshots never change once published, so its verified payloads are
+    # kept by (cohort, release, cutoff). Each read gets its own copy of the page it reads, and the release is visible
+    # only from its cutoff, as the statement below makes it.
+    key = (str(cohort_id), str(release_id), exact_cutoff)
+    kept = _cached_page_release(key)
+    if kept is None:
+        verified = _verified_page_release_cursor(
+            cursor, cohort_id=cohort_id, checked=checked, release_id=release_id, exact_cutoff=exact_cutoff)
+        if verified is None:
+            return None
+        try:  # kept as JSON text: each later read decodes its own copy (faster than a deep copy)
+            texts = {kind: json.dumps(payload, separators=(",", ":"), allow_nan=False)
+                     for kind, payload in verified["payloads"].items()}
+        except (TypeError, ValueError):  # not plain JSON: served as loaded, never kept
+            return _page_release_answer(verified, artifact_kind, checked)
+        _keep_page_release(key, dict(verified, payloads=texts))
+        return _page_release_answer(verified, artifact_kind, checked)
+    if _utc(kept["first"]["cutoff"], "release cutoff") > checked:
+        return None
+    return _page_release_answer(dict(kept, payloads={artifact_kind: json.loads(kept["payloads"][artifact_kind])}),
+                                artifact_kind, checked)
+
+
+def _verified_page_release_cursor(cursor, *, cohort_id, checked, release_id, exact_cutoff):
+    """The release's three page artifacts, read and verified (`load_advanced_options_page_release_cursor` before
+    Dec 1): None when the release is not visible at `checked`, else the release identity, the payloads, each
+    artifact's valid_until and snapshot id, and the one scope digest."""
     cursor.execute(
         "SELECT release.release_id,release.cutoff,release.session_date,"
         "release.provider_tier,release.manifest,"
@@ -2729,8 +2786,20 @@ def load_advanced_options_page_release_cursor(
         raise AdvancedOptionsPageUnavailable(
             "Advanced Options full page artifacts changed release scope"
         )
-    selected = by_type[OPTIONS_PAGE_SNAPSHOT_TYPES[artifact_kind]]
-    valid_until = valid_until_by_kind[artifact_kind]
+    return {
+        "first": {key: first[key] for key in ("release_id", "cutoff", "manifest_sha256", "session_date")},
+        "payloads": payloads,
+        "valid_until_by_kind": valid_until_by_kind,
+        "snapshot_ids": {kind: str(by_type[snapshot_type]["snapshot_id"])
+                         for kind, snapshot_type in OPTIONS_PAGE_SNAPSHOT_TYPES.items()},
+        "scope_sha256": next(iter(scope_sha256s)),
+    }
+
+
+def _page_release_answer(verified, artifact_kind, checked):
+    """(the page publication of `artifact_kind`, the retained release envelope at `checked`) of a verified release."""
+    first = verified["first"]
+    valid_until = verified["valid_until_by_kind"][artifact_kind]
     staleness_seconds = max(
         0,
         int((checked - valid_until).total_seconds()),
@@ -2741,13 +2810,13 @@ def load_advanced_options_page_release_cursor(
         "ALERTS": AdvancedOptionsAlertsPagePublication,
     }
     return (
-        publication_types[artifact_kind](payloads[artifact_kind]),
+        publication_types[artifact_kind](verified["payloads"][artifact_kind]),
         {
             "release_id": str(first["release_id"]),
             "cutoff": first["cutoff"],
             "manifest_sha256": first["manifest_sha256"],
-            "scope_sha256": next(iter(scope_sha256s)),
-            "snapshot_id": str(selected["snapshot_id"]),
+            "scope_sha256": verified["scope_sha256"],
+            "snapshot_id": verified["snapshot_ids"][artifact_kind],
             "retained_session_date": first["session_date"].isoformat(),
             "valid_until": valid_until.isoformat(),
             "checked_at": checked.isoformat(),

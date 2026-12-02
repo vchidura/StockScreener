@@ -1330,7 +1330,23 @@ export interface LatestQuote {
   change_percent: number | null
   as_of: string
   trade_date: string
-  source: '5m' | '1h' | 'daily'
+  // '5m_store': today's newest stored 5m close; '1m_live' (Dec 1, REALTIME_V2_API_LIVE_1M_QUOTES=ON): today's newest
+  // final 1m close, with the day's bar so far in `session_bar`.
+  source: '5m' | '1h' | 'daily' | '5m_store' | '1m_live'
+  session_bar?: LiveSessionBar
+}
+
+/** Dec 1: the running session's bar so far, from the same final 1m bars as a '1m_live' quote. */
+export interface LiveSessionBar {
+  time: number
+  open: number
+  high: number
+  low: number
+  close: number
+  volume: number
+  forming: boolean
+  as_of: string
+  minute_bars: number
 }
 
 export interface FundamentalReport {
@@ -2110,6 +2126,9 @@ export interface TradingSessionsResponse {
   sessions: string[]
   current_session?: string
   current_is_session_close?: boolean
+  // Dec 1 (All Tickers / Pattern Watch session lists, REALTIME_V2_API_LIVE_1M_QUOTES=ON): the exchange session open at
+  // the read clock, from its open, whatever publication is current. Absent outside a session or with the switch OFF.
+  running_session?: string | null
   data_as_of: string | null
   data_interval: string | null
 }

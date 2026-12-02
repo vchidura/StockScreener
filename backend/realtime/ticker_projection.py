@@ -1961,3 +1961,98 @@ def produce_realtime_ticker_workspace_summary(
         source_generation=inputs.source_generation, source_manifest=manifest,
         payload=payload, generated_at=inputs.cutoff,
     )
+
+
+# r202 (Dec 1): REALTIME_V2_TICKER_QUOTES_SNAPSHOT (OFF|ON), read by the process that publishes a window, when it
+# persists the cycle (`ticker_repository.persist_realtime_ticker_cycle_cursor`). ON adds one platform-wide
+# TICKER_QUOTES_V1 snapshot to the window's release (about 1 KB per member): per published workspace the payload
+# fields the batch quote and 5m chart reads take, with the workspace's snapshot id and hashes. The API
+# (REALTIME_V2_API_BATCH_READ_MODEL, `ticker_batch_reads.read_members_compact`) answers `/api/stocks/quotes` and
+# `/api/stocks/session-bars` from it instead of loading every member's payload after each publication, and serves a
+# member from it only while the release names exactly that workspace. Unset / OFF: nothing is built or written.
+TICKER_QUOTES_VERSION = "TICKER_QUOTES_V1"
+TICKER_QUOTES_SNAPSHOT_SWITCH = "REALTIME_V2_TICKER_QUOTES_SNAPSHOT"
+TICKER_QUOTES_CHART_INTERVAL = "5m"  # the batch chart route (`/api/stocks/session-bars`) serves only 5m
+
+
+def ticker_quotes_snapshot_enabled(environ=None) -> bool:
+    raw = (os.environ if environ is None else environ).get(TICKER_QUOTES_SNAPSHOT_SWITCH)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "ON"):
+        raise ValueError(f"{TICKER_QUOTES_SNAPSHOT_SWITCH} must be OFF or ON, not {raw!r}")
+    return value == "ON"
+
+
+def _ticker_quotes_chart(payload, manifest):
+    """What the 5m chart read takes from a workspace (`ticker_batch_reads._Batch.charts`): its 5m chart reference and
+    market time, the two missing-producer keys the gap fallback looks at, and the 5m lineage-head group(s). None when
+    the workspace embeds its charts or its lineage head does not verify: the reader then loads that member's payload,
+    which answers (or refuses) as before."""
+    interval = TICKER_QUOTES_CHART_INTERVAL
+    refs, lineage = payload.get("chart_refs"), manifest.get("bar_lineage")
+    if not isinstance(refs, dict) or not isinstance(lineage, dict):
+        return None
+    groups = lineage.get("groups")
+    if not isinstance(groups, dict) or canonical_sha256(groups) != lineage.get("sha256"):
+        return None
+    keys = {chart_group_key(interval)}
+    if isinstance(refs.get(interval), str):
+        keys.add(refs[interval])
+    times, missing = payload.get("chart_market_times"), payload.get("missing_producers")
+    return dict(
+        chart_refs={key: value for key, value in refs.items() if key == interval},
+        chart_market_times=None if not isinstance(times, dict) else {
+            key: value for key, value in times.items() if key == interval},
+        missing_producers=None if not isinstance(missing, dict) else {
+            key: value for key, value in missing.items() if key in ("raw_history", f"chart:{interval}")},
+        groups={key: groups[key] for key in sorted(keys) if key in groups},
+    )
+
+
+def ticker_quotes_member(snapshot):
+    """One member of TICKER_QUOTES_V1, from its workspace snapshot exactly as it is persisted."""
+    payload, manifest = snapshot.payload, snapshot.source_manifest
+    reference = manifest["reference"]
+    return dict(
+        ticker=snapshot.snapshot_key, snapshot_id=str(snapshot.snapshot_id),
+        source_manifest_sha256=snapshot.source_manifest_sha256, payload_sha256=snapshot.payload_sha256,
+        provider_tier=manifest["provider_tier"],
+        reference=dict(instrument_id=reference["instrument_id"], security_id=str(reference["security_id"]),
+                       ticker=reference["ticker"]),
+        payload=dict(ticker=payload["ticker"], quote=payload["quote"]),
+        chart_5m=_ticker_quotes_chart(payload, manifest),
+    )
+
+
+def produce_realtime_ticker_quotes_snapshot(inputs, snapshots, summary):
+    """TICKER_QUOTES_V1 for one window: every workspace of `snapshots` (the cycle's, as persisted) by ticker. It names
+    the window's summary snapshot; the reader trusts no member row without its own release entry."""
+    snapshots = tuple(sorted(snapshots, key=lambda snapshot: snapshot.snapshot_key))
+    if (
+        not snapshots
+        or len({snapshot.snapshot_key for snapshot in snapshots}) != len(snapshots)
+        or any(snapshot.snapshot_type != TICKER_WORKSPACE_VERSION or snapshot.cohort_id != inputs.cohort_id
+               for snapshot in snapshots)
+    ):
+        raise ValueError("Ticker quotes snapshot requires unique workspaces of the cycle's cohort")
+    members = [ticker_quotes_member(snapshot) for snapshot in snapshots]
+    workspaces = [dict(ticker=member["ticker"], snapshot_id=member["snapshot_id"],
+                       payload_sha256=member["payload_sha256"]) for member in members]
+    payload = dict(
+        version=TICKER_QUOTES_VERSION, cohort_id=str(inputs.cohort_id), session=str(inputs.session),
+        generated_at=inputs.cutoff.isoformat(), chart_interval=TICKER_QUOTES_CHART_INTERVAL,
+        summary=dict(snapshot_id=str(summary.snapshot_id), payload_sha256=summary.payload_sha256),
+        members=members, provider_fetch_performed=False, execution_permission=False,
+    )
+    manifest = dict(
+        version=TICKER_QUOTES_VERSION, cohort_id=str(inputs.cohort_id), provider_tier=inputs.provider_tier.value,
+        source_generation=inputs.source_generation, source_manifest_sha256=inputs.source_manifest_sha256,
+        workspace_set=workspace_set(workspaces),
+    )
+    require_bounded_manifest(manifest, name="Ticker quotes snapshot")
+    return build_portal_snapshot(
+        cohort_id=inputs.cohort_id, provider_tier=inputs.provider_tier,
+        snapshot_type=TICKER_QUOTES_VERSION, snapshot_key="PLATFORM",
+        source_generation=inputs.source_generation, source_manifest=manifest,
+        payload=payload, generated_at=inputs.cutoff,
+    )

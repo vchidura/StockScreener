@@ -159,6 +159,8 @@ def prepare_portal_projection_output(
         cutoff=cutoff,
         known_by=job.available_at,
         source_generation=generation,
+        # r203: this job never publishes its cycle, so it writes no page parts (REALTIME_V2_TICKER_PAGE_SPLIT).
+        split_pages=False,
     )
     inputs_sha256(cycle.inputs)
 

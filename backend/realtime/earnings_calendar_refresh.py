@@ -26,7 +26,7 @@ from options.calendar import OptionExchangeCalendar
 
 from .contracts import EQUITY_VALIDATION_UNIVERSE, UniverseManifest
 from .database_access_v2 import APP_ROLE
-from .fed_calendar_refresh import latest_completed_session_close
+from .fed_calendar_refresh import coming_session_close, coverage_valid_until, latest_completed_session_close
 from .historical_reference_backfill import ETF_TICKERS
 from .reference_adapters import FinnhubReferenceAdapter
 from .reference_repository import persist_reference_facts_cursor
@@ -95,7 +95,9 @@ def earnings_calendar_refresh_due_cursor(
     )
     row = cursor.fetchone()
     checked_at, valid_until = (row[0], row[1]) if row is not None else (None, None)
-    if checked_at is None or valid_until is None or valid_until <= now:
+    # Nov 30: due also when the coverage ends before the coming close (see fed_calendar_refresh.COVERAGE_CLOSE_MARGIN).
+    coming_close = coming_session_close(now, calendar)
+    if checked_at is None or valid_until is None or valid_until <= coming_close:
         return True
     if checked_at < latest_completed_session_close(now, calendar):
         return True
@@ -108,7 +110,7 @@ def earnings_calendar_refresh_due_cursor(
         "WHERE coverage.security_id=revision.security_id AND coverage.event_type='EARNINGS' "
         "AND coverage.source=%s AND coverage.verdict IN ('COVERED','KNOWN_NO_EVENT') "
         "AND coverage.checked_at<=%s AND coverage.valid_until>%s)",
-        (list(companies), EARNINGS_CALENDAR_SOURCE, now, now),
+        (list(companies), EARNINGS_CALENDAR_SOURCE, now, coming_close),
     )
     return bool(cursor.fetchall())
 
@@ -138,7 +140,7 @@ def refresh_earnings_calendar(
     if previous is not None and now - previous < EARNINGS_RETRY_BACKOFF:
         return {"earnings_calendar": "BACKOFF", "retry_after": (previous + EARNINGS_RETRY_BACKOFF).isoformat()}
     _last_attempt["finnhub"] = now
-    valid_until = now + EARNINGS_CALENDAR_VALIDITY
+    valid_until = coverage_valid_until(now, exchange, EARNINGS_CALENDAR_VALIDITY)
     generation = FinnhubReferenceAdapter(fetch, etf_tickers=etfs, per_symbol=per_symbol).collect(
         ReferenceSeedRequest(
             universe,

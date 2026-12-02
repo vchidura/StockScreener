@@ -23,6 +23,26 @@ from .reference_service import ReferenceSeedRequest
 FED_CALENDAR_VALIDITY = timedelta(days=7)
 FED_CALENDAR_CHECK_INTERVAL = timedelta(minutes=30)
 FED_CALENDAR_SOURCE = "federal_reserve"
+# Nov 30 2026 (live incident): reference coverage written at an early-close Friday (18:12) with a 3-day validity ran out
+# at 18:12 on Monday, inside the session; the preparation role renews it only in idle slots, so 132 ticker workspaces
+# went unavailable until a manual refresh. Coverage must last through the session that is open now or opens next:
+# `coming_session_close` is that close, and a refresh stamps at least that close plus COVERAGE_CLOSE_MARGIN (the close
+# window and its R77 retries project at the close cutoff; after the close the post-close refresh renews it anyway).
+COVERAGE_CLOSE_MARGIN = timedelta(hours=1)
+
+
+def coming_session_close(now: datetime, calendar: OptionExchangeCalendar) -> datetime:
+    """The close of the session open now, or of the next session when none is open or today's has closed."""
+    session = calendar.session_on_or_after(now.astimezone(timezone.utc).date())
+    close = calendar.session_close(session)
+    if close <= now:
+        close = calendar.session_close(calendar.next_session_date(session))
+    return close
+
+
+def coverage_valid_until(now: datetime, calendar: OptionExchangeCalendar, validity: timedelta) -> datetime:
+    """A refresh's validity: its own period, but never ending before the coming session's close plus the margin."""
+    return max(now + validity, coming_session_close(now, calendar) + COVERAGE_CLOSE_MARGIN)
 
 
 def latest_completed_session_close(

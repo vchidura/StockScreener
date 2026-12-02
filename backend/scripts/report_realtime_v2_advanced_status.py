@@ -148,7 +148,9 @@ def main(argv=None):
                 "ON snapshot.snapshot_id=catalog.snapshot_id "
                 "AND snapshot.generated_at=catalog.generated_at "
                 "WHERE catalog.cohort_id=%s "
-                "AND catalog.snapshot_type='TICKER_WORKSPACE_V1' "
+                # r203: a page published by its parts has a fast part with the same chart_refs /
+                # missing_producers and the window's clock (both rows exist in DUAL; equal content).
+                "AND catalog.snapshot_type IN ('TICKER_WORKSPACE_V1','TICKER_PAGE_FAST_V1') "
                 "AND catalog.snapshot_key='SPY' "
                 "ORDER BY catalog.generated_at DESC,catalog.snapshot_id DESC "
                 "LIMIT 1",

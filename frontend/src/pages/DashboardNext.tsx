@@ -112,25 +112,34 @@ function Positioning({ underlyer, exposure, tide }: { underlyer: string; exposur
   )
 }
 
+// Nov 30 2026 (user: "at times stock or option alerts fail to load"): one slow or failed read right after a publication
+// (14:39 cold caches, an API restart) showed "could not be read" until the next poll, and the option datasets read had no
+// poll at all, so its error stayed until a reload. Reads retry twice (2 s, 4 s) and the datasets read polls until it
+// has an answer; lists keep the last good rows when a later poll fails (react-query keeps `data` on a failed refetch).
+const TRANSIENT_RETRY = { retry: 2, retryDelay: (attempt: number) => Math.min(2_000 * 2 ** attempt, 10_000) } as const
+
 export default function DashboardNext() {
   const identity = usePortalIdentity()
   const [moverView, setMoverView] = useState<'gainers' | 'losers' | 'volume'>('gainers')
   const boardQuery = useQuery({ queryKey: ['market-board'], queryFn: getMarketBoard, staleTime: 60_000, refetchInterval: 60_000, placeholderData: keepPreviousData })
   const board = boardQuery.data
-  const stockAlerts = useQuery({ queryKey: ['dashboard-stock-alerts'], queryFn: () => getAlertView({ view: 'latest', offset: 0, limit: LIST_ROWS }), refetchInterval: 60_000, retry: false })
-  const datasets = useQuery({ queryKey: ['option-detector-datasets'], queryFn: getOptionDetectorDatasets, retry: false, staleTime: 300_000 })
+  const stockAlerts = useQuery({ queryKey: ['dashboard-stock-alerts'], queryFn: () => getAlertView({ view: 'latest', offset: 0, limit: LIST_ROWS }), refetchInterval: 60_000, ...TRANSIENT_RETRY })
+  const datasets = useQuery({
+    queryKey: ['option-detector-datasets'], queryFn: getOptionDetectorDatasets, staleTime: 300_000, ...TRANSIENT_RETRY,
+    refetchInterval: query => (query.state.data?.available ? false : 30_000),
+  })
   const dataset = datasets.data?.available ? datasets.data.data?.default_dataset_id ?? '' : ''
   const optionAlerts = useQuery({
     queryKey: ['dashboard-option-alerts', dataset], queryFn: () => getOptionDetectorAlerts({ dataset_id: dataset, scope: 'LATEST', limit: LIST_ROWS }),
-    enabled: Boolean(dataset), refetchInterval: 60_000, retry: false,
+    enabled: Boolean(dataset), refetchInterval: 60_000, ...TRANSIENT_RETRY,
   })
-  const patterns = useQuery({ queryKey: ['dashboard-patterns'], queryFn: () => scanChartPatterns('1d'), staleTime: 300_000, refetchInterval: 300_000, retry: false })
+  const patterns = useQuery({ queryKey: ['dashboard-patterns'], queryFn: () => scanChartPatterns('1d'), staleTime: 300_000, refetchInterval: 300_000, ...TRANSIENT_RETRY })
   const exposures = useQueries({ queries: POSITIONING.map(underlyer => ({
     queryKey: ['dashboard-exposure', underlyer], queryFn: () => getOptionExposureLevels(underlyer),
-    staleTime: 300_000, refetchInterval: 300_000, retry: false,
+    staleTime: 300_000, refetchInterval: 300_000, ...TRANSIENT_RETRY,
   })) })
   const tides = useQueries({ queries: POSITIONING.map(underlyer => ({
-    queryKey: ['options-tide', underlyer], queryFn: () => getOptionsTide(underlyer), staleTime: 60_000, refetchInterval: 60_000, retry: false,
+    queryKey: ['options-tide', underlyer], queryFn: () => getOptionsTide(underlyer), staleTime: 60_000, refetchInterval: 60_000, ...TRANSIENT_RETRY,
   })) })
   // Nov 26 (user): today's exchange hours for the status strip; the same query (key, reader, timing) as the header's
   // `useMarketSessionClose`, so it adds no request.

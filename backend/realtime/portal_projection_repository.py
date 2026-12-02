@@ -1091,6 +1091,40 @@ def _release_entry(snapshot: RealtimePortalSnapshot, stored) -> dict[str, object
     }
 
 
+# r203 (Dec 1, REALTIME_V2_TICKER_PAGE_SPLIT=ON): a Ticker Workspace page published by its parts. The release still
+# names the page (its id P, type and key), with `representation: SPLIT`; the catalog rows checked are its fast part
+# (id derived from P, the page manifest) and its slow part. A full entry has no `representation` key.
+def _split_parts(row):
+    if getattr(row, "representation", None) != "SPLIT":
+        return None
+    return row.fast, row.slow
+
+
+def _release_catalog_ids(published) -> list[str]:
+    ids = []
+    for row in published:
+        parts = _split_parts(row)
+        ids.extend([str(row.snapshot_id)] if parts is None else [str(part.snapshot_id) for part in parts])
+    return ids
+
+
+def _split_release_entry(row, catalog, release_class) -> dict[str, object]:
+    fast, slow = _split_parts(row)
+    stored_fast, stored_slow = catalog.get(str(fast.snapshot_id)), catalog.get(str(slow.snapshot_id))
+    if (
+        release_class != RELEASE_CLASS_INTRADAY
+        or stored_fast is None or stored_slow is None
+        or (fast.cohort_id, fast.snapshot_key, slow.cohort_id, slow.snapshot_key)
+        != (row.cohort_id, row.snapshot_key, row.cohort_id, row.snapshot_key)
+        or stored_fast[1] != SNAPSHOT_CLASS_EPHEMERAL or stored_slow[1] != SNAPSHOT_CLASS_EPHEMERAL
+        or stored_fast[2] != row.source_manifest_sha256 or fast.source_manifest_sha256 != row.source_manifest_sha256
+        or stored_fast[3] != fast.payload_sha256
+        or stored_slow[2] != slow.source_manifest_sha256 or stored_slow[3] != slow.payload_sha256
+    ):
+        raise ValueError("portal release names a snapshot that is not persisted as published")
+    return dict(_release_entry(row, stored_fast), representation="SPLIT")
+
+
 def _entry_rank(entry: Mapping[str, object]) -> tuple[int, datetime]:
     return (
         int(entry["source_generation"]),
@@ -1178,7 +1212,7 @@ def _publish_portal_release(
     cursor.execute(
         "SELECT snapshot_id, snapshot_class, manifest_sha256, payload_sha256, generated_at "
         "FROM rt.snapshot_catalog WHERE snapshot_id=ANY(%s::uuid[])",
-        ([str(row.snapshot_id) for row in published],),
+        (_release_catalog_ids(published),),
     )
     catalog = {}
     for row in cursor.fetchall():
@@ -1188,6 +1222,9 @@ def _publish_portal_release(
         catalog[values[0]] = values
     entries: dict[tuple[str, str], dict[str, object]] = {}
     for row in published:
+        if _split_parts(row) is not None:
+            entries[(row.snapshot_type, row.snapshot_key)] = _split_release_entry(row, catalog, release_class)
+            continue
         stored = catalog.get(str(row.snapshot_id))
         if (
             stored is None

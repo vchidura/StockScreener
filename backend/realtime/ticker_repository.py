@@ -1,5 +1,5 @@
 """Bounded target-local producer and stored-only Ticker Workspace reader."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -73,6 +73,16 @@ TICKER_SNAPSHOT_CACHE_SIZE = 512
 # One entry is one interval of one workspace snapshot: up to about 5,900 points (5m), so the entry bound is
 # also the memory bound.
 TICKER_CHART_CACHE_SIZE = 128
+# Dec 1 (r202, REALTIME_V2_API_READ_CACHE_V2=ON): more than two charts per member at 147 members, so the session bars
+# (every member's 5m chart) and the ticker pages no longer evict each other. A 5m chart of ~5,900 points is ~2-2.6 MB of
+# Python objects (~350-440 bytes a point), a 1d chart ~0.1-0.5 MB: ~380 MB for all 147 5m charts, ~830 MB worst case.
+TICKER_CHART_CACHE_SIZE_V2 = 320
+# Dec 1 (r202, READ_CACHE_V2=ON): the summary's member part (evidence references, running-close clock) per summary
+# snapshot; one entry is ~0.1 MB at 147 members.
+SUMMARY_MEMBER_CACHE_SIZE = 8
+# r203 (Dec 1): verified slow parts of split pages, keyed by (cohort, ticker, slow part id), with what their first
+# load verified (setup evidence digests, evidence bodies): one cohort's set (147 members) plus slack.
+SLOW_PART_CACHE_SIZE = 160
 PINNED_WORKSPACE_NOTICE = (
     "The pinned Ticker Workspace is older than the retained hot window; "
     "showing the current view."
@@ -279,6 +289,10 @@ class TickerCycle:
     projection: object
     summary: object
     pattern_publication: object
+    # r203 (REALTIME_V2_TICKER_PAGE_SPLIT DUAL / ON): the pages' slow and fast parts (`ticker_page_split.CycleSplit`),
+    # in process only like `summary_charts`; None with the switch OFF (and for a cycle built elsewhere: the
+    # publication then splits the pages itself).
+    page_parts: object = None
 
 
 class CycleRehydrationMismatch(ValueError):
@@ -402,17 +416,42 @@ def _materialization_write_groups(projection, inputs):
         )
 
 
+def _page_split_mode():
+    from .ticker_page_split import ticker_page_split_mode
+
+    return ticker_page_split_mode()
+
+
+def _split_cycle_pages(inputs, projection, *, mode, stage, database=None, should_stop=None):
+    """r203: the cycle's page parts (DUAL / ON). With `database` (the compute stage) the slow parts the catalog does
+    not hold yet are written now, before publication; rehydration writes nothing (the publication writes what is
+    missing). One `ticker_page_split` line per window and stage."""
+    from .ticker_page_split import log_window_split, persist_slow_parts, split_cycle_pages
+
+    split = split_cycle_pages(projection.snapshots)
+    counts = {}
+    if database is not None:
+        counts = persist_slow_parts(database, split.parts, cohort_id=inputs.cohort_id, should_stop=should_stop)
+    log_window_split(mode, cutoff=inputs.cutoff, pages=len(projection.snapshots), split=split, stage=stage, **counts)
+    return split
+
+
 def compute_realtime_ticker_cycle(
     compute_database: RealtimeProcessDatabase, *, state: TickerProjectionState | None = None,
-    loader=None, should_stop=None, **scope,
+    loader=None, should_stop=None, split_pages=True, **scope,
 ) -> TickerCycle:
     """EQUITY_EVIDENCE half: load inputs, project (incrementally with `state`) and persist the
     evidence. Nothing is published. `loader` is the runner's long-lived `ScreeningInputLoader`
     (delta loads); without it every retained bar is re-read. `scope` carries cohort_id, session, cutoff (the
     market boundary), source_generation and optionally `known_by` (when a bar must have been recorded, not
-    before the cutoff; default the cutoff), all forwarded unchanged to the loader."""
+    before the cutoff; default the cutoff), all forwarded unchanged to the loader.
+
+    r203 (REALTIME_V2_TICKER_PAGE_SPLIT DUAL / ON, `split_pages`): the pages are also split and the slow parts the
+    catalog does not hold yet are written here, after the evidence (an invalid switch value fails before any
+    write). `split_pages=False` (a caller that never publishes the cycle) splits and writes nothing."""
     if not isinstance(compute_database, RealtimeProcessDatabase) or compute_database.process_plan.role is not RealtimeDatabaseRole.COMPUTE:
         raise ValueError("Realtime ticker production requires the target-local COMPUTE role")
+    split_mode = _page_split_mode() if split_pages else "OFF"
     inputs, projection, summary, pattern_publication = _project_ticker_cycle(
         compute_database,
         state=state,
@@ -439,7 +478,12 @@ def compute_realtime_ticker_cycle(
             persist_screening_generation_cursor(cursor, generation)
         # Persisted: do not keep its megabytes of lineage alive until the publication half runs.
         projection = replace(projection, screening_generation=None)
-    return TickerCycle(inputs, projection, summary, pattern_publication)
+    if split_mode == "OFF":
+        return TickerCycle(inputs, projection, summary, pattern_publication)
+    _projection_checkpoint(should_stop)
+    page_parts = _split_cycle_pages(inputs, projection, mode=split_mode, stage="compute",
+                                    database=compute_database, should_stop=should_stop)
+    return TickerCycle(inputs, projection, summary, pattern_publication, page_parts)
 
 
 def _require_workspace_generation(inputs, snapshots, generation):
@@ -476,6 +520,7 @@ def rehydrate_realtime_ticker_cycle(
     window may be older than what they hold."""
     if not isinstance(publication_database, RealtimeProcessDatabase) or publication_database.process_plan.role is not RealtimeDatabaseRole.PUBLICATION:
         raise ValueError("Realtime ticker rehydration requires the target-local PUBLICATION role")
+    split_mode = _page_split_mode()
     inputs, projection, summary, pattern_publication = _project_ticker_cycle(
         publication_database,
         state=None,
@@ -497,7 +542,11 @@ def rehydrate_realtime_ticker_cycle(
     if generation is not None:
         _require_workspace_generation(inputs, projection.snapshots, generation)
         projection = replace(projection, screening_generation=None)
-    return TickerCycle(inputs, projection, summary, pattern_publication)
+    if split_mode == "OFF":
+        return TickerCycle(inputs, projection, summary, pattern_publication)
+    # r203: the same deterministic split; nothing is written here (the publication writes missing slow parts).
+    return TickerCycle(inputs, projection, summary, pattern_publication,
+                       _split_cycle_pages(inputs, projection, mode=split_mode, stage="rehydrate"))
 
 
 def publish_realtime_ticker_cycle(
@@ -522,11 +571,78 @@ def publish_realtime_ticker_cycle(
     return cycle.projection.snapshots
 
 
+def _ticker_quotes_snapshot(cycle):
+    """r202 (Dec 1): the window's TICKER_QUOTES_V1 when REALTIME_V2_TICKER_QUOTES_SNAPSHOT=ON, else None (unset / OFF:
+    nothing is built). A build that fails is logged and skipped - the publication never depends on it; the API then
+    finds no snapshot in the release and reads the payloads as before."""
+    from .ticker_projection import produce_realtime_ticker_quotes_snapshot, ticker_quotes_snapshot_enabled
+
+    if not ticker_quotes_snapshot_enabled():
+        return None
+    try:
+        return produce_realtime_ticker_quotes_snapshot(cycle.inputs, cycle.projection.snapshots, cycle.summary)
+    except Exception:  # noqa: BLE001 - a read model never fails the publication it describes
+        logging.getLogger(__name__).warning("TICKER_QUOTES_SNAPSHOT_SKIPPED cutoff=%s",
+                                            getattr(cycle.inputs, "cutoff", None), exc_info=True)
+        return None
+
+
+def _persist_page_parts_cursor(cursor, cycle: TickerCycle, *, mode):
+    """r203 (REALTIME_V2_TICKER_PAGE_SPLIT DUAL / ON), inside the publication transaction: the slow parts the catalog
+    does not hold (normally none: the compute stage wrote them; a rehydrated or retried cycle writes them here), then
+    per page its fast part and - DUAL, or a page whose split failed - the full page. Returns the pages as the release
+    names them: ON names a split page by its parts (`RealtimeSplitPagePublication`, entry `representation: SPLIT`),
+    DUAL and a failed split name the full page."""
+    from .ticker_page_split import (
+        WORKSPACE_SNAPSHOT_TYPE, RealtimeSplitPagePublication, log_window_split, split_cycle_pages,
+        stored_snapshot_ids_cursor, unique_slow_parts,
+    )
+
+    snapshots = cycle.projection.snapshots
+    split = cycle.page_parts
+    if split is None:  # a cycle built without its parts (another caller, or the switch turned on in between)
+        split = split_cycle_pages(snapshots)
+    by_page = split.by_page()
+    parts = {}
+    for snapshot in snapshots:
+        part = by_page.get(str(snapshot.snapshot_id)) if snapshot.snapshot_type == WORKSPACE_SNAPSHOT_TYPE else None
+        if part is not None and (part.page.snapshot_key, part.page.payload_sha256,
+                                 part.page.source_manifest_sha256) == (
+                snapshot.snapshot_key, snapshot.payload_sha256, snapshot.source_manifest_sha256):
+            parts[str(snapshot.snapshot_id)] = part
+    slow = unique_slow_parts(parts.values())
+    stored = stored_snapshot_ids_cursor(cursor, slow)
+    missing = [snapshot_id for snapshot_id in sorted(slow) if snapshot_id not in stored]
+    for snapshot_id in missing:
+        persist_portal_snapshot_cursor(cursor, slow[snapshot_id])
+    published = []
+    for snapshot in snapshots:
+        part = parts.get(str(snapshot.snapshot_id))
+        if part is None or mode == "DUAL":
+            persist_portal_snapshot_cursor(cursor, snapshot)
+        if part is not None:
+            persist_portal_snapshot_cursor(cursor, part.fast)
+        published.append(RealtimeSplitPagePublication.of(part) if part is not None and mode == "ON" else snapshot)
+    full_pages = sum(1 for snapshot in snapshots if str(snapshot.snapshot_id) not in parts or mode == "DUAL")
+    log_window_split(mode, cutoff=getattr(cycle.inputs, "cutoff", None), pages=len(snapshots), split=split,
+                     stage="publish", fast_rows=len(parts), full_pages=full_pages, slow_parts=len(slow),
+                     slow_new=len(missing))
+    return tuple(published)
+
+
 def persist_realtime_ticker_cycle_cursor(cursor, cycle: TickerCycle, *, session_close=False):
+    # r203: REALTIME_V2_TICKER_PAGE_SPLIT is read first, so an invalid value fails before any write; OFF (unset) writes
+    # and returns exactly what it did before.
+    split_mode = _page_split_mode()
     snapshots, summary = cycle.projection.snapshots, cycle.summary
     pattern_publication = cycle.pattern_publication
-    for snapshot in snapshots:
-        persist_portal_snapshot_cursor(cursor, snapshot)
+    quotes = _ticker_quotes_snapshot(cycle)
+    if split_mode == "OFF":
+        for snapshot in snapshots:
+            persist_portal_snapshot_cursor(cursor, snapshot)
+        pages = snapshots
+    else:
+        pages = _persist_page_parts_cursor(cursor, cycle, mode=split_mode)
     if session_close:
         kept = (
             persist_portal_snapshot_cursor(
@@ -545,7 +661,11 @@ def persist_realtime_ticker_cycle_cursor(cursor, cycle: TickerCycle, *, session_
         persist_portal_snapshot_cursor(cursor, summary)
         persist_portal_snapshot_cursor(cursor, pattern_publication)
         kept = ()
-    return (*snapshots, summary, pattern_publication), kept
+    if quotes is None:
+        return (*pages, summary, pattern_publication), kept
+    # r202: hot only, in the intraday release with the workspaces it describes (a session-close release keeps none).
+    persist_portal_snapshot_cursor(cursor, quotes)
+    return (*pages, summary, pattern_publication, quotes), kept
 
 
 def materialize_realtime_ticker_workspace(
@@ -853,11 +973,119 @@ def _store_quote_value(quote, row, running):
     )
 
 
-def _snapshot_identity_statement(read_mode, *, many=False):
+LIVE_1M_QUOTES_SWITCH = "REALTIME_V2_API_LIVE_1M_QUOTES"
+
+# Dec 1 (r202 read): the running session from its final 1-minute bars. One statement for any number of instruments
+# (the batch read passes every member, the per-ticker read one): per instrument the session's final RTH 1m bars known by
+# the read clock, from rt.bar_head through its primary key (instrument, interval, bar start), aggregated to the day's
+# bar so far - first open, high, low, last close, volume, bar count, first bar start and last bar end. Parameters:
+# instrument ids, session date, session open, read clock, read clock. An instrument without such a bar has no row.
+LIVE_1M_SQL = (
+    "SELECT member.position, minute.minute_bars, minute.open_price, minute.high_price, minute.low_price, "
+    "minute.close_price, minute.volume, minute.first_bar_start, minute.bar_end "
+    "FROM unnest(%s::bigint[]) WITH ORDINALITY AS member(instrument_id, position) "
+    "CROSS JOIN LATERAL (SELECT count(*) AS minute_bars, "
+    "(array_agg(head.open_price ORDER BY head.bar_start))[1] AS open_price, "
+    "max(head.high_price) AS high_price, min(head.low_price) AS low_price, "
+    "(array_agg(head.close_price ORDER BY head.bar_start DESC))[1] AS close_price, "
+    "sum(head.volume) AS volume, min(head.bar_start) AS first_bar_start, max(head.bar_end) AS bar_end "
+    "FROM rt.bar_head AS head WHERE head.instrument_id=member.instrument_id AND head.interval='1m' "
+    "AND head.session_scope='RTH' AND head.adjustment_basis='RAW_UNADJUSTED' "
+    "AND head.provider_tier='MASSIVE_ADVANCED' AND head.is_final AND head.session_date=%s "
+    "AND head.bar_start>=%s AND head.bar_end<=%s AND head.observed_at<=%s) AS minute "
+    "WHERE minute.minute_bars>0 ORDER BY member.position"
+)
+
+
+def live_1m_quotes_enabled(environ=None) -> bool:
+    """`REALTIME_V2_API_LIVE_1M_QUOTES` (API role, read when the repository starts): unset, blank or OFF = every quote
+    and closing-session answer exactly as before. ON = during an open XNYS session a quote is the newer of today's
+    answer and the newest final RTH 1-minute bar (`source="1m_live"`, with the day's bar so far in `session_bar`), and
+    the All Tickers / Pattern Watch session lists name `running_session`. Anything else raises (refuses the start)."""
+    import os
+
+    raw = (os.environ if environ is None else environ).get(LIVE_1M_QUOTES_SWITCH)
+    value = (raw or "").strip().upper() or "OFF"
+    if value not in ("OFF", "ON"):
+        raise ValueError(f"{LIVE_1M_QUOTES_SWITCH} must be OFF or ON, not {raw!r}")
+    return value == "ON"
+
+
+def _session_bounds(running):
+    """(open, close) in UTC of the XNYS session `running` (ISO date)."""
+    calendar = exchange_calendars.get_calendar("XNYS")
+    return (_stamp(calendar.session_open(running).to_pydatetime()),
+            _stamp(calendar.session_close(running).to_pydatetime()))
+
+
+def _live_1m_quote_value(answer, row, running, bounds):
+    """Dec 1 (r202): the quote served for `answer` (the publication's quote or its 5m_store answer) when the running
+    session's newest final 1-minute bar `row` (a LIVE_1M_SQL row) is newer; None keeps `answer`.
+
+    Never over a closed session's quote or a quote from a later session; the change is measured from the same base
+    the answer uses (a quote of an earlier session: its price, the previous close; one of the running session: its
+    previous close). Any missing or odd input keeps the answer."""
+    if row is None or answer is None:
+        return None
+    session_open, session_close = bounds
+    trade_date = str(answer.get("trade_date"))
+    as_of = _stamp(answer["as_of"])
+    if trade_date > running:
+        return None
+    if trade_date == running:
+        if as_of >= session_close:  # the running session's close is never replaced
+            return None
+        base = answer.get("previous_close")
+    else:
+        base = answer.get("price")
+    bar_end = _stamp(row["bar_end"])
+    first = _stamp(row["first_bar_start"])
+    if (base is None or not float(base) > 0 or not bar_end > as_of or bar_end > session_close
+            or first < session_open or int(row["minute_bars"]) < 1):
+        return None
+    from .ticker_forming_bar import FormingBucket, aggregate_forming_bar
+
+    # The day's bar so far, by the forming daily bar's rules (`aggregate_forming_bar`: rounding, exact volume sum).
+    day = aggregate_forming_bar(
+        FormingBucket("1d", session_open, session_close, session_open, session_close, session_open),
+        [dict(bar_start=first, bar_end=bar_end, open_price=row["open_price"], high_price=row["high_price"],
+              low_price=row["low_price"], close_price=row["close_price"], volume=row["volume"])],
+    )
+    price, base = float(row["close_price"]), float(base)
+    if day is None or not price > 0:
+        return None
+    return dict(
+        answer,
+        price=price,
+        as_of=bar_end.isoformat(),
+        trade_date=running,
+        source="1m_live",
+        previous_close=base,
+        change=round(price - base, 4),
+        change_percent=round((price / base - 1) * 100, 2),
+        # Today's open, high, low and volume up to the same minute: before the first 5m publication the session bars
+        # still hold the last session's.
+        session_bar=dict(day, minute_bars=int(row["minute_bars"])),
+    )
+
+
+_IDENTITY_COLUMNS = "SELECT snapshot.snapshot_id, snapshot.payload_sha256, snapshot.source_manifest_sha256, "
+_SPLIT_IDENTITY_COLUMNS = (
+    "SELECT (snapshot.payload->'split'->>'page_snapshot_id') AS snapshot_id, "
+    "snapshot.payload->'split'->>'page_payload_sha256' AS payload_sha256, snapshot.source_manifest_sha256, "
+)
+
+
+def _snapshot_identity_statement(read_mode, *, many=False, split=False):
     """The identity read of `_snapshot_identity` (one member: key and snapshot `=%s`). Nov 28 (P1-3): `many` reads
-    the same columns for a set of members in one statement (key and snapshot `=ANY(...)`, plus the key itself)."""
+    the same columns for a set of members in one statement (key and snapshot `=ANY(...)`, plus the key itself).
+
+    r203: `split` reads a page published by its parts from its fast part (type TICKER_PAGE_FAST_V1, id
+    `fast_snapshot_id(page)`): the fast part holds the page manifest and quote, and its `split` header names the page
+    id and digest, which the read returns as `snapshot_id` / `payload_sha256` (`_load_snapshot` then proves them by
+    composing the page). The statement is otherwise the same."""
     statement = (
-        "SELECT snapshot.snapshot_id, snapshot.payload_sha256, snapshot.source_manifest_sha256, "
+        (_SPLIT_IDENTITY_COLUMNS if split else _IDENTITY_COLUMNS) +
         "snapshot.generated_at, snapshot.provider_tier, snapshot.source_generation, "
         "manifest.manifest_id AS cohort_manifest_id, "
         "manifest.manifest_sha256 AS cohort_manifest_sha256, "
@@ -918,15 +1146,172 @@ def quote_by_instrument_enabled(environ=None) -> bool:
     return value == "ON"
 
 
+# ---- r203 (Dec 1): pages published by their parts (`ticker_page_split`) - the read side
+#
+# A release entry `(TICKER_WORKSPACE_V1, T) -> P, representation SPLIT` names the page P; its fast part is the catalog
+# row `fast_snapshot_id(P)` (the page manifest, the fast leaves, a `split` header naming P, its digest and the slow
+# part), its slow part the row the header names. A reader composes the page and checks it: both parts' stored digests,
+# the header against them, the composed digest against the header and the page id rebuilt from the fast part's
+# manifest digest and the composed digest against P. Any missing part or mismatch: the page is unavailable (never a
+# substitute). A reader holding only P (a pin, a summary member, a closing view) finds the fast part by its id.
+
+@contextmanager
+def _read_savepoint(cursor):
+    """A savepoint around an optional read (the parts of a page loaded in full), so a failing statement leaves the
+    reader's transaction usable."""
+    cursor.execute("SAVEPOINT ticker_page_split")
+    try:
+        yield
+    except BaseException:
+        cursor.execute("ROLLBACK TO SAVEPOINT ticker_page_split")
+        cursor.execute("RELEASE SAVEPOINT ticker_page_split")
+        raise
+    cursor.execute("RELEASE SAVEPOINT ticker_page_split")
+
+
+class _PartsUnavailable(LookupError):
+    """A page's parts are missing or do not compose to it; `reason` is a short code for the log."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(slots=True)
+class _SlowPart:
+    """A verified slow part (body as read back from jsonb) and, once a page composed from it has loaded, what that
+    first load verified: the setup evidence digests by evidence id (None until then)."""
+
+    snapshot_id: str
+    payload: dict
+    manifest_sha256: str
+    payload_sha256: str
+    generated_at: datetime
+    evidence_digests: dict | None = None
+
+
+_SLOW_PART_SQL = (
+    "SELECT snapshot.snapshot_id, snapshot.cohort_id, snapshot.provider_tier, snapshot.snapshot_type, "
+    "snapshot.snapshot_key, snapshot.source_generation, snapshot.source_manifest_sha256, snapshot.payload_sha256, "
+    "snapshot.generated_at, snapshot.source_manifest, snapshot.payload FROM " + SNAPSHOT_RELATION + " "
+    "WHERE snapshot.snapshot_id=ANY(%s::uuid[]) AND snapshot.cohort_id=%s AND snapshot.snapshot_type=%s "
+    "AND snapshot.generated_at<=%s"
+)
+_FAST_PARTS_SQL = (
+    "SELECT snapshot.snapshot_id, snapshot.snapshot_key, snapshot.provider_tier, snapshot.source_generation, "
+    "snapshot.source_manifest_sha256, snapshot.payload_sha256, snapshot.generated_at, snapshot.source_manifest, "
+    "snapshot.payload FROM " + SNAPSHOT_RELATION + " "
+    "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_id=ANY(%s::uuid[]) "
+    "AND snapshot.generated_at<=%s"
+)
+
+
+def _verified_slow_part(row, slow_id, *, cohort_id, symbol, header):
+    """A slow part row checked against its own digests, its content-addressed id and the fast part's header."""
+    from .ticker_page_split import TICKER_PAGE_SLOW_VERSION, content_snapshot_id
+
+    if row is None or row["payload"] is None or row["source_manifest"] is None:
+        raise _PartsUnavailable("SLOW_MISSING")
+    manifest, payload = row["source_manifest"], row["payload"]
+    if (
+        str(row["snapshot_id"]) != slow_id or str(row["cohort_id"]) != str(cohort_id)
+        or row["snapshot_type"] != TICKER_PAGE_SLOW_VERSION or row["snapshot_key"] != symbol
+        or str(content_snapshot_id(cohort_id, TICKER_PAGE_SLOW_VERSION, symbol, row["source_manifest_sha256"],
+                                   row["payload_sha256"])) != slow_id
+        or canonical_sha256(manifest) != row["source_manifest_sha256"]
+        or canonical_sha256(payload) != row["payload_sha256"]
+        or row["source_manifest_sha256"] != header.get("slow_manifest_sha256")
+        or row["payload_sha256"] != header.get("slow_payload_sha256")
+        or manifest.get("version") != TICKER_PAGE_SLOW_VERSION or manifest.get("ticker") != symbol
+        or str(manifest.get("cohort_id")) != str(cohort_id) or manifest.get("provider_tier") != row["provider_tier"]
+        or manifest.get("source_generation") != row["source_generation"]
+    ):
+        raise _PartsUnavailable("SLOW_MISMATCH")
+    return _SlowPart(slow_id, payload, row["source_manifest_sha256"], row["payload_sha256"], row["generated_at"])
+
+
+def _split_header(fast_row, page_id, *, symbol):
+    """The fast part's `split` header after the fast row's own checks (id derived from the page, its digest)."""
+    from .ticker_page_split import PAGE_SPLIT_VERSION, SPLIT_HEADER_KEY, fast_snapshot_id
+
+    if fast_row is None or fast_row["payload"] is None or fast_row["source_manifest"] is None:
+        raise _PartsUnavailable("FAST_MISSING")
+    payload = fast_row["payload"]
+    header = payload.get(SPLIT_HEADER_KEY) if isinstance(payload, dict) else None
+    if (
+        str(fast_row["snapshot_id"]) != str(fast_snapshot_id(page_id)) or fast_row["snapshot_key"] != symbol
+        or canonical_sha256(payload) != fast_row["payload_sha256"]
+        or not isinstance(header, dict) or header.get("version") != PAGE_SPLIT_VERSION
+        or str(header.get("page_snapshot_id")) != str(page_id)
+        or not isinstance(header.get("slow_snapshot_id"), str)
+    ):
+        raise _PartsUnavailable("FAST_MISMATCH")
+    return header
+
+
+def _composed_payload(fast_row, slow, header, page_id, *, cohort_id, symbol):
+    """The page payload composed from a checked fast row and slow part; its digest and rebuilt id must be the page's."""
+    from .ticker_page_split import PageSplitError, compose_page, page_snapshot_id
+
+    try:
+        composed = compose_page(slow.payload, fast_row["payload"])
+    except PageSplitError:
+        raise _PartsUnavailable("COMPOSE_FAILED") from None
+    digest = canonical_sha256(composed)
+    if (digest != header.get("page_payload_sha256")
+            or str(page_snapshot_id(cohort_id, symbol, fast_row["source_manifest_sha256"], digest)) != str(page_id)):
+        raise _PartsUnavailable("COMPOSE_MISMATCH")
+    return composed, digest
+
+
+class _SplitReadLog:
+    """The API's `ticker_page_split_read` lines: every FULL_FALLBACK (and every part failure of a SPLIT entry) at
+    once, the composed / full counts at most once a minute."""
+
+    INTERVAL_SECONDS = 60.0
+
+    def __init__(self):
+        self._guard = Lock()
+        self._counts = {}
+        self._last = None
+
+    def note(self, source, *, ticker=None, page=None, reason=None):
+        import time as _time
+
+        logger = logging.getLogger(__name__)
+        if reason is not None:
+            logger.warning("ticker_page_split_read source=%s ticker=%s page=%s reason=%s", source, ticker, page, reason)
+        with self._guard:
+            self._counts[source] = self._counts.get(source, 0) + 1
+            now = _time.monotonic()
+            if self._last is not None and now - self._last < self.INTERVAL_SECONDS:
+                return
+            self._last, counts, self._counts = now, self._counts, {}
+        logger.warning("ticker_page_split_read counts %s",
+                       " ".join(f"{name}={value}" for name, value in sorted(counts.items())))
+
+
 class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
     def __init__(self, cursor_factory, *, transaction_configured=False):
         super().__init__(cursor_factory, transaction_configured=transaction_configured)
         self._cache_guard = Lock()
         self._snapshot_cache = BoundedCache(TICKER_SNAPSHOT_CACHE_SIZE)
-        self._chart_cache = BoundedCache(TICKER_CHART_CACHE_SIZE)
+        # Dec 1 (r202): REALTIME_V2_API_READ_CACHE_V2 and REALTIME_V2_API_LIVE_1M_QUOTES, read once; an invalid value
+        # refuses the start. OFF (unset) = the caches and every answer as before.
+        from .read_cache_v2 import read_cache_v2_enabled
+
+        self._read_cache_v2 = read_cache_v2_enabled()
+        self._live_1m_quotes = live_1m_quotes_enabled()
+        self._chart_cache = BoundedCache(TICKER_CHART_CACHE_SIZE_V2 if self._read_cache_v2 else TICKER_CHART_CACHE_SIZE)
+        self._summary_member_cache = BoundedCache(SUMMARY_MEMBER_CACHE_SIZE)
         self._snapshot_load_locks = {}
         # Nov 24 (serving S1): REALTIME_V2_API_QUOTE_BY_INSTRUMENT, read once; an invalid value refuses the start.
         self._quote_by_instrument = quote_by_instrument_enabled()
+        # r203 (Dec 1): REALTIME_V2_TICKER_PAGE_SPLIT, read once; an invalid value refuses the start. Whatever its value,
+        # a page a release names by its parts (`representation: SPLIT`) is composed; OFF reads full pages as before.
+        self._page_split_mode = _page_split_mode()
+        self._slow_cache = BoundedCache(SLOW_PART_CACHE_SIZE)
+        self._split_reads = _SplitReadLog()
         # Nov 25: REALTIME_V2_TICKER_PUBLICATION_GRACE_SECONDS is read at every freshness check; an invalid value
         # refuses the start here as well.
         publication_grace_seconds()
@@ -960,6 +1345,15 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
 
         return read_members(self, tickers, contract, available_by=available_by, cohort_id=cohort_id,
                             read_mode=read_mode, **params)
+
+    def read_batch_compact(self, tickers, contract, *, available_by, cohort_id, read_mode, report=None, **params):
+        """r202 (Dec 1): `read_batch` answered from the release's TICKER_QUOTES_V1 snapshot instead of every member's
+        payload (`ticker_batch_reads.read_members_compact`). None when the release has no usable snapshot or the read
+        is not covered (the caller then reads as before); `report` (a dict) receives what was served and why."""
+        from .ticker_batch_reads import read_members_compact
+
+        return read_members_compact(self, tickers, contract, available_by=available_by, cohort_id=cohort_id,
+                                    read_mode=read_mode, report=report, **params)
 
     def _load_lock(self, key):
         with self._cache_guard:
@@ -1062,6 +1456,21 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 (str(cohort_id), TICKER_WORKSPACE_VERSION, [str(value) for value in snapshot_ids]),
             )
             members = {int(row["reference"]["instrument_id"]): row["ticker"] for row in cursor.fetchall()}
+            if len(members) < len(set(map(str, snapshot_ids))):
+                # r203: members published by their parts: the fast part carries the page manifest (its reference).
+                from .ticker_page_split import TICKER_PAGE_FAST_VERSION, fast_snapshot_id
+
+                known = set(members.values())
+                cursor.execute(
+                    "SELECT snapshot.snapshot_key AS ticker, snapshot.source_manifest->'reference' AS reference "
+                    "FROM " + SNAPSHOT_RELATION + " "
+                    "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_id=ANY(%s::uuid[])",
+                    (str(cohort_id), TICKER_PAGE_FAST_VERSION,
+                     sorted({str(fast_snapshot_id(value)) for value in snapshot_ids})),
+                )
+                for row in cursor.fetchall():
+                    if row["ticker"] not in known:
+                        members[int(row["reference"]["instrument_id"])] = row["ticker"]
             for interval, lookback in lookbacks.items():
                 loaded = load_bar_range_cursor(
                     cursor, instrument_ids=tuple(members), interval=interval, basis=chart_basis(interval),
@@ -1140,20 +1549,48 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             current = entries[0] if entries else None
             if current is None or datetime.fromisoformat(current["generated_at"]) > cutoff:
                 raise TickerPublicationUnavailable("Ticker has no stored publication for this cohort")
-            cursor.execute(
-                "SELECT DISTINCT ON ((snapshot.payload->'quote'->>'trade_date')::date) "
-                "(snapshot.payload->'quote'->>'trade_date')::date AS session_date,snapshot.snapshot_id,"
-                "snapshot.payload->'quote'->>'as_of' AS market_time "
-                "FROM " + SNAPSHOT_RELATION + " WHERE snapshot.cohort_id=%s "
-                "AND snapshot.snapshot_type=%s AND snapshot.snapshot_key=%s "
-                "AND (snapshot.payload->'quote'->>'trade_date')::date BETWEEN %s AND %s "
-                "AND snapshot.generated_at<=%s "
-                "AND (snapshot.payload->'quote'->>'as_of')::timestamptz=ANY(%s::timestamptz[]) "
-                "ORDER BY (snapshot.payload->'quote'->>'trade_date')::date,"
-                "(snapshot.snapshot_id=%s::uuid) DESC,"
-                "snapshot.generated_at DESC,snapshot.source_generation DESC,snapshot.snapshot_id LIMIT 21",
-                (str(cohort_id), TICKER_WORKSPACE_VERSION, symbol, first, last.date(), cutoff, closes, current["snapshot_id"]),
-            )
+            from .ticker_page_split import REPRESENTATION_SPLIT, TICKER_PAGE_FAST_VERSION, entry_representation
+
+            if (entry_representation(current) == REPRESENTATION_SPLIT
+                    or getattr(self, "_page_split_mode", "OFF") != "OFF"):
+                # r203: the closing pages of a cohort whose pages are (or may be) published by their parts: full pages
+                # and fast parts alike (a fast part carries the quote), a fast part standing for its page id.
+                page_id = (
+                    "(CASE WHEN snapshot.snapshot_type=%s THEN (snapshot.payload->'split'->>'page_snapshot_id')::uuid "
+                    "ELSE snapshot.snapshot_id END)"
+                )
+                cursor.execute(
+                    "SELECT DISTINCT ON ((snapshot.payload->'quote'->>'trade_date')::date) "
+                    "(snapshot.payload->'quote'->>'trade_date')::date AS session_date," + page_id + " AS snapshot_id,"
+                    "snapshot.payload->'quote'->>'as_of' AS market_time "
+                    "FROM " + SNAPSHOT_RELATION + " WHERE snapshot.cohort_id=%s "
+                    "AND snapshot.snapshot_type=ANY(%s::text[]) AND snapshot.snapshot_key=%s "
+                    "AND (snapshot.payload->'quote'->>'trade_date')::date BETWEEN %s AND %s "
+                    "AND snapshot.generated_at<=%s "
+                    "AND (snapshot.payload->'quote'->>'as_of')::timestamptz=ANY(%s::timestamptz[]) "
+                    "ORDER BY (snapshot.payload->'quote'->>'trade_date')::date,"
+                    "(" + page_id + "=%s::uuid) DESC,"
+                    "snapshot.generated_at DESC,snapshot.source_generation DESC," + page_id + " LIMIT 21",
+                    (TICKER_PAGE_FAST_VERSION, str(cohort_id), [TICKER_WORKSPACE_VERSION, TICKER_PAGE_FAST_VERSION],
+                     symbol, first, last.date(), cutoff, closes, TICKER_PAGE_FAST_VERSION, current["snapshot_id"],
+                     TICKER_PAGE_FAST_VERSION),
+                )
+            else:
+                cursor.execute(
+                    "SELECT DISTINCT ON ((snapshot.payload->'quote'->>'trade_date')::date) "
+                    "(snapshot.payload->'quote'->>'trade_date')::date AS session_date,snapshot.snapshot_id,"
+                    "snapshot.payload->'quote'->>'as_of' AS market_time "
+                    "FROM " + SNAPSHOT_RELATION + " WHERE snapshot.cohort_id=%s "
+                    "AND snapshot.snapshot_type=%s AND snapshot.snapshot_key=%s "
+                    "AND (snapshot.payload->'quote'->>'trade_date')::date BETWEEN %s AND %s "
+                    "AND snapshot.generated_at<=%s "
+                    "AND (snapshot.payload->'quote'->>'as_of')::timestamptz=ANY(%s::timestamptz[]) "
+                    "ORDER BY (snapshot.payload->'quote'->>'trade_date')::date,"
+                    "(snapshot.snapshot_id=%s::uuid) DESC,"
+                    "snapshot.generated_at DESC,snapshot.source_generation DESC,snapshot.snapshot_id LIMIT 21",
+                    (str(cohort_id), TICKER_WORKSPACE_VERSION, symbol, first, last.date(), cutoff, closes,
+                     current["snapshot_id"]),
+                )
             rows = tuple(cursor.fetchall())
         selected = self._snapshot(
             symbol,
@@ -1276,7 +1713,7 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             current_session = running
             current_is_session_close = False
         sessions.setdefault(current_session, str(selected["snapshot_id"]))
-        return dict(
+        result = dict(
             cohort_id=str(cohort_id),
             interval="1d",
             sessions=sorted(sessions),
@@ -1291,6 +1728,14 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             data_interval="1d",
             provider_fetch_performed=False,
         )
+        if getattr(self, "_live_1m_quotes", False):
+            # Dec 1 (r202, REALTIME_V2_API_LIVE_1M_QUOTES=ON): the XNYS session open at the read clock, whatever
+            # publication is current (the last close's until today's first window publishes). Additive: the date
+            # pickers keep reading `current_session` / `sessions`; live prices follow this from the open.
+            running_now = _running_session(calendar, cutoff)
+            if running_now is not None:
+                result["running_session"] = running_now
+        return result
 
     def trading_sessions(self, *, interval, limit, available_by, cohort_id=None):
         cutoff = _utc(available_by, "available_by")
@@ -1331,7 +1776,20 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             self._begin(cursor)
             entries = self._current_workspaces(cursor, cohort_id, cutoff)
             rows = ()
-            if entries:
+            # r203: a page published by its parts is read from its fast part (same columns: the fast part carries
+            # `chart_market_times`, its clock is the window's). With no such entry: the one statement as before.
+            from .ticker_page_split import (
+                REPRESENTATION_SPLIT, TICKER_PAGE_FAST_VERSION, entry_representation, fast_snapshot_id,
+            )
+
+            full = [entry for entry in entries if entry_representation(entry) != REPRESENTATION_SPLIT]
+            split = [entry for entry in entries if entry_representation(entry) == REPRESENTATION_SPLIT]
+            for snapshot_type, ids in (
+                (TICKER_WORKSPACE_VERSION, [str(entry["snapshot_id"]) for entry in full]),
+                (TICKER_PAGE_FAST_VERSION, [str(fast_snapshot_id(entry["snapshot_id"])) for entry in split]),
+            ):
+                if not ids:
+                    continue
                 cursor.execute(
                     "SELECT snapshot.snapshot_key, snapshot.generated_at, "
                     "snapshot.provider_tier, "
@@ -1345,10 +1803,11 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                     "AND snapshot.snapshot_id=ANY(%s::uuid[]) "
                     "AND snapshot.generated_at<=%s AND snapshot.provider_tier=screening.provider_tier "
                     "ORDER BY snapshot.snapshot_key",
-                    (str(cohort_id), TICKER_WORKSPACE_VERSION,
-                     [str(entry["snapshot_id"]) for entry in entries], cutoff),
+                    (str(cohort_id), snapshot_type, ids, cutoff),
                 )
-                rows = tuple(dict(row) for row in cursor.fetchall())
+                rows += tuple(dict(row) for row in cursor.fetchall())
+            if split:
+                rows = tuple(sorted(rows, key=lambda row: row["snapshot_key"]))
         tickers = tuple(row["snapshot_key"] for row in rows)
         if not rows:
             raise TickerPublicationUnavailable("Ticker Workspace has no stored publication for this cohort")
@@ -1410,6 +1869,101 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 _stamp(row["generated_at"]) for row in rows
             ).isoformat(),
         )
+
+    def _split_summary_workspaces(self, cursor, cohort_id, named, found, cutoff):
+        """r203: the summary's workspace list resolved with the members published by their parts: a member not stored
+        in full resolves when its fast part (id derived from the page id) is in the catalog and the page id rebuilt
+        from the fast part's manifest digest and the member's page digest is the member's id (the digest is bound to
+        the page id, so no body is read). Returns the resolved list in the summary's order (by ticker)."""
+        from .ticker_page_split import TICKER_PAGE_FAST_VERSION, fast_snapshot_id, page_snapshot_id
+
+        resolved = {(item["ticker"], item["snapshot_id"]): item for item in found}
+        missing = [item for item in named if (item["ticker"], str(item["snapshot_id"])) not in resolved]
+        if not missing:
+            return found
+        parts = {str(fast_snapshot_id(item["snapshot_id"])): item for item in missing}
+        cursor.execute(
+            "SELECT snapshot.snapshot_key AS ticker, snapshot.snapshot_id, snapshot.manifest_sha256 "
+            "FROM " + SNAPSHOT_IDENTITY_RELATION + " WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s "
+            "AND snapshot.snapshot_id=ANY(%s::uuid[]) AND snapshot.generated_at<=%s ORDER BY snapshot.snapshot_key",
+            (str(cohort_id), TICKER_PAGE_FAST_VERSION, sorted(parts), cutoff),
+        )
+        for row in cursor.fetchall():
+            item = parts.get(str(row["snapshot_id"]))
+            if (item is not None and row["ticker"] == item["ticker"]
+                    and str(page_snapshot_id(cohort_id, item["ticker"], row["manifest_sha256"],
+                                             item["payload_sha256"])) == str(item["snapshot_id"])):
+                resolved[(item["ticker"], str(item["snapshot_id"]))] = dict(
+                    ticker=item["ticker"], snapshot_id=str(item["snapshot_id"]), payload_sha256=item["payload_sha256"])
+        return [value for _key, value in sorted(resolved.items(), key=lambda pair: pair[0][0])]
+
+    def _composed_members(self, cursor, cohort_id, pages, cutoff):
+        """r203: page id -> (composed payload, page manifest) for pages published by their parts, read in two
+        statements (their fast parts, then the slow parts not in `_slow_cache`), each checked as `_load_snapshot`
+        checks one. A page whose parts are missing or do not compose is left out."""
+        from .ticker_page_split import TICKER_PAGE_FAST_VERSION, TICKER_PAGE_SLOW_VERSION, fast_snapshot_id
+
+        if not pages:
+            return {}
+        by_part = {str(fast_snapshot_id(page_id)): (ticker, str(page_id)) for ticker, page_id in pages}
+        cursor.execute(_FAST_PARTS_SQL, (str(cohort_id), TICKER_PAGE_FAST_VERSION, sorted(by_part), cutoff))
+        fast_rows, headers = {}, {}
+        for row in cursor.fetchall():
+            ticker, page_id = by_part.get(str(row["snapshot_id"]), (None, None))
+            if page_id is None:
+                continue
+            try:
+                headers[page_id] = _split_header(row, page_id, symbol=ticker)
+            except _PartsUnavailable:
+                continue
+            fast_rows[page_id] = (ticker, row)
+        wanted = {}
+        for page_id, (ticker, _row) in fast_rows.items():
+            key = (str(cohort_id), ticker, str(headers[page_id]["slow_snapshot_id"]))
+            if self._slow_cache.get(key) is None:
+                wanted[key[2]] = (ticker, headers[page_id])
+        if wanted:
+            cursor.execute(_SLOW_PART_SQL, (sorted(wanted), str(cohort_id), TICKER_PAGE_SLOW_VERSION, cutoff))
+            for row in cursor.fetchall():
+                ticker, header = wanted.get(str(row["snapshot_id"]), (None, None))
+                if ticker is None:
+                    continue
+                try:
+                    slow = _verified_slow_part(row, str(row["snapshot_id"]), cohort_id=cohort_id, symbol=ticker,
+                                               header=header)
+                except _PartsUnavailable:
+                    continue
+                self._slow_cache.put((str(cohort_id), ticker, slow.snapshot_id), slow)
+        composed = {}
+        for page_id, (ticker, row) in fast_rows.items():
+            try:
+                slow = self._slow_part(cursor, headers[page_id], cohort_id=cohort_id, symbol=ticker, cutoff=cutoff)
+                payload, _digest = _composed_payload(row, slow, headers[page_id], page_id, cohort_id=cohort_id,
+                                                     symbol=ticker)
+            except _PartsUnavailable as error:
+                self._split_reads.note("UNAVAILABLE", ticker=ticker, page=page_id, reason=error.reason)
+                continue
+            composed[page_id] = (payload, row["source_manifest"])
+        return composed
+
+    def _split_summary_members(self, cursor, cohort_id, workspaces, members, cutoff, running_close):
+        """r203: the member rows of `workspace_publication` (ticker, multi, evidence, quote, reference) for the
+        summary's members that are not stored in full, from their composed pages (summary order)."""
+        present = {item["ticker"] for item in members}
+        pages = [(item["ticker"], str(item["snapshot_id"])) for item in workspaces if item["ticker"] not in present]
+        composed = self._composed_members(cursor, cohort_id, pages, cutoff)
+        rows = []
+        for ticker, page_id in pages:
+            if page_id not in composed:
+                continue
+            payload, manifest = composed[page_id]
+            row = dict(ticker=ticker, multi=payload["multi"],
+                       evidence=payload.get("evidence_index", payload.get("evidence")))
+            if running_close:
+                row["quote"] = payload["quote"]
+            row["reference"] = manifest["reference"]
+            rows.append(row)
+        return rows
 
     def _summary_snapshot(self, cursor, *, cutoff, cohort_id, snapshot_id, snapshot_type, read_mode="current"):
         if read_mode not in {"current", "retained"}:
@@ -1500,6 +2054,10 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             )
             workspaces = [dict(ticker=item["ticker"], snapshot_id=str(item["snapshot_id"]),
                                payload_sha256=item["payload_sha256"]) for item in cursor.fetchall()]
+            if workspaces != payload["workspaces"]:
+                # r203: members published by their parts resolve through their fast parts.
+                workspaces = self._split_summary_workspaces(cursor, cohort_id, payload["workspaces"], workspaces,
+                                                            cutoff)
             if workspaces != payload["workspaces"]:
                 raise TickerPublicationUnavailable("Ticker Workspace summary is behind current ticker publications")
             if current_release is not None and read_mode != "retained" and sorted(
@@ -1592,24 +2150,42 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                                    mapping_identity(setup_evidence_refs),
                                    name="Ticker Workspace summary setup evidence")
             else:
-                cursor.execute(
-                    "SELECT snapshot.snapshot_key AS ticker, snapshot.payload->'multi' AS multi, "
-                    "COALESCE(snapshot.payload->'evidence_index', snapshot.payload->'evidence') AS evidence, "
-                    + ("snapshot.payload->'quote' AS quote, " if running_close else "") +
-                    "snapshot.source_manifest->'reference' AS reference "
-                    "FROM " + SNAPSHOT_RELATION + " "
-                    "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_id=ANY(%s::uuid[])",
-                    (str(cohort_id), TICKER_WORKSPACE_VERSION, [item["snapshot_id"] for item in workspaces]),
-                )
-                members = cursor.fetchall()
-                if len(members) != len(workspaces):
-                    raise ValueError("Ticker summary member evidence is missing")
-                setup_evidence_refs = {item["ticker"]: _release_setup_refs(
-                    cursor, item, cohort_id=cohort_id, security_id=item["reference"]["security_id"], cutoff=cutoff,
-                    frames=("1d",),
-                )["1d"] for item in members}
-                if running_close:
-                    price_market_time = _running_close_market_time(payload, members)
+                # Dec 1 (r202, REALTIME_V2_API_READ_CACHE_V2=ON): the member part below depends only on the summary
+                # (its workspace list) - the evidence it names is immutable and durable before the summary published -
+                # so it is kept per summary snapshot and digest. `_summary_snapshot` above still checks the summary's
+                # identity, references and corporate actions on every read.
+                member_key = (str(cohort_id), str(row["snapshot_id"]), row["payload_sha256"], running_close)
+                kept = (self._summary_member_cache.get(member_key)
+                        if getattr(self, "_read_cache_v2", False) else None)
+                if kept is not None:
+                    setup_evidence_refs, price_market_time = deepcopy(kept[0]), kept[1]
+                else:
+                    cursor.execute(
+                        "SELECT snapshot.snapshot_key AS ticker, snapshot.payload->'multi' AS multi, "
+                        "COALESCE(snapshot.payload->'evidence_index', snapshot.payload->'evidence') AS evidence, "
+                        + ("snapshot.payload->'quote' AS quote, " if running_close else "") +
+                        "snapshot.source_manifest->'reference' AS reference "
+                        "FROM " + SNAPSHOT_RELATION + " "
+                        "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_id=ANY(%s::uuid[])",
+                        (str(cohort_id), TICKER_WORKSPACE_VERSION, [item["snapshot_id"] for item in workspaces]),
+                    )
+                    members = cursor.fetchall()
+                    if len(members) != len(workspaces):
+                        # r203: members published by their parts are composed (their slow parts cached).
+                        members = list(members) + self._split_summary_members(
+                            cursor, cohort_id, workspaces, members, cutoff, running_close)
+                        order = {item["ticker"]: index for index, item in enumerate(workspaces)}
+                        members.sort(key=lambda item: order.get(item["ticker"], len(order)))  # the summary's order
+                    if len(members) != len(workspaces):
+                        raise ValueError("Ticker summary member evidence is missing")
+                    setup_evidence_refs = {item["ticker"]: _release_setup_refs(
+                        cursor, item, cohort_id=cohort_id, security_id=item["reference"]["security_id"], cutoff=cutoff,
+                        frames=("1d",),
+                    )["1d"] for item in members}
+                    if running_close:
+                        price_market_time = _running_close_market_time(payload, members)
+                    if getattr(self, "_read_cache_v2", False):
+                        self._summary_member_cache.put(member_key, (deepcopy(setup_evidence_refs), price_market_time))
         read_state = row.get("_retained_read_state")
         availability_interval = (
             "1d"
@@ -1807,6 +2383,36 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
         return result
 
     def _snapshot_identity(self, symbol, cutoff, cohort_id, snapshot_id=None, read_mode="current", *, strict_snapshot=False):
+        identity, cohort, read_state, notice, _representation = self._snapshot_identity_ex(
+            symbol, cutoff, cohort_id, snapshot_id, read_mode, strict_snapshot=strict_snapshot)
+        return identity, cohort, read_state, notice
+
+    def _pinned_part(self, cursor, selected):
+        """r203: a pinned page id that is not in the catalog may be a page published by its parts: its fast part."""
+        from .ticker_page_split import TICKER_PAGE_FAST_VERSION, fast_snapshot_id
+
+        try:
+            part_id = str(fast_snapshot_id(selected))
+        except (TypeError, ValueError):
+            return False
+        cursor.execute(
+            "SELECT snapshot_id, cohort_id, snapshot_type, snapshot_key FROM rt.snapshot_catalog "
+            "WHERE snapshot_id=%s",
+            (part_id,),
+        )
+        part = cursor.fetchone()
+        return part is not None and part["snapshot_type"] == TICKER_PAGE_FAST_VERSION
+
+    def _snapshot_identity_ex(self, symbol, cutoff, cohort_id, snapshot_id=None, read_mode="current", *,
+                              strict_snapshot=False):
+        """`_snapshot_identity` plus the page's representation (r203: FULL, or SPLIT for a page published by its
+        parts - the identity is the page's either way)."""
+        from .ticker_page_split import (
+            REPRESENTATION_FULL, REPRESENTATION_SPLIT, TICKER_PAGE_FAST_VERSION, entry_representation,
+            fast_snapshot_id,
+        )
+
+        representation = REPRESENTATION_FULL
         with self._cursor() as cursor:
             self._begin(cursor)
             if cohort_id is None:
@@ -1823,6 +2429,8 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                     (selected,),
                 )
                 pinned = cursor.fetchone()
+                if pinned is None and self._pinned_part(cursor, selected):
+                    pinned, representation = True, REPRESENTATION_SPLIT
                 if pinned is None:
                     if strict_snapshot:
                         raise TickerPublicationUnavailable("Selected ticker closing snapshot is no longer retained; no current view was substituted")
@@ -1846,11 +2454,14 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 if entry is None:
                     raise TickerPublicationUnavailable("Ticker Workspace has no stored publication for this cohort")
                 selected = str(entry["snapshot_id"])
-            statement = _snapshot_identity_statement(read_mode)
-            parameters = (str(cohort_id), TICKER_WORKSPACE_VERSION, symbol, cutoff, cutoff, cutoff, cutoff)
+                representation = entry_representation(entry)
+            split = representation == REPRESENTATION_SPLIT
+            statement = _snapshot_identity_statement(read_mode, split=split)
+            parameters = (str(cohort_id), TICKER_PAGE_FAST_VERSION if split else TICKER_WORKSPACE_VERSION, symbol,
+                          cutoff, cutoff, cutoff, cutoff)
             if read_mode == "current":
                 parameters += (cutoff,)
-            parameters += (selected,)
+            parameters += (str(fast_snapshot_id(selected)) if split else selected,)
             cursor.execute(statement, parameters)
             row = cursor.fetchone()
             if row is None:
@@ -1935,7 +2546,7 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             str(row["snapshot_id"]), row["source_manifest_sha256"], row["payload_sha256"],
         )
         read_state = _retained_read_state(reference_current, action_drift) if read_mode == "retained" else None
-        return identity, UUID(str(cohort_id)), read_state, notice
+        return identity, UUID(str(cohort_id)), read_state, notice, representation
 
     def _store_quote(self, ticker, quote, cutoff):
         """G78/B20 (Nov 6): during a running session, the ticker's current price from the Equity store.
@@ -1961,11 +2572,26 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             return None
         return _store_quote_value(quote, row, running)
 
+    def _live_1m_quote(self, answer, chart_source, cutoff):
+        """Dec 1 (r202, REALTIME_V2_API_LIVE_1M_QUOTES=ON): `answer` (the publication's quote or its 5m_store answer)
+        or, when newer, the running session's newest final 1-minute close of the workspace's instrument
+        (`_live_1m_quote_value`). None keeps `answer`: outside a running session, for a non-Advanced publication, or
+        when no newer bar is stored."""
+        running = _running_session(exchange_calendars.get_calendar("XNYS"), cutoff)
+        if running is None or chart_source.get("provider_tier") != "MASSIVE_ADVANCED":
+            return None
+        bounds = _session_bounds(running)
+        with self._cursor() as cursor:
+            self._begin(cursor)
+            cursor.execute(LIVE_1M_SQL, ([int(chart_source["instrument_id"])], running, bounds[0], cutoff, cutoff))
+            row = cursor.fetchone()
+        return _live_1m_quote_value(answer, row, running, bounds)
+
     def _snapshot(self, ticker, cutoff, cohort_id, snapshot_id=None, read_mode="current", *, strict_snapshot=False):
         symbol = ticker.strip().upper()
         if not _TICKER_PATTERN.fullmatch(symbol):
             raise ValueError("Invalid ticker workspace symbol")
-        identity, resolved_cohort_id, read_state, notice = self._snapshot_identity(
+        identity, resolved_cohort_id, read_state, notice, representation = self._snapshot_identity_ex(
             symbol, cutoff, cohort_id, snapshot_id, read_mode, strict_snapshot=strict_snapshot)
         cache_key = (str(resolved_cohort_id), symbol, identity[0])
         cached = self._snapshot_cache.get(cache_key)
@@ -1973,42 +2599,158 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             with self._load_lock(cache_key[:2]):
                 cached = self._snapshot_cache.get(cache_key)
                 if cached is None or cached[0] != identity:
+                    # r203: a page is cached by its id and digests whichever representation loaded it (byte-equal).
+                    split = {} if representation == "FULL" else {"representation": representation}
                     cached = (identity, self._load_snapshot(
-                        symbol, cutoff, resolved_cohort_id, UUID(identity[0]), read_mode))
+                        symbol, cutoff, resolved_cohort_id, UUID(identity[0]), read_mode, **split))
                     self._snapshot_cache.put(cache_key, cached)
         result = _with_retained_state(cached[1], read_state)
         return dict(result, _pin_notice=notice) if notice is not None else result
 
-    def _load_snapshot(self, symbol, cutoff, cohort_id, snapshot_id, read_mode="current"):
+    @staticmethod
+    def _page_row_statement(read_mode, snapshot_type, cohort_id, symbol, cutoff, snapshot_id):
+        """`_load_snapshot`'s row statement and parameters (r203: also for a page's fast part, by its type and id)."""
+        statement = (
+            "SELECT snapshot.*, "
+            "manifest.manifest_id AS cohort_manifest_id,"
+            "manifest.manifest_sha256 AS cohort_manifest_sha256,"
+            "history_binding.binding_sha256 "
+            "AS history_binding_sha256 "
+            "FROM " + SNAPSHOT_RELATION + " "
+            "JOIN rt.cohorts AS cohort ON cohort.cohort_id=snapshot.cohort_id "
+            "JOIN rt.subscription_manifests AS manifest ON manifest.manifest_id=cohort.manifest_id "
+            "LEFT JOIN rt.cohort_history_bindings AS history_binding "
+            "ON history_binding.target_cohort_id=cohort.cohort_id "
+            + (_CURRENT_SCREENING_JOIN if read_mode == "current" else "") +
+            "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_key=%s "
+            "AND snapshot.generated_at<=%s AND cohort.created_at<=%s AND cohort.effective_at<=%s "
+            "AND manifest.created_at<=%s "
+        )
+        parameters = (str(cohort_id), snapshot_type, symbol, cutoff, cutoff, cutoff, cutoff)
+        if read_mode == "current":
+            statement += "AND screening.generated_at<=%s AND snapshot.provider_tier=screening.provider_tier "
+            parameters += (cutoff,)
+        statement += "AND snapshot.snapshot_id=%s"
+        return statement, (*parameters, str(snapshot_id))
+
+    def _full_page_row(self, cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode):
+        cursor.execute(*self._page_row_statement(read_mode, TICKER_WORKSPACE_VERSION, cohort_id, symbol, cutoff,
+                                                 snapshot_id))
+        row = cursor.fetchone()
+        if row is None or row["payload"] is None:
+            raise TickerPublicationUnavailable("Ticker Workspace has no stored publication for this cohort")
+        if str(row["snapshot_id"]) != str(snapshot_id):
+            raise ValueError("Ticker payload does not match its selected snapshot")
+        return row
+
+    def _slow_part(self, cursor, header, *, cohort_id, symbol, cutoff):
+        """The verified slow part a fast header names, from `_slow_cache` or read (one statement)."""
+        from .ticker_page_split import TICKER_PAGE_SLOW_VERSION
+
+        slow_id = str(header["slow_snapshot_id"])
+        key = (str(cohort_id), symbol, slow_id)
+        slow = self._slow_cache.get(key)
+        if slow is None:
+            cursor.execute(_SLOW_PART_SQL, ([slow_id], str(cohort_id), TICKER_PAGE_SLOW_VERSION, cutoff))
+            slow = _verified_slow_part(cursor.fetchone(), slow_id, cohort_id=cohort_id, symbol=symbol, header=header)
+            self._slow_cache.put(key, slow)
+        elif (slow.payload_sha256, slow.manifest_sha256) != (header.get("slow_payload_sha256"),
+                                                            header.get("slow_manifest_sha256")):
+            raise _PartsUnavailable("SLOW_MISMATCH")
+        elif slow.generated_at > cutoff:
+            raise _PartsUnavailable("SLOW_AFTER_CUTOFF")
+        return slow
+
+    def _composed_page_row(self, cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode):
+        """(row, slow part): the page row composed from its parts, shaped like `_full_page_row`'s (the fast part's
+        catalog and cohort columns, the page id, payload and digest). Raises _PartsUnavailable."""
+        from .ticker_page_split import TICKER_PAGE_FAST_VERSION, fast_snapshot_id
+
+        cursor.execute(*self._page_row_statement(read_mode, TICKER_PAGE_FAST_VERSION, cohort_id, symbol, cutoff,
+                                                 fast_snapshot_id(snapshot_id)))
+        fast = cursor.fetchone()
+        header = _split_header(fast, snapshot_id, symbol=symbol)
+        slow = self._slow_part(cursor, header, cohort_id=cohort_id, symbol=symbol, cutoff=cutoff)
+        payload, digest = _composed_payload(fast, slow, header, snapshot_id, cohort_id=cohort_id, symbol=symbol)
+        row = dict(fast, snapshot_id=str(snapshot_id), snapshot_type=TICKER_WORKSPACE_VERSION, payload=payload,
+                   payload_sha256=digest)
+        return row, slow
+
+    def _page_row(self, cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode, representation):
+        """(row, slow part or None). SPLIT: composed from the parts, else the page is unavailable. FULL: the stored
+        page; with the switch ON the parts are tried first and any missing / mismatching part falls back to it."""
+        if representation == "SPLIT":
+            try:
+                return self._composed_page_row(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode)
+            except _PartsUnavailable as error:
+                self._split_reads.note("UNAVAILABLE", ticker=symbol, page=snapshot_id, reason=error.reason)
+                raise TickerPublicationUnavailable(
+                    "Ticker Workspace page parts are not available for this publication") from None
+        if getattr(self, "_page_split_mode", "OFF") == "ON":
+            try:
+                with _read_savepoint(cursor):
+                    composed = self._composed_page_row(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode)
+            except _PartsUnavailable as error:
+                if error.reason == "FAST_MISSING":  # a page the writer stored in full only
+                    self._split_reads.note("FULL")
+                else:
+                    self._split_reads.note("FULL_FALLBACK", ticker=symbol, page=snapshot_id, reason=error.reason)
+            except Exception as error:  # noqa: BLE001 - the stored full page answers
+                self._split_reads.note("FULL_FALLBACK", ticker=symbol, page=snapshot_id,
+                                       reason=f"ERROR:{type(error).__name__}")
+            else:
+                self._split_reads.note("COMPOSED")
+                return composed
+        return self._full_page_row(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode), None
+
+    def _split_shadow(self, cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode, row):
+        """DUAL: compose the page from its parts beside the full page just loaded and log whether the two are
+        byte-equal (jsonb order). Never changes the answer; a page without a fast part is not logged."""
+        import json
+
+        try:
+            with _read_savepoint(cursor):
+                composed, slow = self._composed_page_row(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode)
+        except _PartsUnavailable as error:
+            if error.reason != "FAST_MISSING":
+                logging.getLogger(__name__).warning(
+                    "ticker_page_split_shadow ticker=%s page=%s slow=None equal=false reason=%s",
+                    symbol, snapshot_id, error.reason)
+            return
+        except Exception as error:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                "ticker_page_split_shadow ticker=%s page=%s slow=None equal=false reason=ERROR:%s",
+                symbol, snapshot_id, type(error).__name__)
+            return
+        equal = (json.dumps(composed["payload"], separators=(",", ":"))
+                 == json.dumps(row["payload"], separators=(",", ":"))
+                 and composed["payload_sha256"] == row["payload_sha256"]
+                 and composed["source_manifest_sha256"] == row["source_manifest_sha256"])
+        logging.getLogger(__name__).warning(
+            "ticker_page_split_shadow ticker=%s page=%s slow=%s equal=%s reason=%s", symbol, snapshot_id,
+            slow.snapshot_id, "true" if equal else "false", "OK" if equal else "BYTES_DIFFER")
+
+    def _slow_evidence_refs(self, cursor, slow, manifest, payload, *, cohort_id, security_id, cutoff):
+        """`_release_setup_refs` (+ `_verified_evidence_bodies`) of a composed page: the evidence the slow part pins
+        is resolved and its bodies verified on the first load of a page composed from it, then kept with the slow
+        part; each page rebuilds its own mapping (its `published_at` is a fast field)."""
+        if slow.evidence_digests is None:
+            refs, _metrics = _embedded_setup_refs(payload, cohort_id=cohort_id)
+            resolved = resolve_release_evidence_refs_cursor(
+                cursor, tuple(refs.values()), security_id=UUID(str(security_id)), known_by=cutoff,
+            )
+            digests = {str(ref.evidence_id): resolved[ref.evidence_id].payload_sha256 for ref in refs.values()}
+            if "chart_refs" in payload:
+                _verified_evidence_bodies(cursor, manifest, payload, cohort_id=cohort_id, cutoff=cutoff)
+            slow.evidence_digests = digests
+        refs, metrics = _embedded_setup_refs(payload, cohort_id=cohort_id)
+        return {frame: _setup_ref_mapping(ref, slow.evidence_digests[str(ref.evidence_id)], metrics[frame])
+                for frame, ref in refs.items()}
+
+    def _load_snapshot(self, symbol, cutoff, cohort_id, snapshot_id, read_mode="current", representation="FULL"):
         with self._cursor() as cursor:
             self._begin(cursor)
-            statement = (
-                "SELECT snapshot.*, "
-                "manifest.manifest_id AS cohort_manifest_id,"
-                "manifest.manifest_sha256 AS cohort_manifest_sha256,"
-                "history_binding.binding_sha256 "
-                "AS history_binding_sha256 "
-                "FROM " + SNAPSHOT_RELATION + " "
-                "JOIN rt.cohorts AS cohort ON cohort.cohort_id=snapshot.cohort_id "
-                "JOIN rt.subscription_manifests AS manifest ON manifest.manifest_id=cohort.manifest_id "
-                "LEFT JOIN rt.cohort_history_bindings AS history_binding "
-                "ON history_binding.target_cohort_id=cohort.cohort_id "
-                + (_CURRENT_SCREENING_JOIN if read_mode == "current" else "") +
-                "WHERE snapshot.cohort_id=%s AND snapshot.snapshot_type=%s AND snapshot.snapshot_key=%s "
-                "AND snapshot.generated_at<=%s AND cohort.created_at<=%s AND cohort.effective_at<=%s "
-                "AND manifest.created_at<=%s "
-            )
-            parameters = (str(cohort_id), TICKER_WORKSPACE_VERSION, symbol, cutoff, cutoff, cutoff, cutoff)
-            if read_mode == "current":
-                statement += "AND screening.generated_at<=%s AND snapshot.provider_tier=screening.provider_tier "
-                parameters += (cutoff,)
-            statement += "AND snapshot.snapshot_id=%s"
-            cursor.execute(statement, (*parameters, str(snapshot_id)))
-            row = cursor.fetchone()
-            if row is None or row["payload"] is None:
-                raise TickerPublicationUnavailable("Ticker Workspace has no stored publication for this cohort")
-            if str(row["snapshot_id"]) != str(snapshot_id):
-                raise ValueError("Ticker payload does not match its selected snapshot")
+            row, slow = self._page_row(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode, representation)
             manifest, payload = row["source_manifest"], row["payload"]
             source_cutoff = publication_source_cutoff(row["generated_at"], manifest.get("reconstruction"),
                 session_date=row.get("session_date"), market_time=payload["quote"]["as_of"])
@@ -2066,10 +2808,16 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             )
             if cursor.fetchone()["action_drift"] and read_mode != "retained":
                 raise TickerPublicationUnavailable("Ticker action evidence changed; republish required")
-            evidence_refs = _release_setup_refs(cursor, payload, cohort_id=cohort_id,
-                                                security_id=reference["security_id"], cutoff=cutoff)
-            if "chart_refs" in payload:
-                _verified_evidence_bodies(cursor, manifest, payload, cohort_id=cohort_id, cutoff=cutoff)
+            if slow is None:
+                evidence_refs = _release_setup_refs(cursor, payload, cohort_id=cohort_id,
+                                                    security_id=reference["security_id"], cutoff=cutoff)
+                if "chart_refs" in payload:
+                    _verified_evidence_bodies(cursor, manifest, payload, cohort_id=cohort_id, cutoff=cutoff)
+                if getattr(self, "_page_split_mode", "OFF") == "DUAL":  # r203: the composed page beside this one
+                    self._split_shadow(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode, row)
+            else:  # r203: a composed page; its slow part's evidence is verified once
+                evidence_refs = self._slow_evidence_refs(cursor, slow, manifest, payload, cohort_id=cohort_id,
+                                                         security_id=reference["security_id"], cutoff=cutoff)
         result = deepcopy(payload)
         result["_chart_source"] = _chart_source(
             manifest,
@@ -2254,6 +3002,16 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 except Exception:  # noqa: BLE001 - degrade to the publication's own quote, never fail the read
                     logging.getLogger(__name__).warning("Equity store quote unavailable for %s", payload["ticker"])
                     stored = None
+                if getattr(self, "_live_1m_quotes", False):
+                    # Dec 1 (r202): the newer of that answer and the newest final 1m bar; any failure keeps it.
+                    try:
+                        live = self._live_1m_quote(stored if stored is not None else quote,
+                                                   payload["_chart_source"], cutoff)
+                    except Exception:  # noqa: BLE001
+                        logging.getLogger(__name__).warning("Equity 1m quote unavailable for %s", payload["ticker"])
+                        live = None
+                    if live is not None:
+                        return live
                 if stored is not None:
                     return stored
             return quote
