@@ -1619,7 +1619,8 @@ def _project_realtime_ticker_workspace(
                     history_before=inputs.history_before.isoformat(),
                 )
             source_manifest.update(source_manifest_continuity_fields(inputs))
-            require_bounded_manifest(source_manifest, name=f"Ticker workspace {security.ticker}")
+            # r203a (Dec 1 live, stockscreener-6b): the history scope chain grew past 10 KiB; 16 KiB until r204 item A.
+            require_bounded_manifest(source_manifest, name=f"Ticker workspace {security.ticker}", limit=16 * 1024)
             payload = _fit_fundamentals_to_bound(payload, name=f"Ticker workspace {security.ticker}")
             snapshots.append(build_portal_snapshot(
                 cohort_id=inputs.cohort_id, provider_tier=inputs.provider_tier,
