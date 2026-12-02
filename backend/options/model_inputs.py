@@ -181,6 +181,7 @@ def prepare_expiration_valuation_candidate(
     rate = interpolate_rate(rates, max((expiration_date - valuation_date).days, 1))
     yield_value = equivalent_continuous_dividend_yield(spot=spot, valuation_date=valuation_date,
         expiration_date=expiration_date, risk_free_rate=rate, cash_flows=cash_flows)
+    yield_value = min(yield_value, 1.0)  # r196b Dec 2: a discrete dividend just before a 2-day expiry gives q > 1 (BAC)
     return ExpirationValuationCandidate(valuation_date, expiration_date, spot, rate, yield_value,
         expected_rate_date, tuple(row.rate_observation_id for row in rates),
         tuple(row.payload_sha256 for row in rates), cash_flows,
