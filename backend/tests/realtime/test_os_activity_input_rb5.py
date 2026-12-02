@@ -18,7 +18,7 @@ UTC = timezone.utc
 SESSION = date(2026, 11, 24)
 CUTOFF = datetime(2026, 11, 24, 18, 0, tzinfo=UTC)
 SETTING = activity.OS_ACTIVITY_INPUT_SETTING
-QUOTE_ONLY = "O:NVDA261125C00155000"      # bound, trades not streamed
+QUOTE_ONLY = "O:NVDA261211C00155000"      # bound, trades not streamed
 BROAD = "O:NVDA261204C00160000"           # outside the bound set
 STREAMED = "O:NVDA261218C00150000"
 
@@ -358,9 +358,9 @@ def test_the_lane_assembly_confirms_and_packages_a_quote_only_contract_from_acti
     invocation, lanes = base._lanes()
     signal = invocation.signal
     cutoff = base.CUTOFF
-    call = f"O:{signal.underlyer}261120C00180000"
+    call = f"O:{signal.underlyer}261127C00180000"
     contract = SimpleNamespace(instrument_id=9001, contract_id=101, catalog_version_id=7, contract_ticker=call,
-                               call_put="C", strike=Decimal("180"), expiration=date_type(2026, 11, 20), multiplier=100)
+                               call_put="C", strike=Decimal("180"), expiration=date_type(2026, 11, 27), multiplier=100)
     mark = SimpleNamespace(instrument_id=9001, bid=Decimal("1.0"), ask=Decimal("1.2"), mark=Decimal("1.1"),
                            market_time=cutoff - timedelta(milliseconds=300), evidence_id=uuid5(NAMESPACE_URL, "m"))
     vertical = SimpleNamespace(by_ticker={call: contract}, marks={9001: mark})

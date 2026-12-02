@@ -246,8 +246,9 @@ def test_rb5_needs_stream_promotion_becomes_the_windows_request_and_is_only_read
     assert x5.rb5_promotion_requests(UUID(int=6), rb5.CUTOFF)[1] == {"status": "NO_RB5_DOCUMENT"}
 
 
-def test_the_chain_only_hook_is_empty_until_rb9_is_merged():
-    assert x5.chain_only_requests(SimpleNamespace()) == ((), {"status": "NOT_BUILT"})
+def test_the_chain_only_hook_is_empty_while_the_os_chain_price_switch_is_off(monkeypatch):
+    monkeypatch.delenv("REALTIME_V3_OS_CHAIN_PRICE", raising=False)
+    assert x5.chain_only_requests(SimpleNamespace()) == ((), {"status": "OFF"})
 
 
 # ---- the fetch -----------------------------------------------------------------------------------------------------------
@@ -525,7 +526,7 @@ def test_an_empty_promotion_set_fetches_nothing(monkeypatch):
     assert result["status"] == "PINNED" and stored == {"contracts": (), "requests": 0}
     (line,) = lines
     assert line["coverage"]["contracts"] == 0 and line["promotion"]["sources"]["rb5"] == {"status": "NO_RB5_DOCUMENT"}
-    assert line["promotion"]["sources"]["chain_only"] == {"status": "NOT_BUILT"}
+    assert line["promotion"]["sources"]["chain_only"] == {"status": "OFF"}
 
 
 def test_migration_058_is_the_next_realtime_migration_without_grants_and_the_registry_lists_its_relations():

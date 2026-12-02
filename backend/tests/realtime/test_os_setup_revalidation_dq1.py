@@ -302,13 +302,13 @@ def _setup_loader(monkeypatch, *, breach, spot=None, vertical=None, prints=None)
     invocation, lanes = _lanes()
     sig = invocation.signal
     plan = SimpleNamespace(**vars(_plan()), equity_input_receipt=SimpleNamespace(cutoff=FIX_CUTOFF))
-    call = f"O:{sig.underlyer}261120C00180000"
+    call = f"O:{sig.underlyer}261127C00180000"
     if prints is None:
         prints = (OSParticipationPrint(call, sig.underlyer, "C", CUTOFF - timedelta(minutes=5), 10, Decimal("1000"),
                                        "AT_OR_ABOVE_ASK", False, 1500, 300),)
     if vertical is None:
         contract = SimpleNamespace(instrument_id=9001, contract_id=101, catalog_version_id=7, contract_ticker=call,
-                                   call_put="C", strike=Decimal("180"), expiration=date(2026, 11, 20), multiplier=100)
+                                   call_put="C", strike=Decimal("180"), expiration=date(2026, 11, 27), multiplier=100)
         mark = SimpleNamespace(instrument_id=9001, bid=Decimal("1.0"), ask=Decimal("1.2"), mark=Decimal("1.1"),
                                market_time=CUTOFF - timedelta(milliseconds=300), evidence_id=uuid5(NAMESPACE_URL, "m"))
         vertical = SimpleNamespace(by_ticker={call: contract}, marks={9001: mark},
@@ -395,7 +395,7 @@ def test_on_flow20_confirmation_never_reaches_an_invalid_setup(monkeypatch):
     from test_os_participation import CUTOFF
 
     apply, sig, plan, call = _setup_loader(monkeypatch, breach=True, prints=tuple(
-        OSParticipationPrint(contract_ticker="O:AAPL261120C00180000", underlyer="AAPL", call_put="C",
+        OSParticipationPrint(contract_ticker="O:AAPL261127C00180000", underlyer="AAPL", call_put="C",
                              event_time=CUTOFF - timedelta(minutes=minutes), size=400, premium=Decimal("80000"),
                              side_class="AT_OR_ABOVE_ASK", multi_leg=False, day_volume=1500, open_interest=300,
                              side_confidence="HIGH") for minutes in (2, 4, 6)))

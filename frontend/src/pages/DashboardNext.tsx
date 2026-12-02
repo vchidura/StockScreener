@@ -13,6 +13,7 @@ import {
   formatDollars, formatPercent, formatPoints, formatPrice, formatSession, formatShare, isNumber, marketHoursText, polarity, scaleEnd,
   tickerBreakdown,
 } from './marketBoardModel'
+import { INDEX_BAND_NOTE, IndexBandCells, useIndexBand } from './IndexBand'
 import './OptionsFlowPage.css'
 import './OptionsOverviewPage.css'
 import './MarketConditionsPage.css'
@@ -87,6 +88,7 @@ function Positioning({ underlyer, exposure, tide }: { underlyer: string; exposur
   const levels = exposure?.available ? exposure.levels : undefined
   const spot = exposure?.spot ? Number(exposure.spot) : null
   const regime = levels?.regime_at_spot === 'POSITIVE_GAMMA' ? 'Positive gamma' : levels?.regime_at_spot === 'NEGATIVE_GAMMA' ? 'Negative gamma' : 'Undetermined'
+  const band = useIndexBand(underlyer)
   return (
     <div className="db-position">
       <header><Link to={`/options/overview?underlyer=${underlyer}`}>{underlyer}</Link><span>{spot ? `spot ${strike(spot)}` : 'no chain capture'}</span></header>
@@ -96,6 +98,7 @@ function Positioning({ underlyer, exposure, tide }: { underlyer: string; exposur
         <div><dt>Call wall</dt><dd>{strike(levels?.call_wall?.strike)}<small>{formatPercent(levels?.call_wall?.distance_to_spot_fraction)}</small></dd></div>
         <div><dt>Put wall</dt><dd>{strike(levels?.put_wall?.strike)}<small>{formatPercent(levels?.put_wall?.distance_to_spot_fraction)}</small></dd></div>
       </dl>
+      <dl className="db-position__band" title={INDEX_BAND_NOTE}><IndexBandCells band={band.data} /></dl>
       <div className="db-position__tide">
         <div><span>Options tide, running net premium</span>
           <b><i className="db-dot" style={{ background: 'var(--flow-call)' }} />Calls {formatDollars(tide?.totals?.call_net_premium)}</b>
@@ -283,7 +286,7 @@ export default function DashboardNext() {
         </Section>
       </div>
 
-      <Section icon={<Layers size={17} />} title="Options positioning" detail="Dealer gamma levels from the stored chain (assumes dealers long calls, short puts) and the options tide from stored large prints"
+      <Section icon={<Layers size={17} />} title="Options positioning" detail="Price against the intraday band with the same-day call and put · Dealer gamma levels from the stored chain (assumes dealers long calls, short puts) and the options tide from stored large prints"
         aside={<More to="/options/overview">Options Research</More>}>
         <div className="db-positions">
           {POSITIONING.map((underlyer, index) => <Positioning key={underlyer} underlyer={underlyer} exposure={exposures[index]?.data} tide={tides[index]?.data} />)}

@@ -1842,6 +1842,12 @@ def _os_participation_inputs(cursor, plan, captured):
             decision_at=plan.cutoff, session_close=session_close, current_ids=current_ids,
         ):
             signals[signal.detector_id].append((signal, first_window))
+    # G106 section 17 (Nov 30; user: correct the rules, no switch): only the OS1 signals at a setup of
+    # os_setup_quality_v1 go on (OS2 dropped), with one OS_SETUP_QUALITY_RECORD line. It reads the session's 5m bars in
+    # its own savepoint; a failed read raises here and the caller blocks the OS lanes for the window (fail closed).
+    from .advanced_options_os_setup_quality import apply_setup_rule
+
+    signals = apply_setup_rule(cursor, plan, captured, signals)
     live_underlyings = sorted({signal.underlyer for items in signals.values() for signal, _ in items})
     prints = ()
     if live_underlyings:
@@ -1963,6 +1969,12 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         )
     stock = stock_arm_window(plan, vertical, marked, policy)
     stock_only = stock is not None and stock.applied
+    # G106 section 17 (Nov 30): REALTIME_V3_INDEX_NOISE_BAND (OFF = returns at once: no read, no line). RECORD: one
+    # INDEX_NOISE_BAND_RECORD line (QQQ / SPY band signal and the same-day option's cutoff mark). Never raises; the
+    # lanes below do not read it.
+    from .advanced_options_index_noise_band import record_index_noise_band
+
+    record_index_noise_band(cursor, plan, captured, vertical, marked)
     result = []
     for detector in (DetectorFamily.OS1, DetectorFamily.OS2):
         lane, identity = lanes[detector]
@@ -2018,6 +2030,12 @@ def _apply_os_participation(cursor, plan, mode, lanes, captured):
         catalog_document = None
         if catalog_mode is OSExpressionCatalogMode.RECORD and live:
             catalog_document = expression_catalog_lane(cursor, plan, detector.value, live, outcomes, vertical)
+        # G106 section 17 (Nov 30): REALTIME_V3_OS_CHAIN_PRICE (OFF = returns at once). RECORD: the chain contract each
+        # live signal would need and the stream does not carry is kept for the X5 REST cutoff quote step, with one
+        # OS_CHAIN_PRICE_RECORD line. Record only: the outcomes are not touched; never raises.
+        from .advanced_options_os_chain_price import record_os_chain_price
+
+        record_os_chain_price(cursor, plan, detector.value, live, outcomes, vertical)
         record = OSParticipationLaneRecord(detector.value, mode, policy, plan.cutoff, outcomes=outcomes,
                                            refill_mode=refill_mode, setup_mode=setup_mode.value,
                                            expression_catalog=catalog_document)

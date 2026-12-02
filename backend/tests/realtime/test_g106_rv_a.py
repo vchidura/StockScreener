@@ -54,7 +54,7 @@ from rv_a_parity_scenarios import CUTOFF, FLOOR, LADDER, SCENARIOS, put, signal
 
 # Existing policy hashes (unchanged by RV-A) and RV-A's own.
 # With the OS zero-DTE gate, permanent ON since r189 (the gate-off hash was 00cd2392...).
-OS_V2_POLICY_SHA256 = "32a148310e109caac74d71163a87b8b58fcdaac36345e8044aae87a01d260b33"
+OS_V2_POLICY_SHA256 = "bd7f9d367f1be06ac311e8c7dd2d22731ce5ac770a26226811f56f2cdf1b8a73"
 FLOW20_SHA256 = "db25ec3e43fd6062170d9b2ace9c0701aeb6e3e71462bfaf4073af70261858d0"
 AGGRESSOR_V1_SHA256 = "df625f648b7ec9d4761cf834d160a9a4367ddc6aeaca21f1074dd0459d866fbb"
 AGGRESSOR_V2_SHA256 = "a1867d1061111e0ed2e93031b72d37c346d12291f3aa53fd9083e0963587dc39"
@@ -242,7 +242,7 @@ def _loader_inputs(monkeypatch):
     invocation, lanes = _lanes()
     sig = invocation.signal
     plan = _plan()
-    strong, usable = f"O:{sig.underlyer}261120C00180000", f"O:{sig.underlyer}261120C00185000"
+    strong, usable = f"O:{sig.underlyer}261127C00180000", f"O:{sig.underlyer}261127C00185000"
     prints = (
         OSParticipationPrint(strong, sig.underlyer, "C", plan.cutoff - timedelta(minutes=5), 10, Decimal("1000"),
                              "AT_OR_ABOVE_ASK", False, 3000, 300),   # ratio 10, no usable mark
@@ -251,7 +251,7 @@ def _loader_inputs(monkeypatch):
     )
     contracts = {
         ticker: SimpleNamespace(instrument_id=9000 + n, contract_id=100 + n, catalog_version_id=7, contract_ticker=ticker,
-                                call_put="C", strike=Decimal(strike), expiration=date(2026, 11, 20), multiplier=100)
+                                call_put="C", strike=Decimal(strike), expiration=date(2026, 11, 27), multiplier=100)
         for n, (ticker, strike) in enumerate(((strong, "180"), (usable, "185")))
     }
     mark = SimpleNamespace(instrument_id=9001, bid=Decimal("1.0"), ask=Decimal("1.2"), mark=Decimal("1.1"),

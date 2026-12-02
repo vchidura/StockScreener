@@ -2082,6 +2082,25 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
         )
         return result
 
+    def raw_five_minute_bars(self, ticker, *, available_by, cohort_id, start):
+        """Nov 30 (user, Market Board index band): the final RTH 5-minute bars (raw prices) of one ticker with
+        `start <= bar_start` known at `available_by`, as chart-like points (time = bar start, open, close). The stored
+        5-minute chart keeps about ten sessions; the band needs fourteen. The instrument is the current workspace
+        publication's, as the forming-bar read takes it."""
+        from .equity_bar_repository import load_known_bar_revisions_cursor
+
+        cutoff = _utc(available_by, "available_by")
+        payload = self._snapshot(ticker, cutoff, cohort_id, None, "current", strict_snapshot=False)
+        instrument_id = int(payload["_chart_source"]["instrument_id"])
+        with self._cursor() as cursor:
+            self._begin(cursor)
+            loaded = load_known_bar_revisions_cursor(
+                cursor, instrument_ids=(instrument_id,), interval="5m", basis="RAW_UNADJUSTED", known_by=cutoff,
+                start=_utc(start, "start"), end=cutoff, scopes=("RTH",))
+        return [dict(time=int(row["bar_start"].timestamp()), open=float(row["open_price"]),
+                     close=float(row["close_price"]))
+                for row in loaded.get(instrument_id, ()) if row["is_final"]]
+
     def read(self, ticker, contract, *, available_by, cohort_id=None, interval="1d", period="1y", report_limit=12,
              days_forward=30, snapshot_id=None, read_mode="current", session_date=None):
         cutoff = _utc(available_by, "available_by")

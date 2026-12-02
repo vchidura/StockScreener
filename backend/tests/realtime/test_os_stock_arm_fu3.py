@@ -48,10 +48,10 @@ OLD_KEY = "REALTIME_V3_OS_STOCK_ARM"  # the retired RECORD lane's key (switch ba
 OLD_VALUES = [None, "OFF", "RECORD", "ON", "junk"]
 # The v2 policies include the OS zero-DTE gate, permanent ON since r189 (gate-off hashes: RATIO 00cd2392...,
 # FLOW20 42ceeea2..., STOCK_ONLY 71f76120...).
-OS_V2_POLICY_SHA256 = "32a148310e109caac74d71163a87b8b58fcdaac36345e8044aae87a01d260b33"  # RATIO default
-FLOW20_V2_POLICY_SHA256 = "b9e912e63b142805eb5c98a96db517fbd502e0c656c147329ca6dbf856d0a928"
-STOCK_ARM_SHA256 = "3f9d92c682b576cada1a1c4e02d33cf59fe6a552287e4d4d598672a4f2deda42"  # os_stock_only_expression_v1
-STOCK_ONLY_V2_POLICY_SHA256 = "7b7f0f96ffd252dea7cfe4a8740a5e3ccdbb835736b322af86876bb7373179f9"
+OS_V2_POLICY_SHA256 = "bd7f9d367f1be06ac311e8c7dd2d22731ce5ac770a26226811f56f2cdf1b8a73"  # RATIO default
+FLOW20_V2_POLICY_SHA256 = "5147f6a156a2d7f55671c105605576c49f47176ad61d9bc53b168bb6782f573d"
+STOCK_ARM_SHA256 = "96379c3dbc337ca5d068f1ae30f803cec0a397a4fa115b790fee6a30adc3ef8e"  # os_stock_only_expression_v2
+STOCK_ONLY_V2_POLICY_SHA256 = "2e59cbb2790c8a5c9c89a391c8d23ed726d184693d74e10b2108719a798f88ad"
 FLOOR = ActivityLiquidityFloorPolicy(minimum_prior_open_interest=100, minimum_day_volume=500)
 SETTINGS = ("REALTIME_V3_OS_PARTICIPATION", OLD_KEY, CONFIRMATION, OS_REFILL_SETTING,
             "REALTIME_V3_O1_LIQUIDITY_FLOOR_MIN_OPEN_INTEREST", "REALTIME_V3_O1_LIQUIDITY_FLOOR_MIN_DAY_VOLUME")
@@ -110,7 +110,7 @@ def test_confirmation_values_policy_hashes_and_parity():
     assert os_participation_policy_from({CONFIRMATION: "FLOW20"}).policy_sha256 == FLOW20_V2_POLICY_SHA256
     assert stock.policy_sha256 == STOCK_ONLY_V2_POLICY_SHA256 and OS_STOCK_ARM_POLICY_SHA256 == STOCK_ARM_SHA256
     assert arm.OS_STOCK_ARM_POLICY_DOCUMENT["thresholds"] == "UNCALIBRATED_SEEDS"
-    assert arm.OS_STOCK_ARM_POLICY_DOCUMENT["minimum_abs_delta"] == "0.30"
+    assert arm.OS_STOCK_ARM_POLICY_DOCUMENT["minimum_abs_delta"] == "0.35"
     with pytest.raises(ValueError, match="RATIO, FLOW20 or STOCK_ONLY"):
         os_participation_policy_from({CONFIRMATION: "STOCK"})
 
@@ -173,9 +173,9 @@ def test_filters_each_exclude_with_their_reason_and_delta_is_solved_only_for_sur
         _row("cheap", bid="0.20", ask="0.21"),         # mid 0.205 < 0.25
         _row("wide", bid="1.00", ask="1.12"),          # spread 11.3% of mid
         _row("lowdelta"), _row("highdelta"), _row("nodelta"),
-        _row("edge_lo", dte=1), _row("edge_hi", dte=45, bid="0.24", ask="0.26"),  # mid 0.25, spread 8%
+        _row("edge_lo", dte=5), _row("edge_hi", dte=45, bid="0.24", ask="0.26"),  # mid 0.25, spread 8%
     ]
-    deltas = {"ok": -0.45, "lowdelta": -0.29, "highdelta": -0.61, "edge_lo": -0.30, "edge_hi": -0.60}
+    deltas = {"ok": -0.45, "lowdelta": -0.34, "highdelta": -0.61, "edge_lo": -0.35, "edge_hi": -0.60}
     result, asked = _select(rows, deltas)
     assert set(asked) == {"ok", "lowdelta", "highdelta", "nodelta", "edge_lo", "edge_hi"}
     assert result["candidates"] == 14 and result["eligible"] == 3

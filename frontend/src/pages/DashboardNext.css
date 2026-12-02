@@ -45,6 +45,7 @@
 .db-position dt { color: var(--tm-faint); font-size: 9px; font-weight: 800; text-transform: uppercase; }
 .db-position dd { margin: 2px 0 0; font-size: 13px; font-weight: 800; }
 .db-position dd small { display: block; color: var(--tm-muted); font-size: 9px; font-weight: 600; }
+.db-position dl.db-position__band { padding-top: 9px; border-top: 1px solid var(--tm-line); }
 .db-position__tide { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 9px; border-top: 1px solid var(--tm-line); }
 .db-position__tide > div { display: grid; gap: 3px; }
 .db-position__tide span { color: var(--tm-faint); font-size: 9px; font-weight: 800; text-transform: uppercase; }

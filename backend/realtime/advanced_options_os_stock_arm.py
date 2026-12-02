@@ -58,7 +58,10 @@ from options.dual_origin import activity_liquidity_floor_reasons
 
 from .contracts import canonical_sha256
 
-OS_STOCK_ARM_POLICY_VERSION = "os_stock_only_expression_v1"
+# v2 (Nov 30 2026): at least 5 days to expiry (was 1) and abs(delta) from 0.35 (was 0.30). Of the 49 OS alerts of
+# Nov 11-27, 33 had 2 days or fewer (option at the next session: median -97%) and none of the 12 more than 2% out of
+# the money was up at the close. v2 is the default OS confirmation since the same day.
+OS_STOCK_ARM_POLICY_VERSION = "os_stock_only_expression_v2"
 STOCK_ONLY = "STOCK_ONLY"
 STOCK_ONLY_EVENT_KEY = "STOCK_ONLY"  # in place of the contract in the v2 event id: one event per signal
 STOCK_ARM_MAX_TRIES = 5
@@ -66,8 +69,8 @@ STOCK_ARM_RANKED_LISTED = 3
 EXCHANGE_TIME_ZONE = ZoneInfo("America/New_York")
 
 STOCK_ARM_SEEDS = {
-    "minimum_dte": 1, "maximum_dte": 45,
-    "minimum_abs_delta": "0.30", "maximum_abs_delta": "0.60", "target_abs_delta": "0.45",
+    "minimum_dte": 5, "maximum_dte": 45,
+    "minimum_abs_delta": "0.35", "maximum_abs_delta": "0.60", "target_abs_delta": "0.45",
     "maximum_spread_pct_of_mid": 10, "minimum_mid": "0.25",
     "preferred_dte_low": 7, "preferred_dte_high": 14,
 }

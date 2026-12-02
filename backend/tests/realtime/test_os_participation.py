@@ -17,6 +17,7 @@ import realtime.advanced_options_native_adapters as adapters
 import realtime.advanced_options_native_loader as loader
 from equity.domain import BarAvailabilityMode, BarSessionScope, BarSourceKind, EquityBarRevision
 from options.dual_origin import ActivityLiquidityFloorPolicy
+from options.stock_bar_detection import ADVANCED_OPTIONS_STOCK_BAR_SIGNAL_POLICY_SHA256
 from realtime.advanced_options_cycle import AdvancedOptionsDetectorContext
 from realtime.advanced_options_native_adapters import (
     AdvancedOSInvocation,
@@ -52,7 +53,7 @@ from test_advanced_options_cycle import _gate_and_receipt
 UTC = timezone.utc
 CUTOFF = datetime(2026, 11, 16, 18, 0, tzinfo=UTC)
 # The v2 policy with the OS zero-DTE gate (permanent ON since r189; the gate-off hash was 00cd2392...).
-POLICY_DEFAULT_SHA256 = "32a148310e109caac74d71163a87b8b58fcdaac36345e8044aae87a01d260b33"
+POLICY_DEFAULT_SHA256 = "bd7f9d367f1be06ac311e8c7dd2d22731ce5ac770a26226811f56f2cdf1b8a73"
 # flow20 (Nov 17): its settings, cleared at every process start below.
 FLOW20_SETTINGS = ("REALTIME_V3_OS_PARTICIPATION_FLOW20_MIN_NET_PREMIUM",
                    "REALTIME_V3_OS_PARTICIPATION_FLOW20_MIN_IMBALANCE_PCT",
@@ -85,9 +86,9 @@ def _signal(direction=-1, detector="OS2", first=True):
                         valid_until=CUTOFF + timedelta(minutes=25), first_window=first)
 
 
-PUT = "O:NVDA261120P00170000"
-PUT2 = "O:NVDA261120P00165000"
-CALL = "O:NVDA261120C00180000"
+PUT = "O:NVDA261127P00170000"
+PUT2 = "O:NVDA261127P00165000"
+CALL = "O:NVDA261127C00180000"
 
 
 # --- switch and policy -----------------------------------------------------------------------------------------------
@@ -336,7 +337,7 @@ def test_on_evaluates_v2_invocations_and_packages_the_confirming_contract(capsys
     signal = invocation.signal
     cutoff = signal.received_at + timedelta(minutes=1)
     view = OSSignalView("OS1", str(signal.signal_id), signal.underlyer, 1, signal.market_time, signal.valid_until, False)
-    call = f"O:{signal.underlyer}261120C00180000"
+    call = f"O:{signal.underlyer}261127C00180000"
     prints = [OSParticipationPrint(call, signal.underlyer, "C", cutoff - timedelta(minutes=20), 10, Decimal("1000"),
                                    "AT_OR_ABOVE_ASK", False, 1500, 300)]
     outcome = evaluate_os_participation(view, contract_participation(prints, cutoff), cutoff=cutoff,
@@ -438,11 +439,11 @@ def test_inputs_failure_keeps_v1_in_record_and_blocks_v2_lanes_on(monkeypatch):
 def test_on_replaces_the_pairings_with_one_v2_invocation_per_live_signal(monkeypatch):
     invocation, lanes = _lanes()
     signal = invocation.signal
-    call = f"O:{signal.underlyer}261120C00180000"
+    call = f"O:{signal.underlyer}261127C00180000"
     prints = (OSParticipationPrint(call, signal.underlyer, "C", CUTOFF - timedelta(minutes=5), 10, Decimal("1000"),
                                    "AT_OR_ABOVE_ASK", False, 1500, 300),)
     contract = SimpleNamespace(instrument_id=9001, contract_id=101, catalog_version_id=7, contract_ticker=call,
-                               call_put="C", strike=Decimal("180"), expiration=date(2026, 11, 20), multiplier=100)
+                               call_put="C", strike=Decimal("180"), expiration=date(2026, 11, 27), multiplier=100)
     mark = SimpleNamespace(instrument_id=9001, bid=Decimal("1.0"), ask=Decimal("1.2"), mark=Decimal("1.1"),
                            market_time=CUTOFF - timedelta(milliseconds=300), evidence_id=uuid5(NAMESPACE_URL, "m"))
     vertical = SimpleNamespace(by_ticker={call: contract}, marks={9001: mark})
@@ -481,7 +482,73 @@ def _row(bar):
     }
 
 
-def test_inputs_read_keeps_earlier_signals_and_reads_prints_only_for_their_underlyings(monkeypatch):
+class _SetupCursor:
+    """The corrected trigger's own read: savepoint, timeout, instruments; the bars come from a patched loader."""
+
+    def __init__(self):
+        self.result = []
+
+    def execute(self, sql, params=None):
+        self.result = ([{"instrument_id": 77, "security_id": str(SECURITY)}] if sql.startswith("SELECT instrument_id")
+                       else [{"statement_timeout": "30s"}])
+
+    def fetchall(self):
+        return self.result
+
+    def fetchone(self):
+        return self.result[0]
+
+
+def _setup_plan(minutes):
+    return SimpleNamespace(
+        cutoff=OPEN + timedelta(minutes=minutes, seconds=40),
+        equity_input_receipt=SimpleNamespace(cutoff=OPEN + timedelta(minutes=minutes)),
+        enrollment=SimpleNamespace(equity_plan=SimpleNamespace(security_ids=(("NVDA", SECURITY),))),
+        control_plane=SimpleNamespace(universe=SimpleNamespace(option_underlyings=("NVDA",)), session_date=SESSION),
+    )
+
+
+@pytest.mark.real_os_setup_rule
+def test_a_held_gap_is_a_one_bar_os1_signal_alive_for_its_validity(monkeypatch, capsys):
+    """Nov 30: the session's first 5m bar closes outside the band (99-101). The detector has no signal for it (OS1
+    needs a close inside first); the window builds the one-bar OS1 form and drops the detector's OS2 wiggles."""
+    from realtime import advanced_options_os_setup_quality as setup_rule
+    from realtime import equity_bar_repository
+
+    bars = _bars(102, 102.6, 102.3, 102.9, 103, 103.1, 103.2, 103.3)
+    daily = {"NVDA": [item for item in bars if item[0].interval == "1d"]}
+    five = [_row(item[0]) for item in bars if item[0].interval == "5m"]
+    monkeypatch.setattr(equity_bar_repository, "load_known_bar_revisions_cursor",
+                        lambda cursor, **kwargs: {77: [row for row in five if row["bar_end"] <= kwargs["end"]]})
+    captured = {DetectorFamily.OS1: {"by_ticker": daily, "known_by": OPEN + timedelta(minutes=40)}}
+    plan = _setup_plan(20)
+    detected = {"OS1": [], "OS2": []}
+    for signal, first_window in _live(bars, plan.equity_input_receipt.cutoff, plan.cutoff):
+        detected[signal.detector_id].append((signal, first_window))
+    assert detected["OS1"] == [] and detected["OS2"]  # the old rule: no OS1, an OS2 on the wiggle
+    kept = setup_rule.apply_setup_rule(_SetupCursor(), plan, captured, detected)
+    ((gap, first_window),) = kept["OS1"]
+    assert kept["OS2"] == [] and first_window is False
+    assert (gap.detector_id, gap.direction, len(gap.bars), gap.interval) == ("OS1", 1, 1, "5m")
+    assert gap.market_time == OPEN + timedelta(minutes=5) and gap.valid_until == OPEN + timedelta(minutes=35)
+    assert gap.trigger_price == Decimal("102") and gap.stop == Decimal("100") and gap.target == Decimal("104")
+    assert gap.policy_sha256 == ADVANCED_OPTIONS_STOCK_BAR_SIGNAL_POLICY_SHA256
+    record = json.loads(capsys.readouterr().err.split("OS_SETUP_QUALITY_RECORD ", 1)[1].splitlines()[0])
+    assert record["held_gap_signals"] == 1 and record["session"] == {"NVDA": [[0, 1, 1]]}
+    # The same signal (same id) in the first window, and none once its 30 minutes are over.
+    ((early, first_window),) = setup_rule.apply_setup_rule(_SetupCursor(), _setup_plan(5), captured, {"OS1": [], "OS2": []})["OS1"]
+    assert early.signal_id == gap.signal_id and first_window is True
+    assert setup_rule.apply_setup_rule(_SetupCursor(), _setup_plan(35), captured, {"OS1": [], "OS2": []})["OS1"] == []
+    # The one-bar form is OS1 on 5m outside the band only.
+    with pytest.raises(ValueError):
+        gap.model_copy(update={"direction": -1}).__class__.model_validate(
+            {**gap.model_dump(), "direction": -1, "target": Decimal("100")})
+    with pytest.raises(ValueError):
+        gap.__class__.model_validate({**gap.model_dump(), "detector_id": "OS2"})
+
+
+@pytest.mark.real_os_setup_rule
+def test_inputs_read_keeps_earlier_signals_and_reads_prints_only_for_their_underlyings(monkeypatch, capsys):
     """The real `_os_participation_inputs` over a fake cursor: the extended 5m read keeps the 14:40 OS1 signal alive
     at 15:09:50, the prints read is bounded to the cohort, session, flow, committed offset, cutoff and underlyings."""
     bars = _bars(100, 101.1, 101.5, 101.6, 101.7, 101.8, 101.9)
@@ -495,6 +562,10 @@ def test_inputs_read_keeps_earlier_signals_and_reads_prints_only_for_their_under
         return {77: [row for row in five if row["bar_end"] <= kwargs["end"]]}
 
     monkeypatch.setattr(loader, "load_known_bar_revisions_cursor", known)
+    # Nov 30: the corrected stock trigger runs for real here (its own read of the session's bars, then the filter).
+    from realtime import equity_bar_repository
+
+    monkeypatch.setattr(equity_bar_repository, "load_known_bar_revisions_cursor", known)
     monkeypatch.setattr(loader, "load_o1_vertical_inputs_cursor", lambda cursor, plan: "VERTICAL")
 
     class Cursor:
@@ -505,8 +576,10 @@ def test_inputs_read_keeps_earlier_signals_and_reads_prints_only_for_their_under
             self.statements.append((sql, params))
             if sql.startswith("SELECT instrument_id,security_id"):
                 self.result = [{"instrument_id": 77, "security_id": str(SECURITY)}]
+            elif "SAVEPOINT" in sql or sql.startswith("SHOW") or "set_config" in sql:
+                self.result = [{"statement_timeout": "30s"}]
             elif sql == loader._OS_PARTICIPATION_PRINTS_SQL:
-                self.result = [{"contract_ticker": "O:NVDA261120C00180000", "underlyer": "NVDA", "call_put": "C",
+                self.result = [{"contract_ticker": "O:NVDA261127C00180000", "underlyer": "NVDA", "call_put": "C",
                                 "event_time": OPEN + timedelta(minutes=30), "size": 10, "premium": Decimal("1000"),
                                 "side_class": "AT_OR_ABOVE_ASK", "is_multi_leg": False,
                                 "cumulative_volume_after": 1500, "prior_open_interest": 300}]
@@ -515,6 +588,9 @@ def test_inputs_read_keeps_earlier_signals_and_reads_prints_only_for_their_under
 
         def fetchall(self):
             return self.result
+
+        def fetchone(self):
+            return self.result[0]
 
     plan = SimpleNamespace(
         cutoff=OPEN + timedelta(minutes=39, seconds=50),
@@ -531,6 +607,10 @@ def test_inputs_read_keeps_earlier_signals_and_reads_prints_only_for_their_under
     assert calls[0]["latest"] == 9 and calls[0]["interval"] == "5m" and calls[0]["end"] == equity_cutoff
     (os1,) = signals["OS1"]
     assert os1[0].market_time == OPEN + timedelta(minutes=10) and os1[1] is False  # alive 29 minutes on
+    # The break at 14:40 is the session's one setup; the rule read the whole session and wrote its line.
+    assert calls[1]["latest"] == 84 and signals["OS2"] == []
+    record = json.loads(capsys.readouterr().err.split("OS_SETUP_QUALITY_RECORD ", 1)[1].splitlines()[0])
+    assert record["session"] == {"NVDA": [[1, 1, 1]]} and record["kept"] == {"OS1": 1, "OS2": 0}
     sql, params = cursor.statements[-1]
     assert sql == loader._OS_PARTICIPATION_PRINTS_SQL and params[-1] == ["NVDA"] and params[3] == 10
     assert params[5] == plan.cutoff
@@ -539,7 +619,7 @@ def test_inputs_read_keeps_earlier_signals_and_reads_prints_only_for_their_under
                                                      os1[0].valid_until, False),
                                         contract_participation(prints, plan.cutoff), cutoff=plan.cutoff,
                                         policy=os_participation_policy())
-    assert outcome.confirmed_contract == "O:NVDA261120C00180000"
+    assert outcome.confirmed_contract == "O:NVDA261127C00180000"
     # No live signal: no prints read and no marks read.
     quiet = {DetectorFamily.OS1: {"by_ticker": daily, "signals": (), "known_by": equity_cutoff}}
     flat = [_row(item[0]) for item in _bars(100, 100.2, 100.1) if item[0].interval == "5m"]
@@ -710,7 +790,7 @@ def test_flow20_and_levels_in_the_record_and_window_lines():
 def test_the_loader_passes_each_names_flow20_and_reads_confidence_and_revision(monkeypatch):
     invocation, lanes = _lanes()
     signal = invocation.signal
-    call = f"O:{signal.underlyer}261120C00180000"
+    call = f"O:{signal.underlyer}261127C00180000"
     plan = _plan()
     prints = (OSParticipationPrint(call, signal.underlyer, "C", plan.cutoff - timedelta(minutes=5), 10,
                                    Decimal("50000"), "AT_OR_ABOVE_ASK", False, 1500, 300, "HIGH", 1),)

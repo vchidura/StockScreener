@@ -14,6 +14,7 @@ import {
 import './OptionsFlowPage.css'
 import './OptionsOverviewPage.css'
 import './MarketConditionsPage.css'
+import { INDEX_BAND_NAMES, INDEX_BAND_NOTE, IndexBandCells, useIndexBand } from './IndexBand'
 
 const RANGES = [{ value: '21', label: '1M' }, { value: '63', label: '3M' }, { value: '126', label: '6M' }, { value: '251', label: '1Y' }] as const
 const SERIES_COLORS: Record<string, string> = { SPY: 'var(--mb-spy)', QQQ: 'var(--mb-qqq)' }
@@ -452,6 +453,8 @@ export default function MarketConditionsPage() {
     enabled: Boolean(board), staleTime: 60_000, refetchInterval: 60_000, retry: false, placeholderData: keepPreviousData,
   })
   if (optionsTide.data?.underlyers.length) knownUnderlyers.current = optionsTide.data.underlyers
+  // Nov 30 (user): SPY / QQQ only - the intraday band and the same-day call and put under the Options tide.
+  const indexBand = useIndexBand(optionsTide.data?.underlyer ?? optionUnderlyer)
 
   usePublishPageContext({
     // Nov 26 (user review): the page's lens (strength against SPY / QQQ) and its sections, in order.
@@ -611,6 +614,10 @@ export default function MarketConditionsPage() {
             : <p className="ov-empty">{optionsTide.isLoading ? 'Reading the stored option prints…'
               : optionsTide.isError ? `Options tide unavailable: ${optionsTide.error instanceof Error ? optionsTide.error.message : 'the read failed'}`
                 : `No stored option prints with a bid or ask side for ${optionUnderlyer} in this session yet.`}</p>}
+          {INDEX_BAND_NAMES.includes(optionsTide.data?.underlyer ?? optionUnderlyer) && <>
+            <dl className="mc-index-band"><IndexBandCells band={indexBand.data} /></dl>
+            <div className="ov-chart-foot"><span>{INDEX_BAND_NOTE}</span></div>
+          </>}
           <div className="ov-chart-foot"><span>
             Calls rising faster, or puts falling, reads as more bullish positioning; the reverse as more bearish. Lines moving together say little.
             {optionsTide.data?.totals && <> In the net: {formatShare(optionsTide.data.totals.premium_in_net_fraction)} of stored premium ({optionsTide.data.totals.prints_in_net.toLocaleString('en-US')} of {optionsTide.data.totals.prints.toLocaleString('en-US')} prints); inside-spread and multi-leg prints are left out. Smaller than a whole-market figure.</>}

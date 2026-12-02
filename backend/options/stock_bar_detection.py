@@ -136,7 +136,9 @@ class CanonicalStockSignal(Contract):
     stop: Decimal = Field(gt=0, allow_inf_nan=False)
     target: Decimal = Field(gt=0, allow_inf_nan=False)
     daily_bars: tuple[CanonicalStockBarPoint, ...] = Field(min_length=15, max_length=15)
-    bars: tuple[CanonicalStockBarPoint, ...] = Field(min_length=2, max_length=3)
+    # One bar: the OS1 held-gap form only (Nov 30 2026, os_setup_quality_v1): the session's first 5m bar closed outside
+    # the band, so the close before it is the prior session's close. Built by the Options window, not by the detector.
+    bars: tuple[CanonicalStockBarPoint, ...] = Field(min_length=1, max_length=3)
     market_time: AwareDatetime
     available_at: AwareDatetime
     received_at: AwareDatetime
@@ -154,6 +156,9 @@ class CanonicalStockSignal(Contract):
             else STOCK_BAR_SIGNAL_POLICY_SHA256
         )
         expected_count = 2 if self.detector_id in ("S1", "OS1") else 3
+        held_gap = self.detector_id == "OS1" and len(self.bars) == 1 and self.interval == "5m"
+        if held_gap:
+            expected_count = 1
         expected_id = uuid5(NAMESPACE_URL, ":".join(("canonical-stock-signal", self.policy_sha256,
             self.detector_id, str(self.security_id), self.session_date.isoformat(), str(self.direction),
             str(self.bars[-1].bar_revision_id))))
@@ -178,7 +183,9 @@ class CanonicalStockSignal(Contract):
             raise ValueError("canonical stock signal daily ATR lineage mismatch")
         closes = tuple(bar.close for bar in self.bars)
         upper, lower = self.prior_close + self.threshold, self.prior_close - self.threshold
-        if self.detector_id in ("S1", "OS1"):
+        if held_gap:
+            valid_pattern = self.direction == 1 and closes[0] > upper or self.direction == -1 and closes[0] < lower
+        elif self.detector_id in ("S1", "OS1"):
             valid_pattern = lower <= closes[0] <= upper and (
                 self.direction == 1 and closes[1] > upper or self.direction == -1 and closes[1] < lower)
         else:

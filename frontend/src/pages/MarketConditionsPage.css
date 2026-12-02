@@ -122,3 +122,10 @@
   .mb-stats > div { border-bottom: 1px solid var(--tm-line); }
   .mb-weekdays { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Nov 30: SPY / QQQ intraday band under the Options tide. */
+.mc-index-band { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 10px 12px 0; }
+.mc-index-band dt { color: var(--tm-faint); font-size: 9px; font-weight: 800; text-transform: uppercase; }
+.mc-index-band dd { margin: 2px 0 0; font-size: 13px; font-weight: 800; }
+.mc-index-band dd small { display: block; color: var(--tm-muted); font-size: 9px; font-weight: 600; }
+@media (max-width: 760px) { .mc-index-band { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

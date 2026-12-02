@@ -1033,6 +1033,54 @@ def create_realtime_portal_app(
             answer["clusters"] = dealer_clusters(read)
         return answer
 
+    index_band_history: dict = {}
+
+    @app.get("/api/stocks/index-band")
+    def option_index_band(underlyer: Literal["SPY", "QQQ"], cohort_id: UUID | None = None):
+        """Nov 30 (user, Market Board): SPY / QQQ against the intraday noise band, the session's half-hour signal and
+        the same-day at-the-money call and put (`options_index_band_read`). An observation, never an alert. The bars
+        are the stored final 5-minute bars (raw); bars or a chain that cannot be read are an answer with `available` false or
+        `same_day` null, not an error. The path is a stocks path on purpose: the cohort middleware then names the
+        Equity cohort, which the chart read needs; the chain read needs none."""
+        from datetime import date as _date
+
+        from .options_index_band_read import band_state, index_band_answer
+
+        if repositories.ticker_workspace is None:
+            return index_band_answer(underlyer, {"available": False, "reason": "BARS_UNAVAILABLE"}, None)
+        now = cutoff()
+        today = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
+        try:
+            # The prior sessions' bars do not change inside a day: read once per name and day, then only today's.
+            history = index_band_history.get((underlyer, today))
+            fresh = repositories.ticker_workspace.raw_five_minute_bars(
+                underlyer, available_by=now, cohort_id=cohort_id,
+                start=today if history is not None else today - timedelta(days=28))
+            if history is None:
+                history = [point for point in fresh if point["time"] < today.timestamp()]
+                for key in [key for key in index_band_history if key[0] == underlyer]:
+                    del index_band_history[key]
+                index_band_history[(underlyer, today)] = history
+            points = [*history, *(point for point in fresh if point["time"] >= today.timestamp())]
+        except Exception as error:  # noqa: BLE001 - an answer with a reason, never an error on the board
+            logging.getLogger(__name__).warning("Realtime Options index band bars unavailable: %s", type(error).__name__)
+            return index_band_answer(underlyer, {"available": False, "reason": f"BARS_UNAVAILABLE:{type(error).__name__}"},
+                                     None)
+        try:
+            state = band_state(points)
+        except Exception as error:  # noqa: BLE001
+            logging.getLogger(__name__).exception("Realtime Options index band failed")
+            return index_band_answer(underlyer, {"available": False, "reason": f"FAILED:{type(error).__name__}"}, None)
+        same_day = None
+        if state.get("available") and repositories.option_flow is not None:
+            try:
+                same_day = repositories.option_flow.index_band_same_day(
+                    available_by=cutoff(), underlyer=underlyer,
+                    session_date=_date.fromisoformat(state["session_date"]), price=float(state["price"]))
+            except Exception:  # noqa: BLE001 - the band still answers
+                logging.getLogger(__name__).exception("Realtime Options index band chain read failed")
+        return index_band_answer(underlyer, state, same_day)
+
     @app.get("/api/options/exposure/names")
     def option_exposure_names():
         """Nov 26 (user, ticker chart): the names with a COMPLETE chain capture in the newest captured session, i.e. the

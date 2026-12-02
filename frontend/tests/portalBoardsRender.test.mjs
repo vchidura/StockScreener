@@ -51,6 +51,7 @@ function compile(file) {
     if (specifier === './MarketConditionsPage') return compile('pages/MarketConditionsPage.tsx')
     if (specifier === './StockResearchPage') return compile('pages/StockResearchPage.tsx')
     if (specifier === './typedFilter') return compile('pages/typedFilter.ts')
+    if (specifier === './IndexBand') return compile('pages/IndexBand.tsx')
     return Object.hasOwn(stubs, specifier) ? stubs[specifier] : require(specifier)
   }
   module._compile(ts.transpileModule(readFileSync(filename, 'utf8'), {
@@ -169,6 +170,22 @@ test('Dashboard (new) before the first window: empty runs and unavailable option
   assert.ok(html.includes('Publication status is shown in the realtime portal.'))
   assert.doesNotMatch(html, /NaN|undefined|Infinity/)
   assert.ok(render(Dashboard, { 'market-board': new Error('busy') }).includes('Market Board unavailable'))
+})
+
+// Nov 30 (user): SPY / QQQ against the intraday band with the same-day call and put, on the Market Board.
+test('Dashboard (new) shows the index band, its break and the same-day option prices', () => {
+  const band = key => ({ contract: 'options-index-band-v1', underlyer: key[1], available: true, reason: null, note: '', session_date: '2026-11-25',
+    as_of: '2026-11-25T16:10:00+00:00', price: 628.4, open: 640, prior_close: 641, upper: 645.2, lower: 636.1, position: 'BELOW',
+    signal: { side: -1, close: 634.9, bar_end: '2026-11-25T15:30:00+00:00', move_since_fraction: 0.0102 },
+    same_day: { observed_at: '2026-11-25T16:08:00+00:00', call: null,
+      put: { contract: 'O:QQQ261125P00628000', strike: 628, bid: 1.41, ask: 1.44, delta: -0.48, quote_at: '2026-11-25T16:07:40+00:00' } } })
+  const html = render(Dashboard, { 'market-board': board, 'index-band': band })
+  for (const text of ['Below the band', '636.10 to 645.20', 'Down at 10:30', '+1.02% in its direction since', '628 · 1.41 / 1.44', 'no same-day contract in the capture']) {
+    assert.ok(html.includes(text), text)
+  }
+  const short = render(Dashboard, { 'market-board': board, 'index-band': key => ({ underlyer: key[1], available: false, reason: 'HISTORY_SHORT', note: '', same_day: null }) })
+  assert.ok(short.includes('fewer than 14 full sessions of 5-minute bars'))
+  assert.doesNotMatch(html + short, /NaN|undefined|Infinity/)
 })
 
 test('Stocks Research draws one stock and the board from a backend-built read', () => {

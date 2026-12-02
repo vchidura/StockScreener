@@ -522,6 +522,23 @@ export const getOptionsTide = async (underlyer: string): Promise<OptionsTideRead
   return response.data
 }
 
+export interface IndexBandLeg { contract: string; strike: number; bid: number; ask: number; delta: number | null; quote_at: string | null }
+/** Nov 30: SPY / QQQ against the intraday noise band (backend `options_index_band_read`). An observation. */
+export interface IndexBandRead {
+  contract: string; underlyer: string; available: boolean; reason: string | null; note: string
+  session_date?: string; full_sessions?: number; as_of?: string; price?: number; open?: number; prior_close?: number
+  upper?: number; lower?: number; position?: 'ABOVE' | 'BELOW' | 'INSIDE'
+  signal?: { side: 1 | -1; close: number; bar_end: string; move_since_fraction: number } | null
+  same_day: { observed_at: string; call: IndexBandLeg | null; put: IndexBandLeg | null } | null
+}
+
+/** Nov 30: only SPY and QQQ have this read. */
+export const getIndexBand = async (underlyer: string): Promise<IndexBandRead> => {
+  const response = await api.get('/stocks/index-band', { params: { underlyer } })
+    .catch(error => { throw storedReadError(error) })
+  return response.data
+}
+
 export const getMarketConditions = async (): Promise<MarketConditionsResponse> => {
   const response = await api.get('/stocks/market-conditions')
   return response.data

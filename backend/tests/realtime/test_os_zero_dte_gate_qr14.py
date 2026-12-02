@@ -38,11 +38,11 @@ from realtime.advanced_options_os_participation import (
 UTC = timezone.utc
 CUTOFF = datetime(2026, 11, 16, 18, 0, tzinfo=UTC)  # exchange date Nov 16
 # The v2 policy with the gate (permanent ON since r189, was REALTIME_V3_OS_ZERO_DTE_GATE=ON; gate-off hash 00cd2392...).
-POLICY_DEFAULT_SHA256 = "32a148310e109caac74d71163a87b8b58fcdaac36345e8044aae87a01d260b33"
+POLICY_DEFAULT_SHA256 = "bd7f9d367f1be06ac311e8c7dd2d22731ce5ac770a26226811f56f2cdf1b8a73"
 ZERO = "O:NVDA261116P00170000"  # expires on the cutoff's exchange date
 ZERO_B = "O:NVDA261116P00165000"
-PUT = "O:NVDA261120P00170000"  # DTE 4
-PUT2 = "O:NVDA261120P00160000"
+PUT = "O:NVDA261127P00170000"  # DTE 4
+PUT2 = "O:NVDA261127P00160000"
 
 
 @pytest.fixture(autouse=True)

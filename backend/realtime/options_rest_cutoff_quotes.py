@@ -17,7 +17,8 @@ What this module does (RECORD)
        practice; the read is here so the reservation holds the day a REST-marked package exists.)
     2. NEEDS_STREAM_PROMOTION: RB5's contracts for this cutoff. OS participation packages one bought contract, so the
        request is that one leg.
-    3. CHAIN_ONLY: G106 RB9's chain-only picks (another worktree; `chain_only_requests` is the hook, empty here).
+    3. CHAIN_ONLY: the OS lanes' chain picks (`advanced_options_os_chain_price`, Nov 30 2026; REALTIME_V3_OS_CHAIN_PRICE,
+       OFF = none). G106 RB9's picks would join here.
   Unique contracts across every unbound leg, capped (seed 20); a request is admitted whole or not at all, so 20
   contracts are never 20 two-leg packages. A leg the stream carries needs no REST quote and is not counted.
 - For each contract: `GET /v3/quotes/{contract}?timestamp.lte=<K ns>&order=desc&sort=timestamp&limit=1`, at most 6 in
@@ -438,9 +439,23 @@ def rb5_promotion_requests(cohort_id, cutoff: datetime) -> tuple[tuple[Promotion
 
 
 def chain_only_requests(plan) -> tuple[tuple[PromotionRequest, ...], dict]:
-    """G106 RB9 hook. RB9 (another worktree) labels its chain-only picks CHAIN_ONLY. When it is merged, return one
-    request per pick (every required leg, source CHAIN_ONLY); the builder ranks them after RB5's. Empty until then."""
-    return (), {"status": "NOT_BUILT"}
+    """The CHAIN_ONLY source (Nov 30 2026): the contracts the window's OS lanes asked a price for
+    (`advanced_options_os_chain_price`, REALTIME_V3_OS_CHAIN_PRICE=RECORD): for a live OS signal without a streamed
+    expression the chain contract the stock-only rule's seeds pick and its next strike out; for one with a streamed
+    expression the next strike out. One leg a request, long legs weighted first; the builder ranks them after RB5's
+    and drops what the cap does not hold. OFF (default): nothing. Never raises."""
+    try:
+        from . import advanced_options_os_chain_price as chain
+
+        if chain.mode() == "OFF":
+            return (), {"status": "OFF"}
+        found = chain.window_requests(plan.control_plane.cohort_id, plan.cutoff)
+        requests = tuple(PromotionRequest(SOURCE_CHAIN_ONLY, key, (_ticker(contract),), 2 if key.endswith(":L") else 1)
+                         for key, contract in found)
+        return requests, {"status": "OK", "requests": len(requests),
+                          "long_legs": sum(1 for request in requests if request.weight == 2)}
+    except Exception as error:  # noqa: BLE001
+        return (), {"status": f"FAILED:{type(error).__name__}"}
 
 
 MONITORED_LEGS_SQL = (

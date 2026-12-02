@@ -660,6 +660,18 @@ class RealtimeOptionFlowRepository(_RealtimeCompatibilityRepository):
                 return since_open_exposure(cursor, result, cutoff=cutoff)
             return result
 
+    def index_band_same_day(self, *, available_by: datetime, underlyer: str, session_date: date,
+                            price: float) -> dict[str, object] | None:
+        """Nov 30 (user, Market Board): the same-day call and put nearest the price from the stored chain capture
+        (`options_index_band_read`)."""
+        from .options_index_band_read import same_day_cursor
+
+        cutoff = _utc(available_by, "available_by")
+        with self._cursor() as cursor:
+            self._begin(cursor)
+            return same_day_cursor(cursor, underlyer=underlyer, session_date=session_date, price=price,
+                                   available_by=cutoff)
+
     def exposure_names(self, *, available_by: datetime) -> dict[str, object]:
         """Nov 26: the names whose exposure read has a capture (`options_exposure_read.exposure_names_cursor`)."""
         from .options_exposure_read import exposure_names_cursor

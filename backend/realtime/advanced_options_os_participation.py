@@ -104,6 +104,13 @@ FLOW20_WINDOW_SECONDS = 1200
 FLOW20_DEFAULTS = {"minimum_net_premium": 0, "minimum_imbalance_pct": 0, "minimum_classified_premium": 0}
 FLOW20_CONFIDENCE = ("HIGH", "MEDIUM")
 CONFIRMATIONS = ("RATIO", "FLOW20", "STOCK_ONLY")
+# G106 section 17 (Nov 30 2026; user: take the change): the confirmation when REALTIME_V3_OS_PARTICIPATION_CONFIRMATION
+# is unset is the stock-only expression (`advanced_options_os_stock_arm`: a liquid, quoted watched contract of the
+# signal's type chosen by rule, one package per signal), no longer day volume against prior open interest. Why: on
+# Nov 19-27 the ratio-confirmed signals did worse than the unconfirmed ones (stock to the close -2.57% against
+# -0.18%, 129 / 1,062 signals), the contract it picked was the highest ratio (thin, short-dated), and the same signal
+# re-alerted through another contract in later windows. RATIO and FLOW20 stay selectable by the setting.
+DEFAULT_CONFIRMATION = "STOCK_ONLY"
 
 REASON_NO_RECENT_PRINT = "OSP_NO_WATCHED_PRINT_WITHIN_30_MIN"
 REASON_BELOW_BASELINE = "OSP_PARTICIPATION_BELOW_BASELINE"
@@ -171,6 +178,10 @@ OS_ZERO_DTE_GATE_DOCUMENT = {
     "on": "V2_JUDGES_THE_REMAINING_CANDIDATES_FIRST_REASON_OSP_CONFIRMING_CONTRACT_ZERO_DTE_WHEN_IT_REMOVED_THE_CONFIRMATION",
 }
 OS_ZERO_DTE_GATE_SHA256 = canonical_sha256(OS_ZERO_DTE_GATE_DOCUMENT)
+# G106 section 17 (Nov 30 2026; user: correct the rules, no switch): the gate drops every candidate with fewer calendar
+# days to expiry than this, not only an expiry on the cutoff's date. Why: 33 of the 49 OS alerts of Nov 11-27 had 2
+# days or fewer to expiry (option at the next session: median -97%; 5 days or more: -37%). Part of the v2 policy.
+OS_MINIMUM_DTE = 5
 
 
 class OSParticipationMode(str, Enum):
@@ -221,10 +232,12 @@ def contract_expiration(ticker: str) -> date | None:
         return None
 
 
-def expires_by_cutoff_date(ticker: str, cutoff: datetime) -> bool:
-    """True when the contract expires on (or before) the cutoff's exchange date: what the 0DTE gate drops."""
+def expires_by_cutoff_date(ticker: str, cutoff: datetime, minimum_dte: int = 1) -> bool:
+    """True when the contract has fewer than `minimum_dte` calendar days to expiry at the cutoff's exchange date. With
+    the default 1 that is an expiry on (or before) that date: the 0DTE gate as it was built."""
     expiration = contract_expiration(ticker)
-    return expiration is not None and expiration <= cutoff.astimezone(EXCHANGE_TIME_ZONE).date()
+    return (expiration is not None
+            and (expiration - cutoff.astimezone(EXCHANGE_TIME_ZONE).date()).days < max(int(minimum_dte), 1))
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +258,7 @@ class OSParticipationPolicy:
     flow20_document: Mapping[str, object] | None = field(default=None, compare=False)
     flow20_sha256: str = ""
     zero_dte_gate: str = "OFF"  # QR14 (Nov 19): REALTIME_V3_OS_ZERO_DTE_GATE; only ON enters the document
+    minimum_dte: int = 1        # Nov 30: the gate's minimum days to expiry (OS_MINIMUM_DTE in the process's policy)
 
     @property
     def floor(self):
@@ -278,7 +292,7 @@ def os_participation_policy_from(environ: Mapping[str, str], floor_policy=None) 
     if flow20["minimum_imbalance_pct"] > 100:
         raise ValueError(f"{OS_PARTICIPATION_FLOW20_MIN_IMBALANCE_PCT_SETTING} must be 0-100")
     raw_confirmation = environ.get(OS_PARTICIPATION_CONFIRMATION_SETTING)
-    confirmation = (raw_confirmation or "").strip().upper() or "RATIO"
+    confirmation = (raw_confirmation or "").strip().upper() or DEFAULT_CONFIRMATION
     if confirmation not in CONFIRMATIONS:
         raise ValueError(
             f"{OS_PARTICIPATION_CONFIRMATION_SETTING} must be RATIO, FLOW20 or STOCK_ONLY, not {raw_confirmation!r}")
@@ -317,7 +331,12 @@ def os_participation_policy_from(environ: Mapping[str, str], floor_policy=None) 
     zero_dte_gate = os_zero_dte_gate_mode(environ)
     if zero_dte_gate is OSZeroDteGateMode.ON:
         # QR14: the gate decides which contracts v2 judges, so it is part of the v2 policy (OFF / RECORD: unchanged).
-        document["zero_dte_gate"] = {**OS_ZERO_DTE_GATE_DOCUMENT, "sha256": OS_ZERO_DTE_GATE_SHA256}
+        document["zero_dte_gate"] = {**OS_ZERO_DTE_GATE_DOCUMENT, "sha256": OS_ZERO_DTE_GATE_SHA256,
+                                     "minimum_dte": OS_MINIMUM_DTE}
+    # Nov 30: the corrected stock trigger (os_setup_quality_v1) decides which signals v2 judges.
+    from .advanced_options_os_setup_quality import stock_rule_document
+
+    document["stock_rule"] = stock_rule_document()
     return OSParticipationPolicy(
         minimum_prior_open_interest=floor_policy.minimum_prior_open_interest,
         minimum_day_volume=floor_policy.minimum_day_volume, floor_policy_sha256=floor_policy.sha256,
@@ -325,7 +344,8 @@ def os_participation_policy_from(environ: Mapping[str, str], floor_policy=None) 
         confirmation=confirmation, flow20_minimum_net_premium=flow20["minimum_net_premium"],
         flow20_minimum_imbalance_pct=flow20["minimum_imbalance_pct"],
         flow20_minimum_classified_premium=flow20["minimum_classified_premium"],
-        flow20_document=flow20_document, flow20_sha256=flow20_sha256, zero_dte_gate=zero_dte_gate.value)
+        flow20_document=flow20_document, flow20_sha256=flow20_sha256, zero_dte_gate=zero_dte_gate.value,
+        minimum_dte=OS_MINIMUM_DTE)
 
 
 @lru_cache(maxsize=1)
@@ -593,7 +613,7 @@ def evaluate_os_participation(
         return _evaluate_v2(signal, participation, **kwargs)
     today = _evaluate_v2(signal, participation, **kwargs)
     dropped = sorted(row.contract_ticker for row in _signal_candidates(signal, participation, cutoff)
-                     if expires_by_cutoff_date(row.contract_ticker, cutoff))
+                     if expires_by_cutoff_date(row.contract_ticker, cutoff, getattr(policy, "minimum_dte", 1)))
     gated = today
     if dropped:
         removed = set(dropped)
@@ -602,6 +622,7 @@ def evaluate_os_participation(
     applied = gate is OSZeroDteGateMode.ON
     block = {
         "mode": gate.value, "applied": applied, "policy": OS_ZERO_DTE_GATE_POLICY_VERSION,
+        "minimum_dte": getattr(policy, "minimum_dte", 1),
         "policy_sha256": OS_ZERO_DTE_GATE_SHA256,
         "session_date": cutoff.astimezone(EXCHANGE_TIME_ZONE).date().isoformat(),
         "dropped": len(dropped), "dropped_contracts": dropped[:OS_ZERO_DTE_GATE_LISTED],
