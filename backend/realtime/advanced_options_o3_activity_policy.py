@@ -127,6 +127,9 @@ class Variant:
     maximum_dte: int
     sources: str
     switch: str
+    # r206 (G106 W5 follow-up): RATIO = O1's x3 participation rule (every W2 / W5 variant); RELATIVE = the REST route's
+    # relative-activity rule (`advanced_options_o3_relative_activity`, REALTIME_V3_O3_RELATIVE_ACTIVITY=RECORD only).
+    activity: str = "RATIO"
 
     @property
     def band(self) -> tuple[int, int]:
@@ -452,10 +455,13 @@ class ActivityPlan:
     on: bool = False
     rest_line: bool = False
     review_line: bool = False
+    # r206: the relative-activity policy when REALTIME_V3_O3_RELATIVE_ACTIVITY=RECORD (its own walk and line), else None.
+    relative: object | None = None
 
     @property
     def reads(self) -> bool:
-        return self.on or any(variant.sources == SOURCE_O1_REST for variant in self.variants)
+        return self.on or any(variant.sources == SOURCE_O1_REST for variant in self.variants) or any(
+            variant.sources == SOURCE_O1_REST for variant in getattr(self.relative, "variants", ()))
 
 
 @dataclass(frozen=True)
@@ -470,21 +476,32 @@ class ReviewRequest:
     guard: Callable | None = None
     # The O1 event sources alone, when the pass itself judged with more (the shadow ON); None = the pass's sources.
     o1_sources: tuple | None = None
+    # r206: the window's relative-activity inputs (`advanced_options_o3_relative_activity.RelativeInputs`), None = OFF.
+    relative: object | None = None
 
 
 def activity_plan(environ: Mapping[str, str] | None = None) -> ActivityPlan | None:
     """The producer's read of the three switches (W2, W5, the shadow's ON). None when there is nothing to do (both
     RECORD switches OFF and the shadow not ON): the producer is then exactly as before. Never raises."""
+    try:  # r206: None unless REALTIME_V3_O3_RELATIVE_ACTIVITY=RECORD; its failure never touches W2 / W5
+        from .advanced_options_o3_relative_activity import relative_plan
+
+        relative = relative_plan(environ)
+    except Exception:  # noqa: BLE001
+        relative = None
     try:
         from .advanced_options_o1_o3_activity_shadow import o1_o3_activity_shadow_on
 
         rest, review = rest_activity_on(environ), dte_review_on(environ)
         on = o1_o3_activity_shadow_on(environ)
-        if not (rest or review or on):
+        if not (rest or review or on or relative is not None):
             return None
         policy = load_policy()
+        if relative is None:
+            return ActivityPlan(policy=policy, variants=active_variants(policy, rest=rest, review=review), on=on,
+                                rest_line=rest, review_line=review)
         return ActivityPlan(policy=policy, variants=active_variants(policy, rest=rest, review=review), on=on,
-                            rest_line=rest, review_line=review)
+                            rest_line=rest, review_line=review, relative=relative)
     except Exception:  # noqa: BLE001 - a broken policy was refused at start; a window never fails on it
         return None
 
@@ -563,12 +580,16 @@ def run_variants(variants: Sequence[Variant], *, contracts, quotes, spots: Mappi
                  cutoff: datetime, input_policy, o1_sources: Sequence, rest_sources: Sequence,
                  screen: Callable, evaluate: Callable, seed: Mapping[str, object], today: Mapping[str, Sequence[str]],
                  policy: ActivityPolicy, decision_at: datetime | None = None,
-                 clock: Callable[[], float] = time.monotonic) -> list[VariantResult]:
+                 clock: Callable[[], float] = time.monotonic, relative=None) -> list[VariantResult]:
     """Each variant's DQ5 geometry walk (`geometry_walk`) on its DTE band with its sources, through the producer's own
     `screen(vertical, sources)` and `evaluate(vertical, sources)`, until `keep` pass per underlying. One cumulative
     budget for all variants; outcomes are shared between variants of the same sources (O1-only outcomes start from
     today's pass, `seed`). A source O1's participation rule does not detect is screened out first (the producer's
-    direction decision cannot confirm it). Never raises: a failing variant is its status."""
+    direction decision cannot confirm it). Never raises: a failing variant is its status.
+
+    r206: a variant of activity kind RELATIVE (only with `relative`, a `RelativeJudge`) screens with the relative
+    verdict instead and calls `screen(vertical, sources, decide=relative.decide)` / `evaluate(vertical, sources,
+    decide=relative.decide)`, with outcomes of its own (never shared with a RATIO variant's)."""
     from .advanced_options_o3_geometry import O3GeometryPolicy, geometry_walk
 
     decision_at = decision_at or cutoff
@@ -577,7 +598,7 @@ def run_variants(variants: Sequence[Variant], *, contracts, quotes, spots: Mappi
     maps = {SOURCE_O1: sources_by_contract(o1_sources),
             SOURCE_O1_REST: sources_by_contract((*o1_sources, *rest_sources))}
     rest_ids = frozenset(int(source.contract_id) for source in rest_sources)
-    caches: dict[str, dict] = {SOURCE_O1: dict(seed), SOURCE_O1_REST: {}}
+    caches: dict = {SOURCE_O1: dict(seed), SOURCE_O1_REST: {}}
     spent = 0.0
     results = []
     in_policy = (input_policy.minimum_entry_dte, input_policy.maximum_entry_dte)
@@ -586,14 +607,21 @@ def run_variants(variants: Sequence[Variant], *, contracts, quotes, spots: Mappi
         if remaining_ms <= 0:
             results.append(VariantResult(variant, "BUDGET_SPENT_BEFORE_START"))
             continue
-        sources, cache = maps[variant.sources], caches[variant.sources]
+        kind_relative = variant.activity == "RELATIVE"
+        if kind_relative and relative is None:
+            results.append(VariantResult(variant, "RELATIVE_INPUTS_UNAVAILABLE"))
+            continue
+        sources = maps[variant.sources]
+        cache = caches.setdefault((variant.sources, variant.activity), {}) if kind_relative else caches[variant.sources]
         outcomes: dict = {}
 
-        def judged(vertical, sources=sources, cache=cache, outcomes=outcomes, band=variant.band):
+        def judged(vertical, sources=sources, cache=cache, outcomes=outcomes, band=variant.band,
+                   kind_relative=kind_relative):
             outcome = cache.get(vertical.identity_sha256)
             if outcome is None:
                 try:
-                    outcome = evaluate(vertical, sources)
+                    outcome = (evaluate(vertical, sources, decide=relative.decide) if kind_relative
+                               else evaluate(vertical, sources))
                 except Exception as error:  # noqa: BLE001 - one vertical's failure is its reason
                     outcome = (f"O3_REVIEW_EVALUATE_FAILED:{type(error).__name__}",)
                 cache[vertical.identity_sha256] = outcome
@@ -602,9 +630,13 @@ def run_variants(variants: Sequence[Variant], *, contracts, quotes, spots: Mappi
             outcomes[vertical.identity_sha256] = outcome
             return outcome
 
-        def screened(vertical, sources=sources):
+        def screened(vertical, sources=sources, kind_relative=kind_relative):
             try:
                 source = pick_source(vertical, sources, cutoff)
+                if kind_relative:
+                    if source is not None and not relative.detected(source, cutoff=cutoff):
+                        return SCREEN_NOT_DETECTED, None  # the relative verdict (or O1's other checks) said no
+                    return screen(vertical, sources, decide=relative.decide)
                 if source is not None:
                     if id(source) not in detected:
                         detected[id(source)] = participation_detected(source, cutoff=cutoff, decision_at=decision_at)

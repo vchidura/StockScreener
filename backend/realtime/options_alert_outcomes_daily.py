@@ -254,6 +254,108 @@ def x5_quotes_from_rows(rows: Iterable[Mapping], tickers: set[str] | None = None
     return quotes
 
 
+# --- r206 D7 (W4 short-leg marks): the OS debit vertical's v2 spreads next to their long leg, as SHADOW rows -----------
+OS_VERTICAL_LINE_EVENT = "OS_DEBIT_VERTICAL_RECORD"
+OS_VERTICAL_LIFECYCLE = "SHADOW_OS_DEBIT_VERTICAL"
+
+
+def os_vertical_documents(lines: Iterable[str]) -> list[dict]:
+    """The `OS_DEBIT_VERTICAL_RECORD` documents of window log lines (timestamp prefixes allowed; other lines and
+    unparseable ones skipped), deduplicated by (cutoff, detector), the executor's line (with statuses) kept."""
+    marker = OS_VERTICAL_LINE_EVENT + " {"
+    found: dict[tuple, dict] = {}
+    for line in lines:
+        at = line.find(marker)
+        if at < 0:
+            continue
+        try:
+            document = json.loads(line[at + len(OS_VERTICAL_LINE_EVENT) + 1:])
+        except ValueError:
+            continue
+        key = (document.get("cutoff"), document.get("detector"))
+        if key not in found or (document.get("by_status") and not found[key].get("by_status")):
+            found[key] = document
+    return [found[key] for key in sorted(found, key=lambda item: (str(item[0]), str(item[1])))]
+
+
+def _os_vertical_row(document: Mapping, item: Mapping, session: date, *, spread: bool) -> dict:
+    vertical = item["v2"]["vertical"]
+    legs = vertical["legs"]
+    status = str(item.get("status") or "")
+    detector = f"{document['detector']}_DV{'' if spread else '_LONG'}{'' if status == 'SELECTED' else '_OBS'}"
+    expiration = vertical.get("expiration")
+
+    def leg(index: int, side: str, raw: Mapping) -> dict:
+        return {"leg_index": index, "side": side, "ratio": 1, "multiplier": vertical.get("multiplier") or 100,
+                "contract_ticker": raw["contract"], "strike": raw.get("strike"), "expiration_date": expiration,
+                "model_mark": raw["mark"], "mark_source": raw.get("source"), "mark_age_s": raw.get("age_s"),
+                "entry_bid": raw.get("bid"), "entry_ask": raw.get("ask"), "entry_market_time": raw.get("market_time")}
+
+    package_legs = [leg(0, "BUY", legs["long"])] + ([leg(1, "SELL", legs["short"])] if spread else [])
+    multiplier = float(vertical.get("multiplier") or 100)
+    capital = (float(vertical["net_debit"]) if spread else float(legs["long"]["mark"])) * multiplier
+    call = str(vertical.get("structure", "")).startswith("CALL")
+    market_time = max(str(raw["market_time"]) for raw in (legs["long"], legs["short"]))
+    key = f"{session.isoformat()}:{document['detector']}:{item['signal_id']}:{legs['long']['contract']}:" \
+          f"{legs['short']['contract']}:{'SPREAD' if spread else 'LONG'}"
+    from uuid import NAMESPACE_URL, uuid5
+
+    return {
+        "alert_id": str(uuid5(NAMESPACE_URL, f"stockscreener:os-debit-vertical-shadow:{key}")),
+        "event_id": item.get("event_id"), "alert_kind": "OPTION", "lifecycle": OS_VERTICAL_LIFECYCLE,
+        "as_of": document.get("cutoff"), "valid_until": None,
+        "signal_ids": {"signal_id": item.get("signal_id")},
+        "projection": {
+            "session_date": session.isoformat(), "detector_id": detector, "underlyer": item.get("underlyer"),
+            "direction": item.get("direction"), "triggered_at": document.get("cutoff"), "exit_deadline": None,
+            "first_selected_at": document.get("cutoff"), "os_status": status,
+            "original_package": {
+                "structure_type": vertical.get("structure") if spread else ("LONG_CALL" if call else "LONG_PUT"),
+                "capital_at_risk": round(capital, 6), "market_data_time": market_time, "status": "SHADOW",
+                "legs": package_legs,
+            },
+        },
+    }
+
+
+def os_vertical_shadow_rows(lines: Iterable[str], session: date) -> list[dict]:
+    """rt.alert_current-shaped SHADOW rows from the window log's OS_DEBIT_VERTICAL_RECORD lines (D7 RECORD, v2 block):
+    for each (lane, OS signal) its FIRST window with a built v2 vertical gives two rows with the same entry: the spread
+    (lane `<detector>_DV_SHADOW`: BUY the long, SELL the short, each at its v2 entry mark, mark source per leg) and its
+    long leg alone (`<detector>_DV_LONG_SHADOW`). `_OBS` is added when the OS invocation was an OBSERVATION (no OS
+    package: the v1 rule had no 1 s mark for the contract). Both exit at the session close; W1-C values +15 / +30 / +60
+    and the close for both, so the spread and the single contract are scored on one entry."""
+    rows, seen = [], set()
+    for document in os_vertical_documents(lines):
+        if str(document.get("cutoff") or "")[:10] != session.isoformat():
+            continue
+        for item in document.get("items") or ():
+            vertical = (item.get("v2") or {}).get("vertical") if isinstance(item.get("v2"), Mapping) else None
+            if not isinstance(vertical, Mapping) or not isinstance(vertical.get("legs"), Mapping):
+                continue
+            key = (document.get("detector"), item.get("signal_id"))
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append(_os_vertical_row(document, item, session, spread=True))
+            rows.append(_os_vertical_row(document, item, session, spread=False))
+    return rows
+
+
+def read_os_vertical_lines(paths: Sequence[str]) -> tuple[list[str], str]:
+    """The lines of window logs (plain or .gz) and their combined sha256 (for `alerts_source`)."""
+    import gzip
+
+    digest, lines = hashlib.sha256(), []
+    for path in paths:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+        digest.update(raw)
+        text = gzip.decompress(raw) if path.endswith(".gz") else raw
+        lines.extend(text.decode("utf-8", errors="replace").splitlines())
+    return lines, digest.hexdigest()
+
+
 @dataclass(frozen=True)
 class Bar:
     start: datetime
@@ -637,6 +739,128 @@ def dump_jsonl(records: Sequence[Mapping]) -> str:
                    for record in records)
 
 
+# --- r206 row 6: gamma context / F0DTE label columns from the window's own lines (labels only, never a gate) ----------
+# The labels are what the Options window logged at the alert's cutoff (`OPTIONS_ALERT_CONTEXT_RECORD`, REALTIME_V3_
+# OPTIONS_ALERT_CONTEXT for O1 / OS, REALTIME_V3_F0DTE_GAMMA_LABELS for F0DTE): the capture they used is replaced in
+# rt.option_breadth_current by later captures, so the after-close job takes the lines rather than recomputing. Join:
+# the alert's event id = the line's key (O1, F0DTE WOULD_ALERT) or its detail.event_id (OS). Without --context-lines
+# nothing here runs (the file is byte for byte as before).
+
+CONTEXT_EVENT = "OPTIONS_ALERT_CONTEXT_RECORD"
+GAMMA_CONTEXT_KEYS = ("gex_sign", "regime_at_spot", "flip_side", "room_to_wall_pct", "dex_tilt_in_direction",
+                      "zero_dte_share", "wall", "wall_strike")
+GAMMA_LABEL_KEYS = ("pin_strike", "pin_source", "pin_share", "pin_distance_pct", "pin_distance_atr", "pin_in_direction",
+                    "strike_to_pin_pct", "strike_to_pin_atr", "zero_dte_peak_distance_pct", "zero_dte_peak_distance_atr",
+                    "flip_distance_pct", "flip_distance_atr", "flip_in_direction", "minutes_to_close", "atr14")
+GAMMA_SPLITS = ("gex_sign", "flip_side", "pin_in_direction", "pin_distance_atr_bucket", "flip_distance_atr_bucket",
+                "minutes_to_close_bucket")
+
+
+def read_context_lines(paths: Sequence[str]) -> dict[str, dict]:
+    """event id -> the first (earliest cutoff) context line of that event, from saved window logs (any prefix before
+    the event name, e.g. docker timestamps, is ignored; unreadable lines are skipped)."""
+    out: dict[str, dict] = {}
+    for path in paths:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                position = line.find(CONTEXT_EVENT + " {")
+                if position < 0:
+                    continue
+                try:
+                    document = json.loads(line[position + len(CONTEXT_EVENT) + 1:])
+                except ValueError:
+                    continue
+                keys = {str(document.get("key") or "")}
+                event_id = (document.get("detail") or {}).get("event_id")
+                if event_id:
+                    keys.add(str(event_id))
+                for key in keys - {""}:
+                    known = out.get(key)
+                    if known is None or str(document.get("cutoff")) < str(known.get("cutoff")):
+                        out[key] = document
+    return out
+
+
+def _bucket(value, edges: Sequence[float], unit: str) -> str | None:
+    if value is None:
+        return None
+    size = abs(float(value))
+    low = 0.0
+    for edge in edges:
+        if size < edge:
+            return f"[{low:g},{edge:g}){unit}"
+        low = edge
+    return f">={low:g}{unit}"
+
+
+def gamma_columns(document: Mapping | None) -> dict:
+    """The context line's labels as flat columns (`available` false with a reason when there is no line)."""
+    if document is None:
+        return {"available": False, "reason": "NO_CONTEXT_LINE"}
+    context = document.get("context") or {}
+    labels = document.get("labels") or {}
+    capture = document.get("capture") or {}
+    out = {"available": bool(document.get("available")), "reason": document.get("reason"),
+           "detector": document.get("detector"), "kind": document.get("kind"), "line_cutoff": document.get("cutoff"),
+           "capture_age_s": capture.get("age_at_cutoff_s"), "labels": bool(labels)}
+    out.update({key: context.get(key) for key in GAMMA_CONTEXT_KEYS})
+    out.update({key: labels.get(key) for key in GAMMA_LABEL_KEYS})
+    out["pin_distance_atr_bucket"] = _bucket(labels.get("pin_distance_atr"), (0.25, 0.5, 1.0), "ATR")
+    out["flip_distance_atr_bucket"] = _bucket(labels.get("flip_distance_atr"), (0.25, 0.5, 1.0), "ATR")
+    minutes = labels.get("minutes_to_close")
+    out["minutes_to_close_bucket"] = _bucket(minutes, (60, 120, 240), "min")
+    return out
+
+
+def gamma_lane_records(records: Sequence[Mapping], span: str) -> list[dict]:
+    """Per lane and label value: the +30 / exit / close mid returns (labels only: no rule reads them)."""
+    groups: dict[tuple[str, str, str], list[Mapping]] = defaultdict(list)
+    for record in records:
+        gamma = record.get("gamma")
+        if record.get("record") != "alert" or not isinstance(gamma, Mapping) or not gamma.get("available"):
+            continue
+        for split in GAMMA_SPLITS:
+            groups[(str(record["lane"]), split, str(gamma.get(split)))].append(record)
+    return [{"record": "gamma_lane", "span": span, "lane": lane, "label": split, "value": value,
+             "alerts": len(members), "gate": False,
+             **{f"{name}_return_mid_pct": stats(_outcome(record, name).get("return_mid_pct") for record in members)
+                for name in ("+30", "exit", "close")}}
+            for (lane, split, value), members in sorted(groups.items())]
+
+
+def with_gamma_columns(records: Sequence[Mapping], contexts: Mapping[str, Mapping]) -> list[dict]:
+    """The session file with a `gamma` block on each alert record and `gamma_lane` records at the end."""
+    out, matched = [], 0
+    for record in records:
+        record = dict(record)
+        if record.get("record") == "alert":
+            document = contexts.get(str(record.get("event_id") or ""))
+            matched += int(document is not None)
+            record["gamma"] = gamma_columns(document)
+        out.append(record)
+    if out and out[0].get("record") == "session":
+        out[0] = {**out[0], "gamma_context": {"lines": len(contexts), "matched_alerts": matched}}
+    span = str(out[0].get("session") or out[0].get("span")) if out else ""
+    return out + gamma_lane_records(out, span)
+
+
+def gamma_lanes_from_files(paths: Sequence[str]) -> list[dict]:
+    """--combine: the gamma lane records over the session files' alert records that carry a `gamma` block ([] when
+    none does: the combined file is then as before)."""
+    records, sessions = [], []
+    for path in sorted(paths):
+        with open(path, encoding="utf-8") as handle:
+            lines = [json.loads(line) for line in handle if line.strip()]
+        header = next((line for line in lines if line.get("record") == "session"), None)
+        if header is None or not header.get("complete"):
+            continue
+        sessions.append(header["session"])
+        records.extend(line for line in lines if line.get("record") == "alert" and "gamma" in line)
+    if not records:
+        return []
+    return gamma_lane_records(records, f"{min(sessions)}..{max(sessions)}")
+
+
 # --- the run (inside a container: stdin, its read-only DSN file) ------------------------------------------------------
 
 def session_clock(session: date, *, close: datetime | None, use_calendar: bool) -> tuple[oao.SessionClock, str]:
@@ -746,6 +970,11 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--combine", nargs="+", metavar="JSONL",
                         help="no database: pool these session files into lane records over all of them")
+    parser.add_argument("--context-lines", nargs="+", metavar="LOG",
+                        help="r206: saved Options window logs; their OPTIONS_ALERT_CONTEXT_RECORD lines become each "
+                             "alert's `gamma` columns (labels only) plus gamma_lane records")
+    parser.add_argument("--annotate", metavar="JSONL",
+                        help="no database: add the --context-lines columns to a saved session file (-gamma.jsonl)")
     parser.add_argument("--session", type=date.fromisoformat, help="XNYS session (default: today in New York)")
     parser.add_argument("--dsn-file", help="the container's DSN file, e.g. /run/secrets/realtime_v2_api_dsn")
     parser.add_argument("--dsn-env", default="REALTIME_V2_API_DSN")
@@ -761,14 +990,27 @@ def main(argv=None) -> int:
     parser.add_argument("--alerts-file", help="alert rows (JSONL, rt.alert_current shape, e.g. the output of "
                                               "scripts/o1_shadow_alerts.py) instead of the session's stored alerts; "
                                               "quotes still from the DB")
+    parser.add_argument("--os-vertical-lines", nargs="+", metavar="LOG",
+                        help="r206 D7: Options window logs (plain or .gz) whose OS_DEBIT_VERTICAL_RECORD v2 spreads, "
+                             "each with its long leg alone, are valued instead of the stored alerts (SHADOW lanes "
+                             "<detector>_DV / _DV_LONG); quotes still from the DB")
     parser.add_argument("--out-dir", help="write options-alert-outcomes-<session>.jsonl / .summary.txt here")
     args = parser.parse_args(argv)
     from zoneinfo import ZoneInfo
 
+    if args.annotate:  # r206 row 6: no database
+        with open(args.annotate, encoding="utf-8") as handle:
+            saved = [json.loads(line) for line in handle if line.strip()]
+        annotated = with_gamma_columns(saved, read_context_lines(args.context_lines or ()))
+        stem = os.path.basename(args.annotate).rsplit(".", 1)[0] + "-gamma"
+        _write_outputs(args.out_dir, stem, dump_jsonl(annotated),
+                       f"{TAG}_GAMMA {json.dumps(annotated[0].get('gamma_context'), sort_keys=True)}")
+        return 0
     if args.combine:
         combined = combine_files(args.combine)
-        _write_outputs(args.out_dir, "options-alert-outcomes-combined", dump_jsonl(combined),
-                       combined_summary(combined))
+        summary = combined_summary(combined)
+        combined += gamma_lanes_from_files(args.combine)  # r206: [] unless the files carry gamma columns
+        _write_outputs(args.out_dir, "options-alert-outcomes-combined", dump_jsonl(combined), summary)
         return 0 if combined[0]["alerts"] else 2
     started = time.monotonic()
     session = args.session or datetime.now(ZoneInfo(oao.EXCHANGE_TIME_ZONE)).date()
@@ -792,6 +1034,11 @@ def main(argv=None) -> int:
         name = os.path.basename(args.alerts_file)
         alerts_source = f"FILE:{name}:sha256={hashlib.sha256(raw).hexdigest()}"
         stem += "-" + name.split(".", 1)[0]
+    elif args.os_vertical_lines:  # r206 D7
+        lines, digest = read_os_vertical_lines(args.os_vertical_lines)
+        file_rows = os_vertical_shadow_rows(lines, session)
+        alerts_source = f"OS_VERTICAL_LINES:{len(args.os_vertical_lines)}:sha256={digest}"
+        stem += "-os-vertical"
     try:
         connection, cursor = open_read_only(dsn, role=args.role or None, statement_timeout_ms=args.statement_timeout_ms,
                                             dbname=args.dbname)
@@ -806,6 +1053,8 @@ def main(argv=None) -> int:
                                               "reason": f"{type(error).__name__}: {error}"[:300]}), file=sys.stderr)
         return 1
     records = daily_report(session, clock, inputs, close_basis=close_basis, budget=budget, alerts_source=alerts_source)
+    if args.context_lines and records[0].get("complete"):  # r206 row 6: labels as columns (nothing without the flag)
+        records = with_gamma_columns(records, read_context_lines(args.context_lines))
     _write_outputs(args.out_dir, stem, dump_jsonl(records), text_summary(records))
     print(f"{TAG}_RUN " + json.dumps({"session": session.isoformat(), "alerts": records[0].get("alerts"),
                                        "complete": records[0]["complete"], "reads": records[0]["reads"],
@@ -817,11 +1066,12 @@ def main(argv=None) -> int:
 
 
 __all__ = [
+    "gamma_columns", "gamma_lane_records", "gamma_lanes_from_files", "read_context_lines", "with_gamma_columns",
     "BudgetExceeded", "DAILY_DOCUMENT", "DAILY_SHA256", "DailyInputs", "MARK_OTHER", "MARK_REST_CUTOFF",
     "MARK_STREAMED", "READ_SQL", "REPORT_SCHEMA", "Reader", "bars_from_rows", "combine_files", "combined_summary",
     "daily_record", "daily_report", "direction_of", "dump_jsonl", "lane_of", "lane_records", "main",
     "mark_source_class",
-    "open_read_only", "price_at",
+    "open_read_only", "os_vertical_documents", "os_vertical_shadow_rows", "price_at", "read_os_vertical_lines",
     "read_daily_inputs", "session_clock", "source_resolution", "stats", "text_summary", "underlying_block",
     "x5_quotes_from_rows",
 ]

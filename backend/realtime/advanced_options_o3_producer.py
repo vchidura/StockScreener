@@ -389,6 +389,7 @@ class O3InputBuild:
     refill: dict | None = None  # G106 O3 refill: the O3_REFILL_RECORD document (None when OFF)
     geometry: dict | None = None  # G106 DQ5: the O3_GEOMETRY_RECORD document (None when OFF)
     review: dict | None = None  # G106 W2 / W5: the variants' document (None when both switches are OFF)
+    relative: dict | None = None  # r206 W5 follow-up: the O3_RELATIVE_ACTIVITY_RECORD document (None when OFF)
 
 
 def assemble_o3_inputs(
@@ -496,9 +497,12 @@ def assemble_o3_inputs(
     levels_cache: dict[tuple[str, datetime | None], tuple[dict, object] | None] = {}
     records = []
 
-    def evaluate(vertical: CreditVertical, sources: Mapping[int, list] | None = None) -> O3InputRecord | tuple[str, ...]:
+    def evaluate(vertical: CreditVertical, sources: Mapping[int, list] | None = None,
+                 decide: Callable | None = None) -> O3InputRecord | tuple[str, ...]:
         """Every check of one vertical: its record, or the reason codes it is rejected with (today's codes).
-        `sources` (G106 W2 / W5 RECORD only): the activity sources by contract id to judge with (default: today's)."""
+        `sources` (G106 W2 / W5 RECORD only): the activity sources by contract id to judge with (default: today's).
+        `decide` (r206 relative activity RECORD only): the direction decision in place of
+        `assess_options_credit_canonical_trend` (default: today's)."""
         legs = (vertical.short, vertical.long)
         sources = sources_by_contract if sources is None else sources
         triggers = prefer_o1([
@@ -542,7 +546,7 @@ def assemble_o3_inputs(
         if key not in stock_cache:
             stock_cache[key] = stock_evidence(vertical.underlying, required_window)
         stock = stock_cache[key]
-        decision = assess_options_credit_canonical_trend(
+        decision = (assess_options_credit_canonical_trend if decide is None else decide)(
             activity, stock, direction=vertical.direction, market_cutoff=cutoff, decision_at=decision_at,
         )
         if decision.disposition != "CONFIRMED":
@@ -646,11 +650,11 @@ def assemble_o3_inputs(
     screens: dict[tuple[int, int], tuple[str, Decimal | None]] = {}  # (source, direction): one screen each
     invalidations: dict[tuple[str, datetime | None, int], Decimal | str] = {}
 
-    def geometry_screen(vertical: CreditVertical,
-                        sources: Mapping[int, list] | None = None) -> tuple[str, Decimal | None]:
+    def geometry_screen(vertical: CreditVertical, sources: Mapping[int, list] | None = None,
+                        decide: Callable | None = None) -> tuple[str, Decimal | None]:
         """Direction, then invalidation, by evaluate's own rules and caches: the leg source evaluate would pick,
         its canonical trend decision for the vertical's direction, and today's invalidation rule on the levels of
-        that source's 30m window (computed only for a confirmed direction)."""
+        that source's 30m window (computed only for a confirmed direction). `decide`: as evaluate's."""
         sources = sources_by_contract if sources is None else sources
         triggers = prefer_o1([
             source
@@ -662,17 +666,19 @@ def assemble_o3_inputs(
             return "NO_ACTIVITY_SOURCE", None
         activity = max(triggers, key=lambda row: (Decimal(row.day_volume) / Decimal(row.open_interest),
                                                     row.market_time, -int(row.contract_id)))
-        screen_key = (id(activity), vertical.direction)
+        screen_key = (id(activity), vertical.direction) if decide is None else (id(activity), vertical.direction,
+                                                                                 id(decide))
         if screen_key not in screens:
-            screens[screen_key] = screen_source(vertical.underlying, vertical.direction, activity)
+            screens[screen_key] = screen_source(vertical.underlying, vertical.direction, activity, decide)
         return screens[screen_key]
 
-    def screen_source(underlying: str, direction: int, activity) -> tuple[str, Decimal | None]:
+    def screen_source(underlying: str, direction: int, activity, decide: Callable | None = None,
+                      ) -> tuple[str, Decimal | None]:
         required_window = latest_completed_30m_window(min(cutoff, activity.market_time))
         key = (underlying, required_window)
         if key not in stock_cache:
             stock_cache[key] = stock_evidence(underlying, required_window)
-        decision = assess_options_credit_canonical_trend(
+        decision = (assess_options_credit_canonical_trend if decide is None else decide)(
             activity, stock_cache[key], direction=direction, market_cutoff=cutoff, decision_at=decision_at,
         )
         if decision.disposition != "CONFIRMED":
@@ -763,6 +769,26 @@ def assemble_o3_inputs(
         except Exception as error:  # noqa: BLE001
             review_document = failed_review_document(f"{type(error).__name__}: {error}", policy=review.policy,
                                                      cutoff=cutoff)
+    relative_document = None
+    relative_inputs = None if review is None else getattr(review, "relative", None)
+    if relative_inputs is not None:
+        # r206 W5 follow-up (REALTIME_V3_O3_RELATIVE_ACTIVITY=RECORD only): the relative-activity walk (7-30 DTE, O1 +
+        # REST sources) through this producer's own screen and evaluate with the relative direction decision, after
+        # everything above; nothing reaches today's records, counts or writes; never raises.
+        from .advanced_options_o3_relative_activity import failed_document, run_relative_review
+
+        try:
+            _known, todays = judged_today()
+            relative_document = run_relative_review(
+                relative_inputs, contracts=contracts, quotes=quotes, spots=spots_only, session_date=session_date,
+                cutoff=cutoff, input_policy=policy, o1_sources=tuple(getattr(review, "o1_sources", None) or
+                                                                     activity_sources),
+                rest_sources=tuple(review.rest_sources), rest_state=review.rest_state, activity=review.activity,
+                screen=geometry_screen, evaluate=evaluate, today=todays, w2_policy=review.policy,
+                guard=review.guard, decision_at=decision_at, clock=clock or _monotonic)
+        except Exception as error:  # noqa: BLE001
+            relative_document = failed_document(f"{type(error).__name__}: {error}",
+                                                 policy=getattr(relative_inputs, "policy", None), cutoff=cutoff)
     for counts in by_underlying.values():
         rejections.update(counts)
     outcomes = tuple(
@@ -775,7 +801,8 @@ def assemble_o3_inputs(
                          rejections=rejections, considered=candidates_considered, records=records,
                          refill_mode=refill_mode, refill=refill)
     return O3InputBuild(tuple(records), tuple(sorted(rejections.items())), candidates_considered, outcomes,
-                        refill=refill, geometry=geometry, review=review_document)
+                        refill=refill, geometry=geometry, review=review_document,
+                        **({} if relative_document is None else {"relative": relative_document}))
 
 
 # --- database -------------------------------------------------------------------------------------------------------
@@ -1223,11 +1250,23 @@ def _o3_activity_inputs(cursor, plan, activity, *, contracts, sources, securitie
         rest_sources, state = (), {"built": 0, "status": f"FAILED:{type(error).__name__}"}
     state = {**state, "pass_sources": "O1_REST" if activity.on and rest_sources else "O1"}
     review = None
-    if activity.variants:
+    relative = None
+    if getattr(activity, "relative", None) is not None:
+        # r206 (REALTIME_V3_O3_RELATIVE_ACTIVITY=RECORD): the trailing volumes of the watched contracts (guarded read;
+        # never raises: a failed read leaves every verdict UNAVAILABLE).
+        try:
+            from .advanced_options_o3_relative_activity import read_relative_inputs_cursor
+
+            relative = read_relative_inputs_cursor(cursor, plan, tickers=[row.contract_ticker for row in contracts],
+                                                   policy=activity.relative)
+        except Exception:  # noqa: BLE001 - RECORD never fails the producer: no relative walk this window
+            relative = None
+    if activity.variants or relative is not None:
         review = ReviewRequest(variants=activity.variants, policy=activity.policy, rest_sources=rest_sources,
                                activity=brief, rest_state=state,
                                guard=lambda: refill_savepoint(cursor, ACTIVITY_SAVEPOINT_NAME),
-                               o1_sources=tuple(sources) if activity.on and rest_sources else None)
+                               o1_sources=tuple(sources) if activity.on and rest_sources else None,
+                               **({} if relative is None else {"relative": relative}))
     return (tuple(sources) + tuple(rest_sources)) if activity.on else sources, review
 
 
@@ -1252,6 +1291,7 @@ def produce_o3_inputs(provider, plan, *, role: str, write: bool = True) -> O3Pro
 
     activity = o3_activity_plan()
     review_noted = False
+    relative_noted = False  # r206: one O3_RELATIVE_ACTIVITY_RECORD line per run when RECORD
     try:
         decision_at = o3_decision_time(plan)
         if activity is not None and activity.on:
@@ -1272,6 +1312,8 @@ def produce_o3_inputs(provider, plan, *, role: str, write: bool = True) -> O3Pro
                 built = clock.monotonic()
                 if activity is not None and activity.variants:
                     review_noted = _o3_activity_lines(activity, plan, getattr(build, "review", None))
+                if activity is not None and getattr(activity, "relative", None) is not None:
+                    relative_noted = _o3_relative_line(activity, getattr(build, "relative", None))
                 if getattr(build, "refill", None) is not None:
                     emit_refill_line(build.refill)
                     refill_line = True
@@ -1331,8 +1373,27 @@ def produce_o3_inputs(provider, plan, *, role: str, write: bool = True) -> O3Pro
 
             _o3_activity_lines(activity, plan, failed_review_document(
                 reason, policy=activity.policy, cutoff=getattr(plan, "cutoff", None)))
+        if activity is not None and getattr(activity, "relative", None) is not None and not relative_noted:
+            # r206: one relative line per run: the producer failed before the walk could run.
+            from .advanced_options_o3_relative_activity import failed_document
+
+            _o3_relative_line(activity, failed_document(reason, policy=activity.relative,
+                                                        cutoff=getattr(plan, "cutoff", None)))
     print(result.log_line(), file=sys.stderr, flush=True)
     return result
+
+
+def _o3_relative_line(activity, document) -> bool:
+    """r206: the O3_RELATIVE_ACTIVITY_RECORD line (the review produced no document when its read was refused: then a
+    failed line says so). Never raises."""
+    try:
+        from .advanced_options_o3_relative_activity import emit_relative_line, failed_document
+
+        if document is None:
+            document = failed_document("NO_RELATIVE_DOCUMENT", policy=activity.relative, cutoff=None)
+        return emit_relative_line(document, listed=activity.relative.listed)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _o3_activity_lines(activity, plan, document) -> bool:

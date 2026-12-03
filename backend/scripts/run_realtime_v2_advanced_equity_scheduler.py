@@ -52,7 +52,7 @@ from realtime.advanced_ingress_plan import (  # noqa: E402
 )
 from realtime.daily_products_launcher import (  # noqa: E402
     DailyProductsLauncher,
-    discover_due_daily_products,
+    discover_due_work,
 )
 from realtime.database_access_v2 import APP_ROLE  # noqa: E402
 from realtime import window_memory  # noqa: E402
@@ -522,9 +522,8 @@ def main(
     # R78 (Nov 14): the daily products job (REALTIME_V2_DAILY_PRODUCTS=STRATEGIES|JOB), a separate limited process
     # started between windows; unset, the launcher does nothing.
     daily_products = DailyProductsLauncher(report_directory=args.report_directory)
-    # r202 (Dec 1, REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP=ON): the session's first window gets a pair computed at
-    # activation (realtime/equity_first_window_warmup.py). Unset / OFF: `consider` returns at once and `before_window`
-    # finds no warm-up - no thread, no connection, no line.
+    # r202 (Dec 1, permanent since r205): the session's first window gets a pair computed at activation
+    # (realtime/equity_first_window_warmup.py; REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP is no longer read).
     warmup = FirstWindowWarmup(
         database_factory=lambda: WarmupDatabase(config.app_dsn), clock=utc_now,
     ) if continuous else None
@@ -543,7 +542,7 @@ def main(
                     ),
                 )
                 session_date = lifecycle.target_session_date
-                daily_products.tick(now, lambda at, lifecycle=lifecycle: discover_due_daily_products(
+                daily_products.tick(now, lambda at, lifecycle=lifecycle: discover_due_work(
                     provider, lifecycle=lifecycle, calendar=calendar, now=at,
                     load_scope=load_continuous_advanced_scheduler_scope_cursor,
                     recovery_complete=_close_window_complete, app_role=APP_ROLE,

@@ -1,0 +1,41 @@
+{
+  "version": "options-rest-cutoff-mark-v2",
+  "description": "G106 W1 / RB10 v2 (r206 D7, Dec 3 2026): v1 unchanged (mark rule, ages, priority, caps, O1 and route feed) plus feed.os_vertical: the OS_PACKAGE_LEG requests of the OS debit verticals come from D7 v2's own needs (an unmarked long; the first short leg in the rule's order that passes the width and liquidity floors and has no mark, watched first, then the window's chain contracts; a leg with a 1 s stream mark or a stream head within 5 s is never asked), at most requests_maximum a window. Used only while D7's v2 legs run (REALTIME_V3_OS_DEBIT_VERTICAL=RECORD and REALTIME_V3_OS_DEBIT_VERTICAL_V2=RECORD); otherwise the window runs v1.",
+  "applied": false,
+  "mark_source": "REST_CUTOFF",
+  "mark": {
+    "maximum_age_seconds": 5,
+    "rule": "the stream's cutoff-mark rule on the pinned quote: X5 status OK, market time at or before K and no more than maximum_age_seconds before it, both sides positive, ask not below bid, both sizes positive, both exchanges present, received before the pin's freeze; mark = midpoint",
+    "spread": "no mark-level spread or size limit beyond the stream's (as streamed marks); the consuming rule applies its own, e.g. the OS stock-only arm's spread at most 10 % of mid and mid at least 0.25",
+    "never": "a quote observed after the cutoff, a quote that is not pinned for this window, a contract that has a fresh streamed mark"
+  },
+  "record_ages_seconds": [
+    1,
+    2,
+    5,
+    15
+  ],
+  "feed": {
+    "priority": [
+      "MONITORED",
+      "NEEDS_STREAM_PROMOTION",
+      "CHAIN_ONLY",
+      "OS_PACKAGE_LEG",
+      "SIGNAL_ROUTE",
+      "O1_PACKAGE_LEG"
+    ],
+    "skip": "a leg with a fresh streamed cutoff mark (the window's marked contracts), not every bound leg: a bound contract whose NBBO is older than 1 s at K needs a mark too",
+    "max_unique_contracts": 25,
+    "cap": "under RECORD the window's unique-contract cap is max_unique_contracts (X5 alone: 20); X5's own request caps stay: fetch.max_requests_per_window 30 (25 contracts leave 5 retries) and the session request ceiling 2,400 (77 windows x 25 = 1,925)",
+    "o1_requests_maximum": 60,
+    "route": "SIGNAL_ROUTE = the RB9 route's expression contracts (options_signal_route_v1.json, choose_expression) for the window's kept OS1 signals, on the window's DQ2 chain rows",
+    "route_strikes_per_expiry": 1,
+    "route_order": "the best strike of each chosen expiry, expressions taken round-robin (every expression's first contract before any second one), so X5's cap is shared fairly between kept signals",
+    "os_vertical": {
+      "requests_maximum": 4,
+      "legs": "advanced_options_os_debit_vertical.V2Outcome.needs of each OS invocation of the window's first assembly (deduplicated by legs)",
+      "replaces": "v1's OSDV requests (the long and the first width-eligible short candidate of the v1 reasons in UNLOCKABLE, liquidity not checked, stream heads not known)",
+      "cost": "Nov 30 - Dec 2 replay (r206 d7, preflight needs without stream heads = upper bound): 79 of 225 windows ask, 1 / 2 / 3 / 4 requests in 55 / 16 / 5 / 3 of them (max 4 requests, 7 legs); 29 / 75 / 10 requests (39 / 107 / 12 legs) a session; inside the 25-contract window cap, ahead of SIGNAL_ROUTE and O1_PACKAGE_LEG, so they displace O1 legs (the lowest priority) and X5's session total stays within W1's 1,925"
+    }
+  }
+}

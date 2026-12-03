@@ -1,5 +1,5 @@
-"""r202 (Dec 1): REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP - the Equity first window projects warm
-(realtime/equity_first_window_warmup.py).
+"""r202 (Dec 1), permanent since r205 (Dec 3; was REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP=ON, the key is no longer read):
+the Equity first window projects warm (realtime/equity_first_window_warmup.py).
 
 The proof that matters: the first window (cutoff = open + 5 min, today's first 1m and 5m bars) gives the same snapshot
 ids, manifest and payload hashes, evidence ids and payload hashes, summary charts and screening generation whether its
@@ -36,9 +36,12 @@ DEPTH = IntradayHistoryDepth(2, 10, 22)  # the live value 1m:2,5m:10,15m:22
 UTC = timezone.utc
 
 
+OLD_SWITCH = "REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP"
+
+
 @pytest.fixture(autouse=True)
 def _switch_unset(monkeypatch):
-    monkeypatch.delenv(warmup.WARMUP_SWITCH, raising=False)
+    monkeypatch.delenv(OLD_SWITCH, raising=False)
     monkeypatch.delenv(PATTERN_WATCH_SWITCH, raising=False)
 
 
@@ -380,15 +383,8 @@ def test_the_plan_skips_late_starts_and_later_windows_and_knows_shards():
     assert plan.projection is False
 
 
-@pytest.mark.parametrize("raw,mode", [(None, "OFF"), ("", "OFF"), (" off ", "OFF"), ("on", "ON"), (" ON ", "ON")])
-def test_switch_values(raw, mode):
-    assert warmup.warmup_mode({} if raw is None else {warmup.WARMUP_SWITCH: raw}) == mode
-
-
-@pytest.mark.parametrize("raw", ["RECORD", "1", "yes"])
-def test_an_invalid_switch_is_refused(raw):
-    with pytest.raises(ValueError):
-        warmup.warmup_mode({warmup.WARMUP_SWITCH: raw})
+def test_the_switch_is_gone_from_the_module():
+    assert not hasattr(warmup, "warmup_mode") and not hasattr(warmup, "WARMUP_SWITCH")
 
 
 # --- the scheduler-side owner: start, hand over, abandon -------------------------------------------------------------
@@ -405,7 +401,7 @@ def _owner(fx, compute, *, environ=None, thread_factory=_SyncThread, lines=None)
     lines = [] if lines is None else lines
     owner = warmup.FirstWindowWarmup(
         database_factory=_Database, clock=lambda: fx.opened - timedelta(minutes=10),
-        environ={warmup.WARMUP_SWITCH: "ON"} if environ is None else environ, shards=0, compute=compute,
+        environ={} if environ is None else environ, shards=0, compute=compute,
         thread_factory=thread_factory, emit=lambda status, **fields: lines.append(dict(fields, status=status)),
     )
     return owner, lines
@@ -424,22 +420,14 @@ def _terminal(lines):
     return [line["status"] for line in lines if line["status"] in warmup.TERMINAL]
 
 
-def test_off_starts_nothing_and_writes_nothing():
+@pytest.mark.parametrize("raw", ["OFF", "maybe", "ON"])
+def test_a_value_of_the_removed_key_still_set_is_ignored(raw):
+    """r205: OFF, a garbage value or ON left in the environment all start the warm-up (once per cohort)."""
     fx = session_fixture()
-    owner, lines = _owner(fx, lambda *_a, **_k: pytest.fail("computed while OFF"), environ={},
-                          thread_factory=lambda **_k: pytest.fail("thread started while OFF"))
-    _consider(owner, fx, on_start=lambda _cohort: pytest.fail("stale pair dropped while OFF"))
-    assert owner.before_window(fx.cohort, fx.cutoff, adopt=lambda *_a: pytest.fail("adopted while OFF")) is False
-    owner.close()
-    assert lines == []
-
-
-def test_an_invalid_switch_skips_once_and_starts_nothing():
-    fx = session_fixture()
-    owner, lines = _owner(fx, lambda *_a, **_k: pytest.fail("computed"), environ={warmup.WARMUP_SWITCH: "maybe"})
+    owner, lines = _owner(fx, _ready_compute, environ={OLD_SWITCH: raw})
     _consider(owner, fx)
     _consider(owner, fx)
-    assert [(line["status"], line["reason"]) for line in lines] == [("SKIPPED", "INVALID_SWITCH")]
+    assert [line["status"] for line in lines] == ["STARTED", "READY"]
 
 
 def test_a_ready_pair_is_adopted_by_the_first_window():
@@ -615,7 +603,7 @@ def test_the_stale_pair_of_another_cohort_is_dropped_and_reclaimed(monkeypatch):
 
 def _run_scheduler(tmp_path, monkeypatch, *, switch):
     if switch:
-        monkeypatch.setenv(warmup.WARMUP_SWITCH, switch)
+        monkeypatch.setenv(OLD_SWITCH, switch)
     monkeypatch.chdir(tmp_path)
     session = datetime(2026, 11, 2, tzinfo=UTC).date()
     windows = scheduler.advanced_session_windows(session, finality_delay_seconds=5, completion_budget_seconds=300,
@@ -707,8 +695,10 @@ def _run_scheduler(tmp_path, monkeypatch, *, switch):
                            first=first, cohort=cohort)
 
 
-def test_the_scheduler_warms_at_activation_and_hands_the_pair_to_the_first_window(tmp_path, monkeypatch):
-    run = _run_scheduler(tmp_path, monkeypatch, switch="ON")
+@pytest.mark.parametrize("switch", [None, "OFF"])
+def test_the_scheduler_warms_at_activation_and_hands_the_pair_to_the_first_window(tmp_path, monkeypatch, switch):
+    """r205: always (the key unset, or a stale OFF still set)."""
+    run = _run_scheduler(tmp_path, monkeypatch, switch=switch)
     assert run.events == ["STARTED", "computed", "READY", "ADOPTED", "run_window"]
     plan = run.computed[0]
     assert (plan.cohort_id, plan.first_cutoff, plan.session_open) == (
@@ -716,9 +706,3 @@ def test_the_scheduler_warms_at_activation_and_hands_the_pair_to_the_first_windo
     assert run.databases == ["dsn"]
     assert run.warm.cohort_id == run.cohort and run.warm.cutoff == plan.session_open and run.warm.prewarmed
     assert run.calls[0][run.calls[0].index("--cutoff") + 1] == run.first.cutoff.isoformat()
-
-
-def test_the_scheduler_with_the_switch_off_is_todays(tmp_path, monkeypatch):
-    run = _run_scheduler(tmp_path, monkeypatch, switch=None)
-    assert run.events == ["run_window"] and run.databases == [] and run.computed == []
-    assert run.warm.state is None and not run.warm.prewarmed

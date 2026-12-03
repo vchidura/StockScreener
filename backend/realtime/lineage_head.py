@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal
@@ -43,28 +42,18 @@ def require_bounded_payload(
     return payload
 
 
-# --- r204 item A (Dec 2): REALTIME_V2_MANIFEST_BOUND_AS_STORED (unset, blank or OFF = r204-base: the canonical-JSON
-# measure above, 16 KiB for a ticker workspace and 10 KiB for the other hot manifests). `rt.portal_snapshot_hot` checks
-# `octet_length(source_manifest::text) <= 16384`: PostgreSQL's jsonb text form (", " and ": " separators, keys by
-# length, numbers as numeric prints them, non-ASCII as UTF-8), about 4 % larger than canonical JSON. Since r203a the
-# workspace guard (16 KiB canonical) let the CHECK trip first, and a CHECK violation fails the whole publication
-# transaction (every ticker) instead of one unavailable ticker. ON measures every hot-snapshot manifest the way the
-# CHECK does (`stored_manifest_bytes`, proven equal to octet_length(m::text) on the Dec 1 copy) and requires it within
-# 16,384 - 512 bytes, so a too-large manifest fails its own producer (one ticker, or the one platform snapshot) before
-# the database can fail the publication. Read per call by the process that projects; any other value raises.
-MANIFEST_BOUND_AS_STORED_SWITCH = "REALTIME_V2_MANIFEST_BOUND_AS_STORED"
+# --- r204 item A (Dec 2), permanent since r205 (Dec 3; was REALTIME_V2_MANIFEST_BOUND_AS_STORED=ON on the Equity
+# scheduler and Stock Alerts, live from Dec 2 09:19 UTC; the key is no longer read and a value still set is ignored).
+# `rt.portal_snapshot_hot` checks `octet_length(source_manifest::text) <= 16384`: PostgreSQL's jsonb text form (", "
+# and ": " separators, keys by length, numbers as numeric prints them, non-ASCII as UTF-8), about 4 % larger than
+# canonical JSON. Since r203a the workspace guard (16 KiB canonical) let the CHECK trip first, and a CHECK violation
+# fails the whole publication transaction (every ticker) instead of one unavailable ticker. Every hot-snapshot manifest
+# is measured the way the CHECK does (`stored_manifest_bytes`, proven equal to octet_length(m::text) on the Dec 1 copy)
+# and must stay within 16,384 - 512 bytes, so a too-large manifest fails its own producer (one ticker, or the one
+# platform snapshot) before the database can fail the publication.
 HOT_MANIFEST_CHECK_BYTES = 16 * 1024  # rt.portal_snapshot_hot CHECK (sql_v2/007)
 HOT_MANIFEST_MARGIN_BYTES = 512
 HOT_MANIFEST_STORED_LIMIT = HOT_MANIFEST_CHECK_BYTES - HOT_MANIFEST_MARGIN_BYTES
-
-
-def manifest_bound_as_stored(environ: Mapping[str, str] | None = None) -> bool:
-    """True when REALTIME_V2_MANIFEST_BOUND_AS_STORED is ON; False when unset, blank or OFF; raises otherwise."""
-    raw = (os.environ if environ is None else environ).get(MANIFEST_BOUND_AS_STORED_SWITCH)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in ("OFF", "ON"):
-        raise ValueError(f"{MANIFEST_BOUND_AS_STORED_SWITCH} must be OFF or ON, not {raw!r}")
-    return value == "ON"
 
 
 def _jsonb_number(value: int | float) -> str:
@@ -112,13 +101,12 @@ def stored_manifest_bytes(manifest: Mapping[str, object]) -> int:
 
 def require_bounded_manifest(
     manifest: Mapping[str, object], *, name: str, limit: int = BOUNDED_MANIFEST_BYTES, hot: bool = True,
-    environ: Mapping[str, str] | None = None,
 ):
     """`hot`: the manifest is written to `rt.portal_snapshot_hot` (every producer's but the screening generation's).
-    r204 A: with REALTIME_V2_MANIFEST_BOUND_AS_STORED ON a hot manifest is measured as the database CHECK measures it
-    and must stay within HOT_MANIFEST_STORED_LIMIT, whatever `limit` says; OFF (or not hot) is the canonical measure
-    against `limit`, as before."""
-    if hot and manifest_bound_as_stored(environ):
+    r204 A (permanent since r205): a hot manifest is measured as the database CHECK measures it and must stay within
+    HOT_MANIFEST_STORED_LIMIT, whatever `limit` says; a manifest that is not hot (the screening generation's) keeps the
+    canonical measure against `limit`."""
+    if hot:
         size = stored_manifest_bytes(manifest)
         if size > HOT_MANIFEST_STORED_LIMIT:
             raise ValueError(

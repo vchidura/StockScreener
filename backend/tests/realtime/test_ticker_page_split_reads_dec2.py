@@ -8,8 +8,9 @@ twice per page at :00 / :30), and every summary-driven route that arrived togeth
    composed from a known slow part serializes only its fast leaves. The reader falls back to `canonical_sha256` on any
    difference, so the fast path can never pass what the canonical digest refuses.
 2. `_load_snapshot` does not hash a composed page a second time (its digest was just computed from the same object).
-3. With the switch DUAL / ON, one reader composes a new summary's member part; concurrent readers wait and take it from
-   the member cache. OFF: no lock, nothing changes.
+3. One reader composes a new summary's member part; concurrent readers wait and take it from the member cache.
+r205 (Dec 3): the split ON and the read cache v2 are permanent (their keys are no longer read); the OFF test
+(`test_off_takes_no_member_lock`) is removed.
 """
 from __future__ import annotations
 
@@ -25,15 +26,15 @@ import realtime.ticker_page_split as split_module
 import realtime.ticker_repository as ticker_repository
 from realtime.contracts import canonical_json, canonical_sha256
 from realtime.ticker_page_split import (
-    KNOWN_SLOW_PARTS, PageSplitError, TICKER_PAGE_SPLIT_SWITCH, compose_page, jsonb_composed_sha256, jsonb_order,
+    KNOWN_SLOW_PARTS, PageSplitError, compose_page, jsonb_composed_sha256, jsonb_order,
     jsonb_slow_sha256, merge_overlay, split_cycle_pages,
 )
 from realtime.ticker_repository import RealtimeTickerWorkspaceRepository
 from tests.realtime import test_ticker_page_split_dec1 as dec1
 from tests.realtime.test_ticker_vertical_slice import ticker_snapshots
 
-SWITCH = TICKER_PAGE_SPLIT_SWITCH
-READ_CACHE_V2 = "REALTIME_V2_API_READ_CACHE_V2"
+SWITCH = "REALTIME_V2_TICKER_PAGE_SPLIT"  # removed in r205; kept out of the environment
+READ_CACHE_V2 = "REALTIME_V2_API_READ_CACHE_V2"  # removed in r205
 
 
 @pytest.fixture(autouse=True)
@@ -201,7 +202,6 @@ def test_split_reads_answer_as_before_without_hashing_a_whole_page(monkeypatch):
 
 def test_on_api_with_full_entries_answers_as_before_without_hashing_a_composed_page_twice(monkeypatch):
     expected, _ = dec1._answers(dec1._full_store())
-    monkeypatch.setenv(SWITCH, "ON")
     store = dec1._full_store(parts=True)
     hashed = []
     original = ticker_repository.canonical_sha256
@@ -240,8 +240,6 @@ def test_a_composed_page_whose_fast_path_digest_differs_is_decided_by_the_canoni
 # ---- 3. one composition per summary --------------------------------------------------------------------------------
 
 def test_concurrent_first_readers_of_a_new_summary_compose_its_members_once(monkeypatch):
-    monkeypatch.setenv(SWITCH, "ON")
-    monkeypatch.setenv(READ_CACHE_V2, "ON")
     store = dec1._split_store()
     reader = RealtimeTickerWorkspaceRepository(store.cursor)
     entered, go, waiting = threading.Event(), threading.Event(), threading.Event()
@@ -281,20 +279,6 @@ def test_concurrent_first_readers_of_a_new_summary_compose_its_members_once(monk
     assert calls == ["first"]
     assert results["first"] == results["second"]
     assert len(reader._summary_member_cache) == 1
-
-
-def test_off_takes_no_member_lock(monkeypatch):
-    monkeypatch.setenv(READ_CACHE_V2, "ON")
-
-    def refuse(self, key):
-        raise AssertionError("OFF must not take the summary member lock")
-
-    monkeypatch.setattr(RealtimeTickerWorkspaceRepository, "_summary_member_lock", refuse)
-    expected, _ = dec1._answers(dec1._full_store())
-    again, _ = dec1._answers(dec1._full_store())
-    assert again == expected
-    reader = RealtimeTickerWorkspaceRepository(dec1._split_store().cursor)
-    assert sorted(reader.workspace_publication(**dec1.CLOCK)["setup_evidence_refs"]) == list(dec1.MEMBERS)
 
 
 def test_the_member_locks_stay_bounded():

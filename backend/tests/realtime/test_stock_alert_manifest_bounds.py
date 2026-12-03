@@ -1,6 +1,5 @@
 from dataclasses import replace
 from datetime import date, datetime, timezone
-from functools import partial
 import json
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -117,7 +116,11 @@ def test_producer_enforces_the_bounded_manifest_before_building_the_snapshot(mon
     snapshot = projection.produce_realtime_stock_alerts(alert_fixture())
     assert [kwargs for _, kwargs in seen] == [dict(name="Stock Alerts")]
     assert seen[0][0] == snapshot.source_manifest
-    monkeypatch.setattr(projection, "require_bounded_manifest", partial(require_bounded_manifest, limit=64))
+    # r205: a hot manifest is measured as stored against HOT_MANIFEST_STORED_LIMIT (r204 A permanent; `limit` applies
+    # only to a manifest that is not hot), so the stored limit is the one lowered here.
+    import realtime.lineage_head as lineage_head
+
+    monkeypatch.setattr(lineage_head, "HOT_MANIFEST_STORED_LIMIT", 64)
     with pytest.raises(ValueError, match="must stay within 64"):
         projection.produce_realtime_stock_alerts(alert_fixture())
 

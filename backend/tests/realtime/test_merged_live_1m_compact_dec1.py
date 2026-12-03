@@ -1,12 +1,12 @@
-"""r202 integration check (quotes x read), for the MERGED tree only (it needs the "read" builder's LIVE_1M_SQL): with
-REALTIME_V2_API_LIVE_1M_QUOTES=ON in a running session, the TICKER_QUOTES_V1 read (`read_batch_compact`) answers every
-member as its per-member read does, the 1m overlay included. Copy to backend/tests/realtime/ of the merged tree and run
-it there; it mirrors the read builder's `test_batch_read_equals_the_per_member_reads_with_the_switch_on`."""
+"""r202 integration check (quotes x read): in a running session the TICKER_QUOTES_V1 read (`read_batch_compact`)
+answers every member as its per-member read does, the 1m overlay included (live 1m quotes permanent since r205; the
+retired key REALTIME_V2_API_LIVE_1M_QUOTES is left unset). It mirrors
+`test_live_1m_quotes_dec1.test_batch_read_equals_the_per_member_reads_with_live_minutes`."""
 from datetime import UTC, datetime
 from decimal import Decimal
 
 import realtime.ticker_batch_reads as batch_reads
-from realtime.ticker_repository import LIVE_1M_QUOTES_SWITCH, LIVE_1M_SQL, RealtimeTickerWorkspaceRepository
+from realtime.ticker_repository import LIVE_1M_SQL, RealtimeTickerWorkspaceRepository
 from tests.realtime import test_ticker_quotes_snapshot_dec1 as quotes_tests
 from tests.realtime.test_live_1m_quotes_dec1 import _aggregate, _minutes
 
@@ -31,7 +31,7 @@ def test_snapshot_read_equals_the_per_member_reads_with_the_1m_layer_on(monkeypa
             super().execute(sql, params)
 
     monkeypatch.setattr(quotes_tests, "QuotesStore", MinuteStore)
-    monkeypatch.setenv(LIVE_1M_QUOTES_SWITCH, "ON")
+    monkeypatch.delenv("REALTIME_V2_API_LIVE_1M_QUOTES", raising=False)
     # Developer-tier fixture read as Advanced on both paths (the 1m layer lifts Advanced members only).
     load = RealtimeTickerWorkspaceRepository._load_snapshot
 

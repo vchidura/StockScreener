@@ -5,9 +5,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
+import logging
 import math
 import time
 from uuid import NAMESPACE_URL, UUID, uuid5
+from xml.etree import ElementTree
 
 import requests
 
@@ -16,6 +19,7 @@ from options.model_inputs import (
     TREASURY_CURVE_SOURCE,
     TREASURY_TENORS,
     parse_treasury_curve,
+    parse_treasury_yield_xml,
     treasury_rate_date_for_session,
 )
 
@@ -38,8 +42,12 @@ from .database_access_v2 import APP_ROLE, WriteFenceRejected
 from .reference_facts import ReferenceFact, ReferenceFactRelation
 from .reference_repository import persist_reference_facts_cursor
 from .reference_transports import (
+    TREASURY_FEED_ATOM,
+    TREASURY_FEED_LABELS,
+    TREASURY_FEED_YIELD_XML,
     ReferenceHttpResponse,
     ReferenceTransportLimits,
+    TreasuryFeedError,
     TreasuryReferenceTransport,
 )
 
@@ -49,6 +57,14 @@ TREASURY_RESPONSE_BYTE_LIMIT = 2_000_000
 TREASURY_MAXIMUM_ATTEMPTS = 6
 TREASURY_ACCOUNT = "treasury_public_v1"
 TREASURY_ENDPOINT = "treasury_par_yield"
+# r206 (Dec 3 2026): the documented Atom feed first, then the weekly yield.xml on the same host when the Atom feed's
+# answer is not the required curve (it answers HTTP 404 + HTML since about Dec 1). One attempt = at most these two
+# requests, still at most TREASURY_RESPONSE_BYTE_LIMIT decoded bytes in total. The attempt ledger scope carries the
+# feed order: r205's Atom-only attempts for a rate date (six failures overnight) do not exhaust r206's budget.
+TREASURY_FEEDS = (TREASURY_FEED_ATOM, TREASURY_FEED_YIELD_XML)
+TREASURY_MAXIMUM_REQUESTS_PER_ATTEMPT = len(TREASURY_FEEDS)
+TREASURY_REQUEST_SCOPE = "atom-then-yield-xml-v1"
+_LOGGER = logging.getLogger(__name__)
 _COLUMNS = (
     "observation_id", "rate_date", "tenor_days", "annual_rate", "source",
     "source_key", "source_observed_at", "received_at", "payload_sha256",
@@ -101,19 +117,23 @@ def validate_treasury_rows(rows, *, required_rate_date, checked_at):
         raise ValueError("Treasury curve combines different response generations")
 
 
-def verify_treasury_curve_cursor(cursor, *, session_date, checked_at, calendar=None):
-    required = required_treasury_rate_date(session_date, calendar=calendar)
+def _stored_curve_rows(cursor, rate_date):
     cursor.execute(
         "SELECT DISTINCT ON (tenor_days) " + ",".join(_COLUMNS)
         + " FROM ref.risk_free_rate_observations "
         "WHERE source=%s AND rate_date=%s "
         "ORDER BY tenor_days,received_at DESC,observation_id LIMIT 65",
-        (TREASURY_CURVE_SOURCE, required),
+        (TREASURY_CURVE_SOURCE, rate_date),
     )
-    rows = tuple(
+    return tuple(
         dict(row) if isinstance(row, Mapping) else dict(zip(_COLUMNS, row))
         for row in cursor.fetchall()
     )
+
+
+def verify_treasury_curve_cursor(cursor, *, session_date, checked_at, calendar=None):
+    required = required_treasury_rate_date(session_date, calendar=calendar)
+    rows = _stored_curve_rows(cursor, required)
     reason = None
     try:
         validate_treasury_rows(rows, required_rate_date=required, checked_at=checked_at)
@@ -144,19 +164,24 @@ def verify_treasury_curve_cursor(cursor, *, session_date, checked_at, calendar=N
 
 
 class BoundedTreasuryHttp:
-    """One HTTP attempt, no adapter retries/redirects, bounded decoded body."""
+    """`maximum_requests` HTTP attempts (default one; the refresh owner allows its two feeds), no adapter
+    retries/redirects, bounded decoded body over all requests together."""
 
-    def __init__(self, *, authorized_until, clock=None, session_factory=None):
+    def __init__(self, *, authorized_until, clock=None, session_factory=None, maximum_requests=1):
+        if (type(maximum_requests) is not int
+                or not 1 <= maximum_requests <= TREASURY_MAXIMUM_REQUESTS_PER_ATTEMPT):
+            raise ValueError("Treasury request budget is invalid")
         self.deadline = _utc(authorized_until)
         self.clock = clock or (lambda: datetime.now(UTC))
         self.session_factory = session_factory or requests.Session
+        self.maximum_requests = maximum_requests
         self.requests = 0
         self.response_bytes = 0
         self.http_status = None
         self.received_at = None
 
     def get(self, url, params, headers):
-        if self.requests or _utc(self.clock()) > self.deadline:
+        if self.requests >= self.maximum_requests or _utc(self.clock()) > self.deadline:
             raise RuntimeError("Treasury request budget or authorization expired")
         self.requests += 1
         started = time.monotonic()
@@ -179,45 +204,186 @@ class BoundedTreasuryHttp:
                 self.received_at = _utc(self.clock())
                 if self.received_at > self.deadline:
                     raise ValueError("Treasury response arrived after authorization expired")
-                return ReferenceHttpResponse(response.status_code, bytes(body))
+                # r206: Content-Type names an HTML error page in the cause; Last-Modified dates yield.xml.
+                response_headers = getattr(response, "headers", None) or {}
+                return ReferenceHttpResponse(
+                    response.status_code,
+                    bytes(body),
+                    tuple(
+                        (str(key), str(value))
+                        for key, value in response_headers.items()
+                        if str(key).lower() in {"content-type", "last-modified"}
+                    ),
+                )
 
 
-def collect_treasury_facts(*, required_rate_date, http, checked_at):
+class TreasuryCurveUnavailable(ValueError):
+    """No feed answered with the required curve; the message names each feed's cause in order."""
+
+    def __init__(self, causes):
+        self.causes = tuple(causes)
+        super().__init__(
+            "Treasury curve unavailable from every feed: " + "; ".join(self.causes)
+        )
+
+
+def _fact_row(row):
+    return {
+        "observation_id": row.rate_observation_id,
+        "rate_date": row.rate_date,
+        "tenor_days": row.tenor_days,
+        "annual_rate": row.annual_rate,
+        "source": row.source,
+        "source_key": row.source_key,
+        "source_observed_at": row.source_observed_at,
+        "received_at": row.first_observed_at,
+        "payload_sha256": row.payload_sha256,
+    }
+
+
+def _yield_xml_observed_at(last_modified, *, received, newest_rate_date):
+    """The file's HTTP Last-Modified as its publication time, when it is a valid timezone-aware time on or after the
+    newest curve date in the file and not after our receipt; otherwise None (the receipt is used)."""
+    if not last_modified:
+        return None
+    try:
+        value = parsedate_to_datetime(last_modified)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if value is None or value.tzinfo is None or value.utcoffset() is None:
+        return None
+    value = value.astimezone(UTC)
+    if value > received or value.date() < newest_rate_date:
+        return None
+    return value
+
+
+def _feed_rows_by_date(document, received):
+    if document.feed == TREASURY_FEED_ATOM:
+        observations = parse_treasury_curve(document.text, received_at=received)
+        basis = "atom_updated"
+    else:
+        observations = parse_treasury_yield_xml(document.text, received_at=received)
+        observed = _yield_xml_observed_at(
+            document.last_modified, received=received,
+            newest_rate_date=max(row.rate_date for row in observations),
+        )
+        basis = "receipt"
+        if observed is not None:
+            observations = parse_treasury_yield_xml(
+                document.text, received_at=received, source_observed_at=observed,
+            )
+            basis = "http_last_modified"
+    by_date = {}
+    for row in observations:
+        by_date.setdefault(row.rate_date, []).append(_fact_row(row))
+    return {day: tuple(rows) for day, rows in by_date.items()}, basis
+
+
+def _cause_text(error):
+    return " ".join(str(error).split())[:200] or type(error).__name__
+
+
+def collect_treasury_facts(*, required_rate_date, http, checked_at, feeds=TREASURY_FEEDS, report=None):
+    """The required date's validated curve from the first feed that has it (Atom feed, then yield.xml). A feed whose
+    answer is unusable (non-200, HTML, not the feed's XML, no rates, no valid required curve) is recorded and the
+    next one tried; request errors (network, byte / time budget, authorization) propagate as before. From yield.xml
+    (the current week) every other complete, valid date BEFORE the required one is returned too, so the first good
+    run back-fills the week; a date after the required one is never stored (the session's reference state would
+    refuse a curve newer than expected). The Atom path returns the required date only, exactly as before."""
+    feeds = tuple(feeds)
+    if not feeds or len(set(feeds)) != len(feeds) or not set(feeds) <= set(TREASURY_FEEDS):
+        raise ValueError("Treasury feed order is invalid")
     transport = TreasuryReferenceTransport(
         http,
         limits=ReferenceTransportLimits(
-            maximum_requests=1,
+            maximum_requests=len(feeds),
             maximum_response_bytes=TREASURY_RESPONSE_BYTE_LIMIT,
             maximum_total_bytes=TREASURY_RESPONSE_BYTE_LIMIT,
             maximum_rows=1_000,
             maximum_pages=1,
         ),
     )
-    xml = transport.fetch_xml(required_rate_date.year)
-    received = _utc(http.received_at)
-    rows = tuple(
-        {
-            "observation_id": row.rate_observation_id,
-            "rate_date": row.rate_date,
-            "tenor_days": row.tenor_days,
-            "annual_rate": row.annual_rate,
-            "source": row.source,
-            "source_key": row.source_key,
-            "source_observed_at": row.source_observed_at,
-            "received_at": row.first_observed_at,
-            "payload_sha256": row.payload_sha256,
-        }
-        for row in parse_treasury_curve(xml, received_at=received)
-        if row.rate_date == required_rate_date
-    )
-    validate_treasury_rows(
-        rows, required_rate_date=required_rate_date, checked_at=checked_at(),
-    )
-    return tuple(
-        ReferenceFact.build(
-            ReferenceFactRelation.RATE_OBSERVATION, "RATE_CURVE", "USD", **row,
+    causes = []
+    for feed in feeds:
+        label = TREASURY_FEED_LABELS[feed]
+        try:
+            document = transport.fetch_feed(feed, required_rate_date.year)
+        except TreasuryFeedError as error:
+            causes.append(_cause_text(error))
+            continue
+        received = _utc(http.received_at)
+        try:
+            by_date, basis = _feed_rows_by_date(document, received)
+            rows = by_date.get(required_rate_date, ())
+            if not rows:
+                raise ValueError(
+                    f"no curve for {required_rate_date.isoformat()} "
+                    f"(dates {min(by_date).isoformat()}..{max(by_date).isoformat()})"
+                )
+            validate_treasury_rows(
+                rows, required_rate_date=required_rate_date, checked_at=checked_at(),
+            )
+        except (ValueError, TypeError, AttributeError, ElementTree.ParseError) as error:
+            causes.append(f"Treasury {label}: {_cause_text(error)}")
+            continue
+        rate_dates = [required_rate_date]
+        skipped = {}
+        if feed == TREASURY_FEED_YIELD_XML:
+            for day in sorted(by_date):
+                if day == required_rate_date:
+                    continue
+                if day > required_rate_date:
+                    skipped[day.isoformat()] = "after the required rate date"
+                    continue
+                try:
+                    validate_treasury_rows(
+                        by_date[day], required_rate_date=day, checked_at=checked_at(),
+                    )
+                except (ValueError, TypeError, AttributeError) as error:
+                    skipped[day.isoformat()] = _cause_text(error)
+                    continue
+                rows = rows + by_date[day]
+                rate_dates.append(day)
+        if report is not None:
+            report.update({
+                "feed": feed,
+                "feed_failures": list(causes),
+                "rate_dates": sorted(day.isoformat() for day in rate_dates),
+                "skipped_rate_dates": skipped,
+                "source_observed_at_basis": basis,
+            })
+        if causes:
+            _LOGGER.warning(
+                "treasury_curve_feed_fallback feed=%s rate_dates=%s failures=%s",
+                feed, ",".join(sorted(day.isoformat() for day in rate_dates)), " | ".join(causes),
+            )
+        return tuple(
+            ReferenceFact.build(
+                ReferenceFactRelation.RATE_OBSERVATION, "RATE_CURVE", "USD", **row,
+            )
+            for row in rows
         )
-        for row in rows
+    raise TreasuryCurveUnavailable(causes)
+
+
+def drop_stored_backfill_facts(cursor, facts, *, required_rate_date, checked_at):
+    """Leave out back-fill dates (any date but the required one) whose stored curve already verifies, so a re-read of
+    the weekly file adds no second generation for them. The required date is always kept: it is only fetched when its
+    stored curve does not verify. Returns (facts to persist, sorted ISO dates left out)."""
+    dates = sorted({dict(fact.values)["rate_date"] for fact in facts} - {required_rate_date})
+    stored = set()
+    for day in dates:
+        try:
+            validate_treasury_rows(
+                _stored_curve_rows(cursor, day), required_rate_date=day, checked_at=checked_at,
+            )
+        except (ValueError, TypeError, AttributeError):
+            continue
+        stored.add(day)
+    return (
+        tuple(fact for fact in facts if dict(fact.values)["rate_date"] not in stored),
+        sorted(day.isoformat() for day in stored),
     )
 
 
@@ -299,6 +465,7 @@ class TreasuryRefreshOwner:
             return {"status": "WAITING_FOR_SESSION_CLOSE"}
         request_hash = canonical_sha256({
             "source": TREASURY_CURVE_SOURCE, "required_rate_date": required,
+            "feeds": TREASURY_REQUEST_SCOPE,
         })
         resource = f"treasury-curve:{required.isoformat()}"
         with self.provider.transaction(APP_ROLE) as unit:
@@ -332,7 +499,7 @@ class TreasuryRefreshOwner:
             if lease is None:
                 return {"status": "OTHER_OWNER"}
             reservation = ProviderRequestReservation(
-                request_id=uuid5(NAMESPACE_URL, f"{resource}:{attempt}"),
+                request_id=uuid5(NAMESPACE_URL, f"{resource}:{TREASURY_REQUEST_SCOPE}:{attempt}"),
                 account_alias=TREASURY_ACCOUNT, lane=ProviderRequestLane.REFERENCE,
                 endpoint_class=TREASURY_ENDPOINT, request_sha256=request_hash,
                 reserved_at=now, attempt=attempt,
@@ -346,15 +513,24 @@ class TreasuryRefreshOwner:
             )
             reserve_provider_request_cursor(unit.cursor, reservation)
         deadline = now + timedelta(seconds=60)
-        http = self.http_factory(authorized_until=deadline, clock=self.clock)
+        http = self.http_factory(
+            authorized_until=deadline, clock=self.clock,
+            maximum_requests=TREASURY_MAXIMUM_REQUESTS_PER_ATTEMPT,
+        )
         self._cycle_http = http
+        feed_report = {}
         try:
             facts = collect_treasury_facts(
                 required_rate_date=required, http=http, checked_at=self.clock,
+                report=feed_report,
             )
             with self.provider.transaction(
                 APP_ROLE, fence=TreasuryRefreshFence(lease, deadline),
             ) as unit:
+                facts, already_stored = drop_stored_backfill_facts(
+                    unit.cursor, facts, required_rate_date=required,
+                    checked_at=_utc(self.clock()),
+                )
                 persist_reference_facts_cursor(unit.cursor, facts)
                 finish_provider_request_cursor(
                     unit.cursor, reservation.request_id,
@@ -366,7 +542,15 @@ class TreasuryRefreshOwner:
                         completeness=RequestCompleteness.COMPLETE,
                     ),
                 )
-            result = {"status": "REFRESHED", "attempts": attempt, "database_writes": len(facts)}
+            result = {
+                "status": "REFRESHED", "attempts": attempt, "database_writes": len(facts),
+                "feed": feed_report.get("feed"),
+                "rate_dates": sorted({dict(fact.values)["rate_date"].isoformat() for fact in facts}),
+                "already_stored_rate_dates": already_stored,
+                "feed_failures": feed_report.get("feed_failures", []),
+                "skipped_rate_dates": feed_report.get("skipped_rate_dates", {}),
+                "source_observed_at_basis": feed_report.get("source_observed_at_basis"),
+            }
         except Exception as error:
             with self.provider.transaction(APP_ROLE) as unit:
                 finish_provider_request_cursor(
@@ -381,6 +565,10 @@ class TreasuryRefreshOwner:
             result = {"status": "FAILED", "attempts": attempt,
                       "error_type": type(error).__name__,
                       "next_retry_at": treasury_retry_at(now, attempt).isoformat()}
+            if isinstance(error, TreasuryCurveUnavailable):
+                # Only our own cause strings (HTTP status, media type, sizes, parse/check messages): never a
+                # provider/connection exception text.
+                result["cause"] = str(error)
         finally:
             with self.provider.transaction(APP_ROLE) as unit:
                 release_lifecycle_lease_cursor(unit.cursor, lease)

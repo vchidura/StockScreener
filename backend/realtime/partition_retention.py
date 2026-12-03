@@ -42,7 +42,7 @@ from typing import Any, Callable, Iterator, Protocol, Sequence
 from psycopg2 import sql
 
 from .relation_registry import PARTITION_POLICY_SEEDS, RELATIONS
-from .session_archive_repository import _BOUND_PATTERN, PostgresSessionArchiveRepository
+from .session_archive_repository import _BOUND_PATTERN, FINALIZE_DRAIN_OFF, PostgresSessionArchiveRepository
 from .session_archive_worker import (
     ALARM_PARTITION_DROP_FAILED,
     ALARM_PARTITION_LOOKUP_FAILED,
@@ -615,10 +615,14 @@ class PostgresPartitionRetentionRepository:
     DDL are the session archive repository's.
     """
 
-    def __init__(self, connect: Callable[[], Any], *, statement_timeout: str = "300s") -> None:
+    def __init__(
+        self, connect: Callable[[], Any], *, statement_timeout: str = "300s", finalize_drain: str = FINALIZE_DRAIN_OFF,
+    ) -> None:
         self._connect = connect
         self._statement_timeout = statement_timeout
-        self._admin = PostgresSessionArchiveRepository(connect, statement_timeout=statement_timeout)
+        # r206 maint: REALTIME_V2_RETENTION_FINALIZE_DRAIN for the shared detach path (OFF = as before).
+        self._admin = PostgresSessionArchiveRepository(
+            connect, statement_timeout=statement_timeout, finalize_drain=finalize_drain)
 
     @contextmanager
     def _read_cursor(self) -> Iterator[Any]:

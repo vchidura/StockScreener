@@ -980,20 +980,21 @@ def _v3_role_binding(
     stop_event,
     kind: AdvancedOptionsProcessKind,
     *,
-    state_at_activation: str = "OFF",
+    state_at_activation: str = "BIND",
 ):
-    """The binding a resident role runs with. INGRESS: the attached template at once. MARKET_STATE / FLOW: the first
-    window already released (`_wait_v3_binding`, which waits for one).
+    """The binding a resident role runs with. INGRESS: the attached template at once.
 
-    r202 optact, REALTIME_V3_P8_STATE_AT_ACTIVATION=BIND or ON (`state_at_activation`): MARKET_STATE / FLOW look once;
-    a window already released is used exactly as before (a restart in the session), else they take the attached
-    template, as INGRESS does, and start now instead of at that window's release. The loops are session-scoped
-    (targets, hold and completions come from the session authorization; the binding gives only session-level identity:
-    cohort, plan, journal, contracts and shard map), and at the session's first attach the template IS the binding the
-    wait would return at the first release (the same per-E production binding of the same window)."""
+    r202 optact, permanent since r205 (was REALTIME_V3_P8_STATE_AT_ACTIVATION=BIND; `state_at_activation` = BIND or ON
+    names the mode in the log line only): MARKET_STATE / FLOW look once; a window already released is used exactly as
+    before (a restart in the session), else they take the attached template, as INGRESS does, and start now instead of
+    at that window's release. The loops are session-scoped (targets, hold and completions come from the session
+    authorization; the binding gives only session-level identity: cohort, plan, journal, contracts and shard map), and
+    at the session's first attach the template IS the binding the wait would return at the first release (the same
+    per-E production binding of the same window). Any other kind waits for the first released window
+    (`_wait_v3_binding`)."""
     if kind is AdvancedOptionsProcessKind.INGRESS:
         return binding
-    if state_at_activation in ("BIND", "ON") and kind in _STATE_AT_ACTIVATION_KINDS:
+    if kind in _STATE_AT_ACTIVATION_KINDS:
         from .advanced_options_p8_production import (
             load_v3_pending_window_bindings,
         )
@@ -4540,11 +4541,12 @@ def run_p8_role(
 ):
     if state_observer is not None and not callable(state_observer):
         raise TypeError("P8 role state observer is invalid")
-    # r202 optact: read before any wait or database work, so an invalid value refuses the role at its start.
+    # r202 optact (BIND permanent since r205; the key is read for its ON mode only): read before any wait or database
+    # work, so an invalid value refuses the role at its start.
     state_at_activation = (
         p8_state_at_activation_mode(environment)
         if kind in _STATE_AT_ACTIVATION_KINDS
-        else "OFF"
+        else None
     )
     v3 = (
         bundle.get("orchestration", {}).get("catalog_version")

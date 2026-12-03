@@ -9,6 +9,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from xml.etree import ElementTree
 
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -19,7 +20,12 @@ load_dotenv(BACKEND_DIR / ".env")
 
 from equity.leadership import try_advisory_leadership  # noqa: E402
 from http_client import get_session  # noqa: E402
-from options.model_inputs import TREASURY_CURVE_URL, parse_treasury_curve  # noqa: E402
+from options.model_inputs import (  # noqa: E402
+    TREASURY_CURVE_URL,
+    TREASURY_YIELD_XML_URL,
+    parse_treasury_curve,
+    parse_treasury_yield_xml,
+)
 from options.repositories.model_inputs import OptionModelInputRepository  # noqa: E402
 
 
@@ -32,12 +38,31 @@ WORKER_LOCK_NAME = os.getenv(
 )
 
 
-def refresh_rates(observed_at: datetime) -> tuple[int, int]:
-    response = get_session().get(
+def _fetch_rates(observed_at: datetime):
+    """r206 (Dec 3 2026): the documented Atom feed first; when it answers anything but a parseable curve (it answers
+    HTTP 404 + HTML since about Dec 1), the weekly rolling yield.xml on the same host. Network errors propagate."""
+    session = get_session()
+    response = session.get(
         TREASURY_CURVE_URL.format(year=observed_at.year), timeout=(5, 30)
     )
+    if response.status_code == 200:
+        try:
+            return parse_treasury_curve(response.text, received_at=observed_at)
+        except (ValueError, ElementTree.ParseError) as error:
+            cause = f"HTTP 200 unusable ({type(error).__name__})"
+    else:
+        cause = f"HTTP {response.status_code}"
+    LOGGER.warning(
+        "Treasury Atom feed %s %s; falling back to yield.xml",
+        cause, str(response.headers.get("Content-Type", "")).split(";")[0],
+    )
+    response = session.get(TREASURY_YIELD_XML_URL, timeout=(5, 30))
     response.raise_for_status()
-    rows = parse_treasury_curve(response.text, received_at=observed_at)
+    return parse_treasury_yield_xml(response.text, received_at=observed_at)
+
+
+def refresh_rates(observed_at: datetime) -> tuple[int, int]:
+    rows = _fetch_rates(observed_at)
     latest_date = max(row.rate_date for row in rows)
     latest = tuple(row for row in rows if row.rate_date == latest_date)
     return len(latest), OptionModelInputRepository().persist_rates(latest)

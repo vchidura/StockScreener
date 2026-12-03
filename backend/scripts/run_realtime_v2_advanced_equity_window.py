@@ -528,10 +528,10 @@ class _WarmProjection:
     that never touched it (`untouched`: no bar load, no projection cycle - Nov 27 E:15:15 / 15:35 / 17:05 failed at
     the input gate); RECORD records it and drops as before; unset / OFF drops as before.
 
-    r202 (Dec 1, REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP=ON, `realtime/equity_first_window_warmup.py`): the scheduler
-    `adopt`s the pair its warm-up computed at the session open right before the cohort's first window, which then takes
-    it as warm (cutoff > open). `prewarmed` marks such a pair until a window completes with it: that window is still
-    the process's first window of the cohort for the Dashboard rule (`dashboard_due`). Never set with the knob OFF."""
+    r202 (Dec 1, permanent since r205, `realtime/equity_first_window_warmup.py`): the scheduler `adopt`s the pair its
+    warm-up computed at the session open right before the cohort's first window, which then takes it as warm (cutoff >
+    open). `prewarmed` marks such a pair until a window completes with it: that window is still the process's first
+    window of the cohort for the Dashboard rule (`dashboard_due`). Never set by a window that ran without a warm-up."""
 
     def __init__(self):
         self.cohort_id = None
@@ -628,7 +628,7 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     ticker_state, screening_loader, warm = _WARM.take(args.cohort_id, args.cutoff)
     # r202: a pair the first-window warm-up built is warm for the projection, but its window is still the process's
-    # first of the cohort for the Dashboard (always False with REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP unset / OFF).
+    # first of the cohort for the Dashboard (False when no warm-up pair was adopted).
     prewarmed = warm and _WARM.prewarmed
     held = _WARM.state
     token = window_memory.PairToken(ticker_state, screening_loader)

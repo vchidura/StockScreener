@@ -40,6 +40,8 @@ from realtime.advanced_equity_rollover import (  # noqa: E402
 )
 from realtime.fundamentals_refresh import run_fundamentals_refresh  # noqa: E402
 from realtime.earnings_calendar_refresh import (  # noqa: E402
+    EARNINGS_CALENDAR_V2_SETTING,
+    earnings_calendar_v2_mode,
     run_earnings_calendar_refresh,
 )
 from realtime.fed_calendar_refresh import (  # noqa: E402
@@ -437,6 +439,9 @@ def main(argv=None):
     if ticker_rename and args.limits.maximum_requests_per_chunk < TICKER_EVENTS_REFERENCE_SLOTS:
         args.limits = replace(args.limits, maximum_requests_per_chunk=TICKER_EVENTS_REFERENCE_SLOTS)
     print(json.dumps({TICKER_RENAME_HISTORY_SETTING: "ON" if ticker_rename else "OFF"}), flush=True)
+    # r206 maint (row 9): REALTIME_V2_EARNINGS_CALENDAR_V2 OFF (default) / ON; an invalid value stops the start.
+    earnings_v2 = earnings_calendar_v2_mode({**file_environment, **os.environ})
+    print(json.dumps({EARNINGS_CALENDAR_V2_SETTING: earnings_v2}), flush=True)
     source = MassiveEquityPreparationSource(
         BoundedPolygonEquityPreparationClient(
             config.massive_api_key
@@ -507,7 +512,7 @@ def main(argv=None):
                     sort_keys=True,
                 ), flush=True)
                 print(json.dumps(
-                    run_earnings_calendar_refresh(provider, clock=_now),
+                    run_earnings_calendar_refresh(provider, clock=_now, v2_mode=earnings_v2),
                     sort_keys=True,
                 ), flush=True)
                 # G37 (Nov 10): the Financials tab's filed statements when due (R10: first idle slot after a start,

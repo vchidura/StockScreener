@@ -1,9 +1,9 @@
-"""Dec 1 2026 (r202 read): REALTIME_V2_API_LIVE_1M_QUOTES - the running session from its final 1-minute bars.
+"""Dec 1 2026 (r202 read): live 1m quotes - the running session from its final 1-minute bars.
 
-OFF (unset) answers every quote and closing-session list exactly as before and never reads a 1m bar. ON serves, while an
-XNYS session is open, the newer of today's quote answer and the newest final RTH 1m bar (`source="1m_live"`, with the
-day's bar so far), the same in the per-ticker and the set-based batch read, and names `running_session` in the summary
-session lists."""
+Permanent since r205 (Dec 3; was REALTIME_V2_API_LIVE_1M_QUOTES=ON, the key is no longer read and a value still set is
+ignored): while an XNYS session is open the API serves the newer of today's quote answer and the newest final RTH 1m
+bar (`source="1m_live"`, with the day's bar so far), the same in the per-ticker and the set-based batch read, and names
+`running_session` in the summary session lists. The OFF and switch-parsing tests are gone."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -13,9 +13,10 @@ import pytest
 import realtime.ticker_repository as ticker_repository
 from realtime.ticker_forming_bar import FormingBucket, aggregate_forming_bar
 from realtime.ticker_repository import (
-    LIVE_1M_QUOTES_SWITCH, LIVE_1M_SQL, RealtimeTickerWorkspaceRepository, _live_1m_quote_value, _session_bounds,
-    live_1m_quotes_enabled,
+    LIVE_1M_SQL, RealtimeTickerWorkspaceRepository, _live_1m_quote_value, _session_bounds,
 )
+
+LIVE_1M_QUOTES_SWITCH = "REALTIME_V2_API_LIVE_1M_QUOTES"  # r205: no longer read; a value still set is ignored
 
 UTC = timezone.utc
 SESSION = "2026-11-27"  # early close 18:00 UTC
@@ -45,14 +46,6 @@ def _aggregate(rows):
                 high_price=max(row["high_price"] for row in rows), low_price=min(row["low_price"] for row in rows),
                 close_price=rows[-1]["close_price"], volume=sum(row["volume"] for row in rows),
                 first_bar_start=rows[0]["bar_start"], bar_end=rows[-1]["bar_end"])
-
-
-def test_the_switch_reads_off_on_and_refuses_anything_else():
-    assert live_1m_quotes_enabled({}) is False
-    assert live_1m_quotes_enabled({LIVE_1M_QUOTES_SWITCH: " off "}) is False
-    assert live_1m_quotes_enabled({LIVE_1M_QUOTES_SWITCH: "on"}) is True
-    with pytest.raises(ValueError, match=LIVE_1M_QUOTES_SWITCH):
-        live_1m_quotes_enabled({LIVE_1M_QUOTES_SWITCH: "RECORD"})
 
 
 def test_the_statement_reads_final_rth_raw_advanced_1m_bars_of_the_session_by_the_clock():
@@ -150,18 +143,10 @@ def _read(repository, at, **kwargs):
 AT = datetime(2026, 11, 27, 14, 31, 30, tzinfo=UTC)
 
 
-def test_off_answers_as_before_and_never_reads_a_minute(monkeypatch):
+@pytest.mark.parametrize("retired", [None, "OFF", "ON", "RECORD"])
+def test_the_minute_is_served_from_the_open_whatever_the_retired_key_says(monkeypatch, retired):
     cursor = _Cursor(minute_row=_aggregate(_minutes(1)))
-    repository = _repository(monkeypatch, None, cursor)
-    assert _read(repository, AT) == LAST_CLOSE
-    assert all(sql != LIVE_1M_SQL for sql, _params in cursor.executed)
-    cursor = _Cursor(store_row={"close_price": 278.0, "bar_end": datetime(2026, 11, 27, 14, 35, tzinfo=UTC)})
-    assert _read(_repository(monkeypatch, "OFF", cursor), AT)["source"] == "5m_store"
-
-
-def test_on_serves_the_minute_from_the_open(monkeypatch):
-    cursor = _Cursor(minute_row=_aggregate(_minutes(1)))
-    value = _read(_repository(monkeypatch, "ON", cursor), AT)
+    value = _read(_repository(monkeypatch, retired, cursor), AT)
     assert (value["source"], value["price"], value["as_of"]) == ("1m_live", 277.25, "2026-11-27T14:31:00+00:00")
     sql, params = cursor.executed[-1]
     assert sql == LIVE_1M_SQL and params == ([4242], SESSION, OPEN, AT, AT)
@@ -171,29 +156,29 @@ def test_on_keeps_a_newer_5m_answer_and_takes_a_newer_minute_over_it(monkeypatch
     five = {"close_price": 278.0, "bar_end": datetime(2026, 11, 27, 14, 35, tzinfo=UTC)}
     at = datetime(2026, 11, 27, 14, 36, 30, tzinfo=UTC)
     older = _Cursor(store_row=five, minute_row=_aggregate(_minutes(5)))
-    assert _read(_repository(monkeypatch, "ON", older), at)["source"] == "5m_store"
+    assert _read(_repository(monkeypatch, None, older), at)["source"] == "5m_store"
     newer = _Cursor(store_row=five, minute_row=_aggregate(_minutes(6)))
-    value = _read(_repository(monkeypatch, "ON", newer), at)
+    value = _read(_repository(monkeypatch, None, newer), at)
     assert (value["source"], value["as_of"], value["previous_close"]) == ("1m_live", "2026-11-27T14:36:00+00:00", 276.97)
 
 
 def test_on_falls_back_on_a_failing_statement_and_reads_nothing_outside_a_session(monkeypatch):
     failing = _Cursor(minute_row=_aggregate(_minutes(1)), fail=True)
-    assert _read(_repository(monkeypatch, "ON", failing), AT) == LAST_CLOSE
+    assert _read(_repository(monkeypatch, None, failing), AT) == LAST_CLOSE
     after = _Cursor(minute_row=_aggregate(_minutes(1)))
-    assert _read(_repository(monkeypatch, "ON", after), datetime(2026, 11, 27, 18, 30, tzinfo=UTC)) == LAST_CLOSE
+    assert _read(_repository(monkeypatch, None, after), datetime(2026, 11, 27, 18, 30, tzinfo=UTC)) == LAST_CLOSE
     assert after.executed == []
 
 
 def test_on_never_lifts_a_delayed_publication(monkeypatch):
     cursor = _Cursor(minute_row=_aggregate(_minutes(1)))
-    assert _read(_repository(monkeypatch, "ON", cursor, tier="MASSIVE_DEVELOPER"), AT) == LAST_CLOSE
+    assert _read(_repository(monkeypatch, None, cursor, tier="MASSIVE_DEVELOPER"), AT) == LAST_CLOSE
     assert all(sql != LIVE_1M_SQL for sql, _params in cursor.executed)
 
 
-# ---- the set-based batch read equals the per-member reads with the switch ON
+# ---- the set-based batch read equals the per-member reads
 
-def test_batch_read_equals_the_per_member_reads_with_the_switch_on(monkeypatch):
+def test_batch_read_equals_the_per_member_reads_with_live_minutes(monkeypatch):
     from tests.realtime import test_api_batch_set_reads_nov28 as batch_tests
 
     clock = datetime(2026, 10, 5, 14, 33, 30, tzinfo=UTC)  # Monday: the fixture's next session, open
@@ -216,7 +201,7 @@ def test_batch_read_equals_the_per_member_reads_with_the_switch_on(monkeypatch):
             super().execute(sql, params)
 
     monkeypatch.setattr(batch_tests, "SetStore", MinuteStore)
-    monkeypatch.setenv(LIVE_1M_QUOTES_SWITCH, "ON")
+    monkeypatch.delenv(LIVE_1M_QUOTES_SWITCH, raising=False)
     # The fixture publishes Developer-tier workspaces, which the 1m layer never lifts; read them as Advanced ones.
     load = RealtimeTickerWorkspaceRepository._load_snapshot
 
@@ -246,7 +231,7 @@ def test_batch_read_equals_the_per_member_reads_with_the_switch_on(monkeypatch):
 # ---- the summary session lists name the running session (additively)
 
 @pytest.mark.parametrize("value", [None, "OFF", "ON"])
-def test_summary_sessions_name_the_running_session_only_with_the_switch_on_and_inside_a_session(monkeypatch, value):
+def test_summary_sessions_name_the_running_session_inside_a_session_whatever_the_retired_key_says(monkeypatch, value):
     from fastapi.testclient import TestClient
 
     from tests.realtime import test_api_batch_set_reads_nov28 as batch_tests
@@ -260,7 +245,7 @@ def test_summary_sessions_name_the_running_session_only_with_the_switch_on_and_i
         app, _store, reader = batch_tests._app(clock=lambda clock=clock: clock)
         answer = TestClient(app).get(f"/api/tickers/sessions?cohort_id={batch_tests.COHORT_ID}").json()
         direct = reader.workspace_closing_sessions(available_by=clock, cohort_id=batch_tests.COHORT_ID)
-        expected = running if value == "ON" else None
+        expected = running  # r205: the retired key is ignored
         assert answer.get("running_session") == direct.get("running_session") == expected
         assert ("running_session" in answer) is (expected is not None), "absent, not null, when not named"
         # The date pickers' fields are unchanged: the last publication's session, not today.

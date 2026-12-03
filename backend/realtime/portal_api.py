@@ -8,7 +8,6 @@ from typing import Callable, Literal
 from uuid import UUID
 import logging
 import os
-import time
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -56,7 +55,6 @@ from .portal_compatibility_repository import (
 )
 from .worker_database import RealtimeProcessDatabase
 from .ticker_repository import RealtimeTickerWorkspaceRepository, TickerPublicationUnavailable
-from .ticker_batch_reads import batch_set_reads_mode, record_line as record_batch_line
 from .portal_api_serving import install_serving
 from .stock_alert_repository import (
     RealtimeStockAlertViewRepository, StockAlertPublicationUnavailable, StockAlertQueryRejected,
@@ -1709,24 +1707,17 @@ def create_realtime_portal_app(
             except PortalReadCapacityTimeout as error:
                 raise unavailable(error) from error
 
-        # Nov 28 (P1-3): REALTIME_V2_API_BATCH_SET_READS (ticker_batch_reads), read per request. OFF (unset) = the
-        # per-member reads, as before; RECORD = they answer and the set-based read is logged against them; ON = the
-        # set-based read answers. A repository without it, or a read it does not cover, is read per member.
-        # r202 (Dec 1): REALTIME_V2_API_BATCH_READ_MODEL (ticker_batch_reads), read per request. OFF (unset) = as
-        # above; RECORD = the answer above is served and the read from the release's TICKER_QUOTES_V1 snapshot is
-        # logged against it; ON = that read answers (the body names it in `read_model`), and a release without the
-        # snapshot, a read it does not cover or any error other than a full read slot answers as above.
-        from .ticker_batch_reads import batch_read_model_mode, note_read_model, read_model_record_line
+        # r202 (Dec 1) read model + Nov 28 (P1-3) set-based reads, permanent since r205 (REALTIME_V2_API_BATCH_READ_MODEL
+        # and REALTIME_V2_API_BATCH_SET_READS are no longer read): the read from the release's TICKER_QUOTES_V1
+        # snapshot answers (the body names it in `read_model`); a release without the snapshot, a read it does not
+        # cover or any error other than a full read slot is answered by the set-based read (ticker_batch_reads); a
+        # repository without it, or a read it does not cover, is read per member.
+        from .ticker_batch_reads import note_read_model
 
-        try:
-            mode = batch_set_reads_mode()
-            model = batch_read_model_mode()
-        except ValueError as error:
-            raise unavailable(error) from error
         read_batch = getattr(repositories.ticker_workspace, "read_batch", None)
         read_compact = getattr(repositories.ticker_workspace, "read_batch_compact", None)
         answer, served = None, {}
-        if model == "ON" and read_compact is not None:
+        if read_compact is not None:
             report = {}
             try:
                 answer = compact(report)
@@ -1741,36 +1732,8 @@ def create_realtime_portal_app(
                 served = {"read_model": {key: report.get(key) for key in (
                     "source", "snapshot_id", "compact_members", "payload_members")}}
         if answer is None:
-            started = time.perf_counter()
-            answer = set_based() if mode == "ON" and read_batch is not None else None
-            if answer is None:
-                values, failed = per_member()
-                today_seconds = time.perf_counter() - started
-                if mode == "RECORD" and read_batch is not None:
-                    try:
-                        started = time.perf_counter()
-                        recorded = set_based()
-                        if recorded is not None:
-                            logging.getLogger(__name__).warning(record_batch_line(
-                                contract, read_mode, tickers, (values, failed), recorded, today_seconds,
-                                time.perf_counter() - started))
-                    except Exception:  # noqa: BLE001 - RECORD never changes today's answer
-                        logging.getLogger(__name__).warning("API_BATCH_SET_READS_RECORD unavailable", exc_info=True)
-            else:
-                values, failed = answer
-                today_seconds = time.perf_counter() - started
-            if model == "RECORD" and read_compact is not None:
-                report = {}
-                try:
-                    started = time.perf_counter()
-                    recorded = compact(report)
-                    logging.getLogger(__name__).warning(read_model_record_line(
-                        contract, read_mode, tickers, (values, failed), recorded, today_seconds,
-                        time.perf_counter() - started, report))
-                except Exception:  # noqa: BLE001 - RECORD never changes today's answer
-                    logging.getLogger(__name__).warning("API_BATCH_READ_MODEL_RECORD unavailable", exc_info=True)
-        else:
-            values, failed = answer
+            answer = set_based() if read_batch is not None else None
+        values, failed = answer if answer is not None else per_member()
         if tickers and not values:
             raise HTTPException(503, "Realtime ticker batch read has no available member")
         return tickers, values, failed, available_by, served
@@ -1806,9 +1769,9 @@ def create_realtime_portal_app(
             for part in (identity.equity, identity.options)
         )
 
-    # Dec 1 (r202): REALTIME_V2_API_READ_CACHE_V2=ON keys an Options read (`_is_options_read`, the rule the cohort
-    # middleware names its cohort by) by the Options part of this identity and any other read by the Equity part
-    # (portal_api_serving.publication_scope); OFF keys every answer by both, as before.
+    # Dec 1 (r202 read cache v2, permanent since r205): an Options read (`_is_options_read`, the rule the cohort
+    # middleware names its cohort by) is keyed by the Options part of this identity and any other read by the Equity
+    # part (portal_api_serving.publication_scope).
     app.state.serving = install_serving(
         app, publication_identity=None if repositories.portal_identity is None else publication_identity,
         options_read=_is_options_read,

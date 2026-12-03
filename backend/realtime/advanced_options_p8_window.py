@@ -1134,9 +1134,14 @@ def build_and_run_p8_serial_window(
         unmarked_instrument_ids = tuple(sorted({*unmarked_instrument_ids, *baseline_incomplete}))
     # --- G106 AL2 follow-up (Nov 19): REALTIME_V3_O1DV_MARK_TOLERANCE (OFF = nothing). RECORD: the journal quote heads at
     # the barrier of the contracts the marks left out (this window's V3-1.5 read, or one made here when
-    # REALTIME_V3_MARKS_AT_CUTOFF is OFF), for O1_DEBIT_VERTICAL_MARKS_RECORD only; never raises. ---
+    # REALTIME_V3_MARKS_AT_CUTOFF is OFF), for O1_DEBIT_VERTICAL_MARKS_RECORD only; never raises.
+    # r206 D7: with REALTIME_V3_OS_DEBIT_VERTICAL_V2=RECORD the heads this window already read are published for the OS
+    # debit vertical's v2 legs too (no extra read; O1 reads them only under its own switch). ---
+    from .advanced_options_os_debit_vertical import stream_heads_mode
+
     publish_o1dv_window_quotes(
-        mode=o1dv_mark_tolerance_mode(), cohort_id=control.cohort_id, cutoff=cutoff, cutoff_read=cutoff_read,
+        mode=stream_heads_mode(o1dv_mark_tolerance_mode(), cutoff_read), cohort_id=control.cohort_id, cutoff=cutoff,
+        cutoff_read=cutoff_read,
         cutoff_status=cutoff_status, read=lambda: _window_cutoff_quotes(flow_environment, binding, barrier_offset),
         selected_ids=(row.instrument_id for row in binding.enrollment.activity_selection.contracts),
         marked_ids=marked, source_flow=source_flow, session_date=control.session_date,

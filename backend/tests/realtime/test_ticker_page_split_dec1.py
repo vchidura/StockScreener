@@ -1,14 +1,15 @@
-"""r203 (Dec 1 2026): the Ticker Workspace page split (`realtime/ticker_page_split.py`, REALTIME_V2_TICKER_PAGE_SPLIT).
+"""r203 (Dec 1 2026): the Ticker Workspace page split (`realtime/ticker_page_split.py`), permanent ON since r205 (Dec 3;
+was REALTIME_V2_TICKER_PAGE_SPLIT=ON on the Equity scheduler and the API; OFF and DUAL are gone, the key is ignored).
 
 Sections:
-1. OFF is r202, byte for byte: every writer and reader of the OFF-parity scenario (`r203_off_parity.py`) against the
-   golden recorded on the r202 tree, with the switch unset and OFF; the split module is never asked to split.
-2. The switch: values, and an invalid value refuses before any write / at API start.
+1. ON parity: every writer and reader of the parity scenario (`r205_on_parity.py`) on this tree, with the removed keys
+   unset and still set, against the golden recorded on the base tree (9cdeaa4e) with the live Dec 2 switch values.
+2. The removed key: a value still set (OFF, DUAL, anything) changes nothing.
 3. Split and compose: byte-identical pages, the ids, the overlay, the slow part's stability across cutoffs.
-4. Writer: DUAL and ON publication, the release (`representation: SPLIT`), refusals, carry-forward, mode switches.
+4. Writer: ON publication, the release (`representation: SPLIT`), refusals, carry-forward, full-page republication.
 5. The compute stage writes new slow parts once; rehydration writes nothing; the r202 warm-up never splits or writes.
-6. Reader: composed pages answer every route byte-for-byte as the full pages do (OFF API reading an ON release, DUAL
-   shadow, ON with full entries, missing / mismatching parts).
+6. Reader: composed pages answer every route byte-for-byte as the full pages do (releases of full pages - Dec 1 and
+   older - with or without parts, SPLIT releases, mixed releases, missing / mismatching parts).
 7. No SQL reads workspace pages by type outside the readers that know the split; the scripts follow the split.
 """
 from __future__ import annotations
@@ -35,16 +36,14 @@ from realtime.portal_projection_repository import (
 )
 from realtime.ticker_page_split import (
     FAST_PAYLOAD_PATHS, KNOWN_SLOW_PARTS, PAGE_SPLIT_VERSION, TICKER_PAGE_FAST_VERSION, TICKER_PAGE_SLOW_VERSION,
-    TICKER_PAGE_SPLIT_SWITCH, WORKSPACE_SNAPSHOT_TYPE, PageSplitError, RealtimeSplitPagePublication, compose_page,
+    WORKSPACE_SNAPSHOT_TYPE, PageSplitError, RealtimeSplitPagePublication, compose_page,
     fast_snapshot_id, jsonb_order, page_snapshot_id, split_cycle_pages, split_workspace_snapshot,
-    ticker_page_split_mode,
 )
 from realtime.ticker_projection import TICKER_WORKSPACE_VERSION, project_realtime_ticker_workspace
 from realtime.ticker_repository import (
     RealtimeTickerWorkspaceRepository, TickerCycle, TickerPublicationUnavailable, persist_realtime_ticker_cycle_cursor,
 )
 from realtime.worker_database import RealtimeProcessDatabase
-from tests.realtime import r203_off_parity
 from tests.realtime.portal_v2_support import release_rows
 from tests.realtime.test_portal_projection_repository import _recording_cursor
 from tests.realtime.test_ticker_quotes_snapshot_dec1 import QuotesStore, _cycle, _quotes, _summary
@@ -52,14 +51,12 @@ from tests.realtime.test_ticker_vertical_slice import (
     COHORT_ID, OBSERVED_AT, ticker_fixture, ticker_projection, ticker_snapshots,
 )
 
-SWITCH = TICKER_PAGE_SPLIT_SWITCH
+SWITCH = "REALTIME_V2_TICKER_PAGE_SPLIT"  # removed in r205: no longer read
 BACKEND = Path(__file__).resolve().parents[2]
 MEMBERS = tuple(sorted(snapshot.snapshot_key for snapshot in ticker_snapshots()))
-# r204 (Dec 2): the OFF reference is now r204-base (= live r203a). The r203a line changed ticker_projection.py, whose source
-# hash is part of every page manifest, so the r202 golden no longer applies; r204_off_parity_base.json was produced with this
-# harness from the r204-base worktree (r203 + the repaired vertical-slice test + the r203a line), and r204-merged with every
-# r204 switch unset produced the identical file.
-GOLDEN = Path(__file__).with_name("r204_off_parity_base.json")
+# r205 (Dec 3): the reference is the base tree (main 9cdeaa4e = live r204 code) run with the live Dec 2 switch values;
+# r205_on_parity_base.json was produced with `r205_on_parity.py` from the base-9cdeaa4e worktree.
+GOLDEN = Path(__file__).with_name("r205_on_parity_base.json")
 CLOCK = dict(available_by=OBSERVED_AT, cohort_id=COHORT_ID)
 
 
@@ -76,77 +73,55 @@ def _parts():
 
 
 def _refuse(*_args, **_kwargs):
-    raise AssertionError("the page split must not run with the switch OFF")
+    raise AssertionError("the page split must not run here")
 
 
-# ---- 1. OFF is r202, byte for byte ---------------------------------------------------------------------------------
+# ---- 1. ON parity with the base tree at the live switch values ------------------------------------------------------
 
-@pytest.mark.parametrize("raw", [None, "OFF", " off ", ""], ids=["unset", "OFF", "off-spaced", "blank"])
-def test_off_writers_and_readers_are_byte_identical_to_r202(monkeypatch, raw):
-    """The OFF-parity scenario on this tree equals the golden recorded on the r202 tree (r202-merged worktree, same
-    file): for both switch profiles, every writer's statements, parameters and return values, the release manifests,
-    the compute / rehydration transactions and every reader's answers and statements. The split module's writer
-    functions refuse to run, so OFF cannot reach them."""
-    golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
-    profiles = {name: (dict(profile) if raw is None else dict(profile, **{SWITCH: raw}))
-                for name, profile in r203_off_parity.PROFILES.items()}
-    monkeypatch.setattr(r203_off_parity, "PROFILES", profiles)
-    for name in ("split_cycle_pages", "split_workspace_snapshot", "persist_slow_parts", "stored_snapshot_ids_cursor"):
-        monkeypatch.setattr(split_module, name, _refuse)
-    result = r203_off_parity.run()
-    assert set(result) == set(golden)
-    for profile in golden:
-        assert len(result[profile]) == len(golden[profile]) > 300
-        differing = sorted(key for key in golden[profile] if result[profile].get(key) != golden[profile][key])
+def test_writers_and_readers_are_byte_identical_to_the_base_tree_with_the_live_switches():
+    """r205 (Dec 3): with the removed keys unset ("unset") and with them still set at their live values ("live"), every
+    writer's statements, parameters and return values, the release manifests, the compute / rehydration transactions
+    and every reader's answers and statements of the parity scenario (`r205_on_parity.py`) equal the golden recorded on
+    the base tree (main 9cdeaa4e, the live r204 code) run with the live Dec 2 values (page split ON, A ON, the API read
+    switches ON, ...). The harness neutralises the source hash of ticker_projection.py (part of every page manifest),
+    which r205 changes."""
+    from tests.realtime import r205_on_parity
+
+    golden = json.loads(GOLDEN.read_text(encoding="utf-8"))["live"]
+    result = r205_on_parity.run()
+    assert set(result) == {"unset", "live"}
+    assert len(golden) > 300
+    for profile in ("unset", "live"):
+        assert set(result[profile]) == set(golden), profile
+        differing = sorted(key for key in golden if result[profile][key] != golden[key])
         assert differing == [], (profile, differing[:20])
+    assert result["unset"] == golden and result["live"] == golden
 
 
 def test_the_golden_covers_every_writer_and_reader():
-    golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
-    for profile in ("unset", "live"):
-        keys = set(golden[profile])
-        for name in ("persist.calls", "persist.release", "persist_close.calls", "persist_close.close_release",
-                     "compute.log", "compute.result", "rehydrate.log", "workspace_publication.current",
-                     "materialization_status"):
-            assert any(key.endswith(name) for key in keys), name
-        assert sum(key.endswith(".pinned") for key in keys) == len(MEMBERS) * 12
-        assert any(key.startswith("read.batch.") for key in keys) and any(key.startswith("read.compact.") for key in keys)
+    keys = set(json.loads(GOLDEN.read_text(encoding="utf-8"))["live"])
+    for name in ("persist.calls", "persist.release", "persist_close.calls", "persist_close.close_release",
+                 "compute.log", "compute.result", "rehydrate.log", "workspace_publication.current",
+                 "materialization_status"):
+        assert any(key.endswith(name) for key in keys), name
+    assert sum(key.endswith(".pinned") for key in keys) == len(MEMBERS) * 12
+    assert any(key.startswith("read.batch.") for key in keys) and any(key.startswith("read.compact.") for key in keys)
 
 
-def test_off_release_entries_have_no_representation_key(monkeypatch):
-    cycle, store = _cycle(), QuotesStore()
-    published, _ = persist_realtime_ticker_cycle_cursor(store, cycle)
-    receipt = PortalReleaseReceipt(UUID(int=5), COHORT_ID, cycle.inputs.provider_tier, cycle.inputs.cutoff, "9" * 64)
-    cursor, calls = _recording_cursor(published)
-    release = publish_portal_release_cursor(cursor, receipt, published)
-    assert all("representation" not in entry for entry in release.manifest["snapshots"])
-    catalog = [parameters for statement, parameters in calls if "FROM rt.snapshot_catalog" in statement]
-    assert catalog == [([str(row.snapshot_id) for row in published],)]
+# ---- 2. the removed key --------------------------------------------------------------------------------------------
 
-
-# ---- 2. the switch -------------------------------------------------------------------------------------------------
-
-@pytest.mark.parametrize("raw,mode", [(None, "OFF"), ("", "OFF"), ("  ", "OFF"), ("off", "OFF"), ("OFF", "OFF"),
-                                      ("dual", "DUAL"), (" DUAL ", "DUAL"), ("ON", "ON"), ("on", "ON")])
-def test_switch_values(raw, mode):
-    assert ticker_page_split_mode({} if raw is None else {SWITCH: raw}) == mode
-
-
-@pytest.mark.parametrize("raw", ["RECORD", "yes", "1", "TRUE", "ON,DUAL"])
-def test_an_invalid_switch_refuses_before_any_write_and_at_api_start(monkeypatch, raw):
-    with pytest.raises(ValueError, match=SWITCH):
-        ticker_page_split_mode({SWITCH: raw})
+@pytest.mark.parametrize("raw", ["OFF", "DUAL", "ON", "RECORD", "garbage"])
+def test_a_value_of_the_removed_key_still_set_is_ignored(monkeypatch, raw):
+    """r205: REALTIME_V2_TICKER_PAGE_SPLIT is no longer read: whatever is left in an environment, the writer publishes
+    the pages by their parts, the compute stage splits and the API starts."""
     monkeypatch.setenv(SWITCH, raw)
-    store = QuotesStore()
-    with pytest.raises(ValueError, match=SWITCH):
-        persist_realtime_ticker_cycle_cursor(store, _cycle())
-    assert store.snapshots == {}
-    log, database = _database(RealtimeDatabaseRole.COMPUTE)
-    with pytest.raises(ValueError, match=SWITCH):
-        ticker_repository.compute_realtime_ticker_cycle(database, cohort_id=COHORT_ID)
-    assert log == []  # nothing loaded, nothing written
-    with pytest.raises(ValueError, match=SWITCH):
-        RealtimeTickerWorkspaceRepository(QuotesStore().cursor)
+    store = SplitStore()
+    published, _ = persist_realtime_ticker_cycle_cursor(store, _cycle())
+    types = _types(store)
+    assert TICKER_WORKSPACE_VERSION not in types and types[TICKER_PAGE_FAST_VERSION] == len(MEMBERS)
+    assert sum(isinstance(row, RealtimeSplitPagePublication) for row in published) == len(MEMBERS)
+    assert not hasattr(split_module, "ticker_page_split_mode") and not hasattr(ticker_repository, "_page_split_mode")
+    RealtimeTickerWorkspaceRepository(QuotesStore().cursor)
 
 
 # ---- 3. split and compose ------------------------------------------------------------------------------------------
@@ -255,23 +230,7 @@ def _release(cycle, published, stored_rows, previous=None):
     return publish_portal_release_cursor(cursor, _receipt(cycle), published), calls
 
 
-def test_dual_writes_the_full_pages_and_every_part_and_publishes_todays_release(monkeypatch):
-    off_cycle, off_store = _cycle(), QuotesStore()
-    off_published, off_kept = persist_realtime_ticker_cycle_cursor(off_store, off_cycle)
-    monkeypatch.setenv(SWITCH, "DUAL")
-    cycle, store = _cycle(), SplitStore()
-    published, kept = persist_realtime_ticker_cycle_cursor(store, cycle)
-    assert published == off_published and kept == off_kept
-    types = _types(store)
-    assert types[TICKER_WORKSPACE_VERSION] == types[TICKER_PAGE_FAST_VERSION] == len(MEMBERS)
-    assert types[TICKER_PAGE_SLOW_VERSION] == len(MEMBERS)  # no compute stage ran: the publication wrote them
-    release, _ = _release(cycle, published, published)
-    off_release, _ = _release(off_cycle, off_published, off_published)
-    assert release.manifest == off_release.manifest
-
-
-def test_on_names_each_page_by_its_parts_and_writes_no_full_page(monkeypatch):
-    monkeypatch.setenv(SWITCH, "ON")
+def test_each_page_is_named_by_its_parts_and_no_full_page_is_written():
     cycle, store = _cycle(), SplitStore()
     cycle = replace(cycle, page_parts=_parts())
     published, kept = persist_realtime_ticker_cycle_cursor(store, cycle)
@@ -281,9 +240,12 @@ def test_on_names_each_page_by_its_parts_and_writes_no_full_page(monkeypatch):
     assert types[TICKER_PAGE_FAST_VERSION] == types[TICKER_PAGE_SLOW_VERSION] == len(MEMBERS)
     pages = [row for row in published if isinstance(row, RealtimeSplitPagePublication)]
     assert [row.snapshot_id for row in pages] == [snapshot.snapshot_id for snapshot in cycle.projection.snapshots]
-    assert published[len(pages):] == (cycle.summary, cycle.pattern_publication)
+    # r205: TICKER_QUOTES_V1 (permanent since r205 as well) closes the intraday release
+    assert published[len(pages):-1] == (cycle.summary, cycle.pattern_publication)
+    quotes = published[-1]
+    assert quotes.snapshot_type == "TICKER_QUOTES_V1"
     stored = [part.fast for part in cycle.page_parts.parts] + [part.slow for part in cycle.page_parts.parts] + [
-        cycle.summary, cycle.pattern_publication]
+        cycle.summary, cycle.pattern_publication, quotes]
     release, calls = _release(cycle, published, stored)
     entries = {(entry["snapshot_type"], entry["snapshot_key"]): entry for entry in release.manifest["snapshots"]}
     for snapshot in cycle.projection.snapshots:
@@ -299,8 +261,7 @@ def test_on_names_each_page_by_its_parts_and_writes_no_full_page(monkeypatch):
     assert str(cycle.projection.snapshots[0].snapshot_id) not in looked_up
 
 
-def test_on_writes_only_the_slow_parts_the_catalog_lacks_and_a_failed_split_publishes_in_full(monkeypatch):
-    monkeypatch.setenv(SWITCH, "ON")
+def test_only_the_slow_parts_the_catalog_lacks_are_written_and_a_failed_split_publishes_in_full():
     parts = _parts()
     store = SplitStore()
     for part in parts.parts[:4]:
@@ -310,19 +271,17 @@ def test_on_writes_only_the_slow_parts_the_catalog_lacks_and_a_failed_split_publ
     cycle = replace(_cycle(), page_parts=failed)
     published, _ = persist_realtime_ticker_cycle_cursor(store, cycle)
     inserts = [sql for sql in store.statements if sql.startswith("INSERT INTO rt.snapshot_catalog")][before:]
-    # 3 missing slow parts (the first ticker's is not split now, 4 were stored), 8 fast parts, 1 full page, 2 others
-    assert len(inserts) == (len(MEMBERS) - 4) + (len(MEMBERS) - 1) + 1 + 2
+    # 5 missing slow parts (the first ticker's is not split now, 4 were stored), 8 fast parts, 1 full page, 3 others
+    # (summary, Pattern Watch and - r205 - TICKER_QUOTES_V1)
+    assert len(inserts) == (len(MEMBERS) - 4) + (len(MEMBERS) - 1) + 1 + 3
     assert published[0] is cycle.projection.snapshots[0]
     assert all(isinstance(row, RealtimeSplitPagePublication) for row in published[1:len(MEMBERS)])
 
 
-def test_on_at_the_session_close_keeps_only_the_summary_and_pattern_watch(monkeypatch):
-    off_cycle = _cycle()
-    _, off_kept = persist_realtime_ticker_cycle_cursor(QuotesStore(), off_cycle, session_close=True)
-    monkeypatch.setenv(SWITCH, "ON")
+def test_the_session_close_keeps_only_the_summary_and_pattern_watch():
     cycle = _cycle()
     published, kept = persist_realtime_ticker_cycle_cursor(SplitStore(), cycle, session_close=True)
-    assert [row.snapshot_id for row in kept] == [row.snapshot_id for row in off_kept]
+    assert [row.snapshot_type for row in kept] == [cycle.summary.snapshot_type, cycle.pattern_publication.snapshot_type]
     cursor, _ = _recording_cursor(kept, classes={row.snapshot_key: "SESSION_CLOSE" for row in kept})
     close = publish_portal_release_cursor(cursor, _receipt(cycle), kept, release_class=RELEASE_CLASS_SESSION_CLOSE,
                                           session_date=cycle.inputs.session)
@@ -376,7 +335,8 @@ def test_split_entries_are_carried_forward_and_a_mode_switch_replaces_them_by_pa
     split_entries = [entry for entry in release.manifest["snapshots"] if entry.get("representation") == "SPLIT"]
     assert len(split_entries) == len(MEMBERS)
     assert all(entry in later.manifest["snapshots"] for entry in split_entries)
-    # the same window republished with the switch back at DUAL / OFF: the full entries replace them (same page ids)
+    # the same window republished with full pages (an older image, or splits that failed): the full entries replace
+    # them (same page ids)
     full, _ = _release(cycle, cycle.projection.snapshots, cycle.projection.snapshots, previous=previous)
     workspaces = [entry for entry in full.manifest["snapshots"] if entry["snapshot_type"] == TICKER_WORKSPACE_VERSION]
     assert len(workspaces) == len(MEMBERS) and all("representation" not in entry for entry in workspaces)
@@ -442,13 +402,12 @@ def _halves(monkeypatch):
     return inputs
 
 
-@pytest.mark.parametrize("mode", ["DUAL", "ON"])
-def test_the_compute_stage_writes_each_new_slow_part_once_before_publication(monkeypatch, _halves, mode, caplog):
+def test_the_compute_stage_writes_each_new_slow_part_once_before_publication(monkeypatch, _halves, caplog):
     log, database = _database(RealtimeDatabaseRole.COMPUTE)
-    off = ticker_repository.compute_realtime_ticker_cycle(database, cohort_id=_halves.cohort_id, cutoff=_halves.cutoff)
-    assert off.page_parts is None
+    unsplit = ticker_repository.compute_realtime_ticker_cycle(database, split_pages=False, cohort_id=_halves.cohort_id,
+                                                              cutoff=_halves.cutoff)
+    assert unsplit.page_parts is None
     baseline = len([entry for entry in log if entry[0] == "BEGIN" and not entry[1]])  # evidence and screening
-    monkeypatch.setenv(SWITCH, mode)
     monkeypatch.setattr(split_module, "SLOW_PART_WRITE_CHUNK", 4)
     stored = set()
     log, database = _database(RealtimeDatabaseRole.COMPUTE, stored)
@@ -461,7 +420,7 @@ def test_the_compute_stage_writes_each_new_slow_part_once_before_publication(mon
     writes = [entry for entry in log if entry[0] == "BEGIN" and not entry[1]]
     assert len(writes) == baseline + 3  # then 9 slow parts in chunks of 4
     line = next(record.getMessage() for record in caplog.records if "stage=compute" in record.getMessage())
-    assert f"mode={mode}" in line and f"split={len(MEMBERS)} failed=0" in line and f"slow_new={len(MEMBERS)}" in line
+    assert "mode=ON" in line and f"split={len(MEMBERS)} failed=0" in line and f"slow_new={len(MEMBERS)}" in line
     # the next window of the cohort: known slow parts are neither looked up nor written again
     log.clear()
     again = ticker_repository.compute_realtime_ticker_cycle(database, cohort_id=_halves.cohort_id, cutoff=_halves.cutoff)
@@ -477,7 +436,6 @@ def test_the_compute_stage_writes_each_new_slow_part_once_before_publication(mon
 
 
 def test_a_caller_that_never_publishes_splits_nothing(monkeypatch, _halves):
-    monkeypatch.setenv(SWITCH, "ON")
     monkeypatch.setattr(split_module, "split_cycle_pages", _refuse)
     log, database = _database(RealtimeDatabaseRole.COMPUTE)
     cycle = ticker_repository.compute_realtime_ticker_cycle(database, split_pages=False, cohort_id=_halves.cohort_id)
@@ -489,7 +447,6 @@ def test_a_caller_that_never_publishes_splits_nothing(monkeypatch, _halves):
 def test_rehydration_splits_the_same_way_and_writes_nothing(monkeypatch, _halves):
     from realtime.lineage_head import inputs_sha256, reference_set
 
-    monkeypatch.setenv(SWITCH, "ON")
     log, database = _database(RealtimeDatabaseRole.PUBLICATION)
     cycle = ticker_repository.rehydrate_realtime_ticker_cycle(
         database, input_sha256=inputs_sha256(_halves), universe_sha256=reference_set(_halves.members)["sha256"],
@@ -503,13 +460,12 @@ def test_rehydration_splits_the_same_way_and_writes_nothing(monkeypatch, _halves
     assert _types(store)[TICKER_PAGE_SLOW_VERSION] == len(MEMBERS)
 
 
-def test_the_first_window_warm_up_never_splits_or_writes_with_the_switch_on(monkeypatch):
+def test_the_first_window_warm_up_never_splits_or_writes(monkeypatch):
     """r202's activation warm-up (equity_first_window_warmup) is read-only: it projects through
     `project_realtime_ticker_workspace`, never through the compute or publication halves, so slow parts are written only
     by the window's own compute stage (or its publication)."""
     from tests.realtime import test_equity_first_window_warmup_dec1 as warm_tests
 
-    monkeypatch.setenv(SWITCH, "ON")
     for name in ("split_cycle_pages", "split_workspace_snapshot", "persist_slow_parts", "stored_snapshot_ids_cursor"):
         monkeypatch.setattr(split_module, name, _refuse)
     monkeypatch.setattr(ticker_repository, "persist_portal_snapshot_cursor", _refuse)
@@ -720,7 +676,9 @@ def _answers(store):
     return out, reader
 
 
-def test_an_off_api_reads_a_release_an_on_writer_made_byte_for_byte():
+def test_a_release_of_full_pages_and_one_of_split_pages_read_byte_for_byte():
+    """The API reads releases written before the split (Dec 1 and older: full pages, full entries) and SPLIT releases
+    alike."""
     full, _ = _answers(_full_store())
     split, reader = _answers(_split_store())
     assert sum(value.startswith('["OK"') for value in full.values()) > len(full) * 0.9
@@ -764,19 +722,11 @@ def test_the_summary_and_market_board_reads_resolve_split_members(monkeypatch):
                            for snapshot in ticker_snapshots())]
 
 
-def test_dual_api_compares_each_full_page_with_its_composed_page(monkeypatch, caplog):
-    monkeypatch.setenv(SWITCH, "DUAL")
+def test_full_entries_are_served_composed_where_the_parts_exist(monkeypatch, caplog):
+    """A release that names its pages in full with every part stored (a DUAL writer: Dec 1) is answered from the
+    parts; a release of full pages without parts (Nov 30 and older) from the full pages, silently. Never a shadow
+    line (DUAL is gone)."""
     expected, _ = _answers(_full_store())
-    with caplog.at_level(logging.WARNING, logger="realtime.ticker_repository"):
-        dual, _ = _answers(_full_store(parts=True))
-    assert dual == expected
-    lines = [record.getMessage() for record in caplog.records if "ticker_page_split_shadow" in record.getMessage()]
-    assert len(lines) >= len(MEMBERS) and all("equal=true" in line for line in lines)
-
-
-def test_on_api_serves_composed_pages_where_the_parts_exist(monkeypatch, caplog):
-    expected, _ = _answers(_full_store())
-    monkeypatch.setenv(SWITCH, "ON")
     store = _full_store(parts=True)
     full_reads = []
     original = RealtimeTickerWorkspaceRepository._full_page_row
@@ -790,12 +740,12 @@ def test_on_api_serves_composed_pages_where_the_parts_exist(monkeypatch, caplog)
     with caplog.at_level(logging.WARNING, logger="realtime.ticker_repository"):
         without, _ = _answers(store)
     assert without == expected and len(full_reads) >= len(MEMBERS)
-    assert not any("FULL_FALLBACK" in record.getMessage() for record in caplog.records)
+    assert not any("FULL_FALLBACK" in record.getMessage() or "ticker_page_split_shadow" in record.getMessage()
+                   for record in caplog.records)
 
 
-def test_on_api_falls_back_to_the_full_page_on_a_mismatching_part(monkeypatch, caplog):
+def test_a_full_entry_falls_back_to_the_full_page_on_a_mismatching_part(monkeypatch, caplog):
     expected, _ = _answers(_full_store())
-    monkeypatch.setenv(SWITCH, "ON")
     store = _full_store(parts=True)
     slow = next(row for row in store.snapshots.values() if row["snapshot_type"] == TICKER_PAGE_SLOW_VERSION)
     slow["payload"] = dict(slow["payload"], pattern_policy="tampered")

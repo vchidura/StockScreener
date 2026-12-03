@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Plan or persist one bounded V2 Treasury curve refresh."""
+"""Plan or persist one bounded V2 Treasury curve refresh.
+
+r206 (Dec 3 2026): --feed picks the Treasury document(s): atom (default, the documented Atom feed, as before),
+yield-xml (the weekly rolling https://home.treasury.gov/sites/default/files/interest-rates/yield.xml, the working
+source since the Atom feed answers HTTP 404 + HTML) or auto (Atom feed, then yield.xml - the refresh owner's order).
+--maximum-provider-requests must equal the number of feeds (1, 1, 2). From yield.xml every valid date of the week up
+to the required one is stored (dates already stored and verified are left out). Without --execute nothing is fetched
+or written (PLAN report only); --verify reads stored rows only."""
 from __future__ import annotations
 
 import argparse
@@ -30,11 +37,16 @@ from realtime.migrations import (  # noqa: E402
 from realtime.reference_repository import (  # noqa: E402
     persist_reference_facts_cursor,
 )
+from realtime.reference_transports import (  # noqa: E402
+    TREASURY_FEED_ATOM,
+    TREASURY_FEED_YIELD_XML,
+)
 from realtime.treasury_refresh import (  # noqa: E402
     BoundedTreasuryHttp,
     TREASURY_RESPONSE_BYTE_LIMIT,
     TreasuryAuthorizationFence,
     collect_treasury_facts,
+    drop_stored_backfill_facts,
     required_treasury_rate_date,
     verify_treasury_curve_cursor,
 )
@@ -42,6 +54,11 @@ from scripts.realtime_script_support import write_report  # noqa: E402
 
 
 UTC = timezone.utc
+FEED_CHOICES = {
+    "atom": (TREASURY_FEED_ATOM,),
+    "yield-xml": (TREASURY_FEED_YIELD_XML,),
+    "auto": (TREASURY_FEED_ATOM, TREASURY_FEED_YIELD_XML),
+}
 
 
 def parse_args(argv=None):
@@ -55,6 +72,8 @@ def parse_args(argv=None):
     parser.add_argument("--response-byte-limit", type=int)
     parser.add_argument("--authorization-reference")
     parser.add_argument("--report-path", type=Path)
+    parser.add_argument("--feed", choices=sorted(FEED_CHOICES), default="atom",
+                        help="Treasury document(s) to read; atom = as before r206")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true")
     mode.add_argument("--verify", action="store_true",
@@ -75,7 +94,7 @@ def parse_args(argv=None):
         args.authorized_until is None
         or args.authorized_until.tzinfo is None
         or args.authorized_until.utcoffset() is None
-        or args.maximum_provider_requests != 1
+        or args.maximum_provider_requests != len(FEED_CHOICES[args.feed])
         or args.response_byte_limit != TREASURY_RESPONSE_BYTE_LIMIT
         or not (args.authorization_reference or "").strip()
         or args.report_path is None
@@ -142,6 +161,7 @@ def main(argv=None) -> int:
         "session_date": args.session_date.isoformat(),
         "required_rate_date": args.required_rate_date.isoformat(),
         "source": "us_treasury_par_yield_v1",
+        "feeds": list(FEED_CHOICES[args.feed]),
         "maximum_provider_requests": args.maximum_provider_requests,
         "response_byte_limit": args.response_byte_limit,
         "authorization_reference": args.authorization_reference,
@@ -159,14 +179,23 @@ def main(argv=None) -> int:
         return 0
     provider, pool = _provider()
     try:
-        http = BoundedTreasuryHttp(authorized_until=args.authorized_until)
+        http = BoundedTreasuryHttp(
+            authorized_until=args.authorized_until,
+            maximum_requests=args.maximum_provider_requests,
+        )
+        feed_report = {}
         facts = collect_treasury_facts(
             required_rate_date=args.required_rate_date, http=http,
             checked_at=lambda: datetime.now(UTC),
+            feeds=FEED_CHOICES[args.feed], report=feed_report,
         )
         with provider.transaction(
             APP_ROLE, fence=TreasuryAuthorizationFence(args.authorized_until),
         ) as unit:
+            facts, already_stored = drop_stored_backfill_facts(
+                unit.cursor, facts, required_rate_date=args.required_rate_date,
+                checked_at=datetime.now(UTC),
+            )
             persist_reference_facts_cursor(unit.cursor, facts)
             verification = verify_treasury_curve_cursor(
                 unit.cursor, session_date=args.session_date, checked_at=datetime.now(UTC),
@@ -179,6 +208,14 @@ def main(argv=None) -> int:
         **plan,
         "status": "COMPLETE",
         "rate_date": args.required_rate_date.isoformat(),
+        "feed": feed_report.get("feed"),
+        "feed_failures": feed_report.get("feed_failures", []),
+        "stored_rate_dates": sorted({
+            dict(fact.values)["rate_date"].isoformat() for fact in facts
+        }),
+        "already_stored_rate_dates": already_stored,
+        "skipped_rate_dates": feed_report.get("skipped_rate_dates", {}),
+        "source_observed_at_basis": feed_report.get("source_observed_at_basis"),
         "provider_requests": http.requests,
         "provider_response_bytes": http.response_bytes,
         "database_writes": len(facts),

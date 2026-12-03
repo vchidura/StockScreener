@@ -459,9 +459,10 @@ def _calendar_facts(
 def _etf_earnings_coverage_fact(
     ticker: str,
     request: ReferenceSeedRequest,
+    lookahead_days: int = 45,
 ) -> ReferenceFact:
     window_start = (request.created_at - timedelta(days=1)).date()
-    window_end = (request.created_at + timedelta(days=45)).date()
+    window_end = (request.created_at + timedelta(days=lookahead_days)).date()
     evidence = {
         "ticker": ticker,
         "verdict": "NOT_APPLICABLE",
@@ -757,18 +758,24 @@ class FinnhubReferenceAdapter:
         etf_tickers: frozenset[str],
         metrics=None,
         per_symbol: bool = False,
+        lookahead_days: int = 45,
     ) -> None:
+        if lookahead_days < 1:
+            raise ValueError("the earnings look-ahead must be at least one day")
         self.fetch = fetch
         self.etf_tickers = etf_tickers
         self.metrics = metrics
         self.per_symbol = per_symbol
+        # r206 maint (row 9): 45 = the window since G92 (47 days with the day before); REALTIME_V2_EARNINGS_CALENDAR_V2
+        # =ON passes 98 (100 days: 4 x 30-day requests per company).
+        self.lookahead_days = lookahead_days
 
     def collect(self, request: ReferenceSeedRequest) -> ReferenceSourceGeneration:
         _begin_metric_generation(self.metrics)
         metric_start = _metric_snapshot(self.metrics)
         companies = tuple(ticker for ticker in request.universe.equity_tickers if ticker not in self.etf_tickers)
         start = request.session_date - timedelta(days=1)
-        end = request.session_date + timedelta(days=45)
+        end = request.session_date + timedelta(days=self.lookahead_days)
         unanswered: dict[str, str] = {}
         if self.per_symbol:
             # G92 (Nov 10): one request per company. A company Finnhub does not answer gets no coverage at all, so it
@@ -785,7 +792,7 @@ class FinnhubReferenceAdapter:
         document = build_public_calendar_document(
             company_tickers=tuple(ticker for ticker in companies if ticker not in unanswered),
             window_start=request.created_at - timedelta(days=1),
-            window_end=request.created_at + timedelta(days=45),
+            window_end=request.created_at + timedelta(days=self.lookahead_days),
             observed_at=request.created_at,
             earnings_rows=rows,
             fomc=None,
@@ -808,7 +815,7 @@ class FinnhubReferenceAdapter:
                     status=SeedMemberStatus.NOT_APPLICABLE,
                     reasons=("VERIFIED_ETF",),
                 ))
-                facts.append(_etf_earnings_coverage_fact(ticker, request))
+                facts.append(_etf_earnings_coverage_fact(ticker, request, self.lookahead_days))
             else:
                 coverage = tuple(row for row in document["coverage"] if row["affected_underlying"] == ticker)
                 status = SeedMemberStatus.READY if coverage else SeedMemberStatus.UNAVAILABLE

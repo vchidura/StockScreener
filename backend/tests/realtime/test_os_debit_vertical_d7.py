@@ -75,7 +75,9 @@ def test_switch_values_and_loud_failure():
     assert os_debit_vertical_mode({}) is OSDebitVerticalMode.OFF
     assert os_debit_vertical_mode({OS_DEBIT_VERTICAL_SETTING: " "}) is OSDebitVerticalMode.OFF
     assert os_debit_vertical_mode({OS_DEBIT_VERTICAL_SETTING: "record"}) is OSDebitVerticalMode.RECORD
-    for bad in ("ON", "YES", "1"):
+    # r206: ON is a value now; the window service's start check refuses it (test_os_debit_vertical_dec4.py).
+    assert os_debit_vertical_mode({OS_DEBIT_VERTICAL_SETTING: "on"}) is OSDebitVerticalMode.ON
+    for bad in ("YES", "1"):
         with pytest.raises(ValueError, match=OS_DEBIT_VERTICAL_SETTING):
             os_debit_vertical_mode({OS_DEBIT_VERTICAL_SETTING: bad})
 

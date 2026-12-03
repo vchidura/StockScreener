@@ -67,6 +67,9 @@ def test_lineage_head_ignores_row_order_and_detects_any_revision_change():
 def test_require_bounded_manifest_rejects_an_oversized_manifest():
     assert require_bounded_manifest({"small": "x"}, name="test") == {"small": "x"}
     with pytest.raises(ValueError, match="lineage-head manifest must stay within"):
+        require_bounded_manifest({"rows": ["x" * 100] * 200}, name="test", limit=BOUNDED_MANIFEST_BYTES, hot=False)
+    # r205: a hot manifest is always measured as stored (r204 A permanent).
+    with pytest.raises(ValueError, match="as stored; a hot snapshot manifest must stay within"):
         require_bounded_manifest({"rows": ["x" * 100] * 200}, name="test", limit=BOUNDED_MANIFEST_BYTES)
 
 

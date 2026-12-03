@@ -1,0 +1,20 @@
+{
+  "version": "f0dte-relative-activity-v1",
+  "description": "G106 D5 F0DTE, r206 row 7, Dec 4 2026: the F0DTE activity test side by side with the rule O3 takes in r206 row 8 (the REST broad-scan route's RELATIVE_ACTIVITY test), RECORD only. No selection changes: one F0DTE_ACTIVITY_RECORD line per window in the entry time.",
+  "applied": false,
+  "execution_permission": false,
+  "today_rule": "F0DTE f0dte_intraday_v1: the 5-minute window's volume >= max(3x the contract's own average 5-minute volume since the open, 500 index ETF / 200 stock); premium, aggressor, quote, delta, time and caps as the lane",
+  "relative_rule": "the contract's trailing ~15-minute volume (rolling checkpoints through options_broad_selector.trailing_activity) >= the P99 15-minute volume of its baseline bucket (options_broad_selector.Baseline.bucket: same underlying, call / put, 30-minute New York slot, DTE group 0, ETF_0DTE / STOCK_0DTE profile, no delta passed: MONEYNESS then POOLED), relative_test volume branch. Would-select under the relative rule = every other F0DTE check unchanged with the volume test (and its day-volume input) replaced; would-alert = the lane's caps on those, with today's prior alerts",
+  "baseline": {
+    "file": "rb_relative_baseline_legacy_v1.json",
+    "sha256": "1f1e3cdadb8b410c1a022e645409a67b9f02b03e49da4f0ea54411d7cb0d6e9d",
+    "minimum_sessions": 10
+  },
+  "test": "P99",
+  "basis": "VOLUME_ONLY",
+  "delta": "NOT_PASSED",
+  "checkpoint_lookback_seconds": 1080,
+  "read_timeout_ms": 2000,
+  "listed": 24,
+  "on": "refused at start: a selection change is a new F0DTE policy version"
+}

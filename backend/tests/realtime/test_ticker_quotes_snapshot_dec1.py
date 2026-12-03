@@ -1,8 +1,10 @@
 """r202 (Dec 1 2026): TICKER_QUOTES_V1, the compact read snapshot of the batch quote / 5m chart reads.
 
-Writer: REALTIME_V2_TICKER_QUOTES_SNAPSHOT (persist_realtime_ticker_cycle_cursor adds it to the window's release).
-Reader: REALTIME_V2_API_BATCH_READ_MODEL (ticker_batch_reads.read_members_compact, dispatched by `ticker_batch`).
-The reader's answers must equal today's reads for every member; anything it cannot serve falls back to them."""
+Writer: persist_realtime_ticker_cycle_cursor adds it to the window's release.
+Reader: ticker_batch_reads.read_members_compact, dispatched by `ticker_batch`.
+The reader's answers must equal the per-member / set-based reads for every member; anything it cannot serve falls back
+to them. Both are permanent since r205 (Dec 3; REALTIME_V2_TICKER_QUOTES_SNAPSHOT and REALTIME_V2_API_BATCH_READ_MODEL
+are no longer read, a value still set is ignored): the switch-parsing, OFF and RECORD tests are gone."""
 import json
 import logging
 from copy import deepcopy
@@ -20,8 +22,8 @@ from realtime.portal_api import RealtimePortalRepositories, create_realtime_port
 from realtime.portal_projection import build_portal_snapshot
 from realtime.portal_projection_repository import PortalReleaseReceipt, publish_portal_release_cursor
 from realtime.ticker_projection import (
-    TICKER_QUOTES_SNAPSHOT_SWITCH, TICKER_QUOTES_VERSION, TICKER_WORKSPACE_VERSION,
-    produce_realtime_ticker_quotes_snapshot, produce_realtime_ticker_workspace_summary, ticker_quotes_snapshot_enabled,
+    TICKER_QUOTES_VERSION, TICKER_WORKSPACE_VERSION, produce_realtime_ticker_quotes_snapshot,
+    produce_realtime_ticker_workspace_summary,
 )
 from realtime.ticker_repository import RealtimeTickerWorkspaceRepository, TickerCycle, persist_realtime_ticker_cycle_cursor
 from tests.realtime.test_api_batch_set_reads_nov28 import SetStore
@@ -30,8 +32,10 @@ from tests.realtime.test_ticker_vertical_slice import (
     COHORT_ID, OBSERVED_AT, ticker_fixture, ticker_projection, ticker_snapshots,
 )
 
-MODEL = batch_reads.BATCH_READ_MODEL_SWITCH
-SET_READS = batch_reads.BATCH_SET_READS_SWITCH
+# r205: retired keys (no longer read; a value still set is ignored)
+TICKER_QUOTES_SNAPSHOT_SWITCH = "REALTIME_V2_TICKER_QUOTES_SNAPSHOT"
+MODEL = "REALTIME_V2_API_BATCH_READ_MODEL"
+SET_READS = "REALTIME_V2_API_BATCH_SET_READS"
 MEMBERS = tuple(sorted(snapshot.snapshot_key for snapshot in ticker_snapshots()))
 SETS = (MEMBERS, MEMBERS[:2], ("ZZZZ", MEMBERS[0]), ("bad symbol!", MEMBERS[-1]), (), (MEMBERS[0].lower(),),
         (MEMBERS[1], MEMBERS[1]))
@@ -158,14 +162,6 @@ def test_a_member_without_chart_references_or_a_verified_lineage_head_has_no_5m_
         assert member["chart_5m"] is None and member["payload"]["quote"] == base.payload["quote"]
 
 
-def test_the_writer_switch_reads_off_and_on_and_refuses_anything_else():
-    assert ticker_quotes_snapshot_enabled({}) is False
-    assert ticker_quotes_snapshot_enabled({TICKER_QUOTES_SNAPSHOT_SWITCH: " on "}) is True
-    assert ticker_quotes_snapshot_enabled({TICKER_QUOTES_SNAPSHOT_SWITCH: "OFF"}) is False
-    with pytest.raises(ValueError):
-        ticker_quotes_snapshot_enabled({TICKER_QUOTES_SNAPSHOT_SWITCH: "RECORD"})
-
-
 def _cycle():
     snapshots = ticker_snapshots()
     pattern = build_portal_snapshot(
@@ -179,31 +175,56 @@ def _types(store):
     return sorted({row["snapshot_type"] for row in store.snapshots.values()})
 
 
-def test_writer_off_publishes_exactly_as_before(monkeypatch):
+class SplitQuotesStore(QuotesStore):
+    """r205: the writer always splits the pages (permanent page split), so the publication asks the catalog which
+    slow parts it holds already; QuotesStore itself is left as the r203 parity harness uses it."""
+
+    def execute(self, sql, params=()):
+        if sql.startswith("SELECT snapshot_id FROM rt.snapshot_catalog WHERE snapshot_id=ANY"):
+            self.statements.append(sql)
+            self.result = [dict(snapshot_id=value) for value in params[0] if value in self.snapshots]
+            return
+        super().execute(sql, params)
+
+
+def _pages_as_published(cycle, pages):
+    """The workspace pages of `cycle` as the release names them: each by its parts, under its page id."""
+    from realtime.ticker_page_split import REPRESENTATION_SPLIT
+
+    snapshots = cycle.projection.snapshots
+    assert [page.snapshot_id for page in pages] == [snapshot.snapshot_id for snapshot in snapshots]
+    assert all(getattr(page, "representation", None) == REPRESENTATION_SPLIT for page in pages)
+    return True
+
+
+@pytest.mark.parametrize("retired", ["OFF", "yes"])
+def test_the_retired_writer_key_is_ignored(monkeypatch, retired):
     monkeypatch.delenv(TICKER_QUOTES_SNAPSHOT_SWITCH, raising=False)
-    cycle, store = _cycle(), QuotesStore()
-    published, kept = persist_realtime_ticker_cycle_cursor(store, cycle)
-    assert published == (*cycle.projection.snapshots, cycle.summary, cycle.pattern_publication) and kept == ()
-    assert TICKER_QUOTES_VERSION not in _types(store)
-    monkeypatch.setenv(TICKER_QUOTES_SNAPSHOT_SWITCH, "OFF")
-    statements = len(store.statements)
-    assert persist_realtime_ticker_cycle_cursor(QuotesStore(), cycle)[0] == published
-    assert len(store.statements) == statements
+    cycle = _cycle()
+    unset = persist_realtime_ticker_cycle_cursor(SplitQuotesStore(), cycle)
+    monkeypatch.setenv(TICKER_QUOTES_SNAPSHOT_SWITCH, retired)
+    store = SplitQuotesStore()
+    assert persist_realtime_ticker_cycle_cursor(store, cycle) == unset
+    assert unset[0][-1].snapshot_type == TICKER_QUOTES_VERSION and TICKER_QUOTES_VERSION in _types(store)
 
 
-def test_writer_on_persists_one_hot_row_and_names_it_in_the_release(monkeypatch):
-    monkeypatch.setenv(TICKER_QUOTES_SNAPSHOT_SWITCH, "ON")
-    cycle, store = _cycle(), QuotesStore()
+def test_writer_persists_one_hot_row_and_names_it_in_the_release(monkeypatch):
+    monkeypatch.delenv(TICKER_QUOTES_SNAPSHOT_SWITCH, raising=False)
+    cycle, store = _cycle(), SplitQuotesStore()
     published, kept = persist_realtime_ticker_cycle_cursor(store, cycle)
     quotes = published[-1]
-    assert published[:-1] == (*cycle.projection.snapshots, cycle.summary, cycle.pattern_publication) and kept == ()
+    pages = len(cycle.projection.snapshots)
+    assert _pages_as_published(cycle, published[:pages])
+    assert published[pages:-1] == (cycle.summary, cycle.pattern_publication) and kept == ()
     assert quotes == produce_realtime_ticker_quotes_snapshot(cycle.inputs, cycle.projection.snapshots, cycle.summary)
     row = store.snapshots[str(quotes.snapshot_id)]
     assert row["snapshot_class"] == "EPHEMERAL_PORTAL" and row["payload"] == json.loads(json.dumps(quotes.payload))
     # the release of the window names it next to the workspaces it describes
     receipt = PortalReleaseReceipt(UUID(int=5), COHORT_ID,
                                    cycle.inputs.provider_tier, cycle.inputs.cutoff, "9" * 64)
-    cursor, _ = _recording_cursor(published)
+    # the catalog rows the release checks: a split page's fast and slow parts, every other snapshot itself
+    stored = [part for row in published for part in ((row.fast, row.slow) if hasattr(row, "fast") else (row,))]
+    cursor, _ = _recording_cursor(stored)
     release = publish_portal_release_cursor(cursor, receipt, published)
     entries = {(entry["snapshot_type"], entry["snapshot_key"]): entry for entry in release.manifest["snapshots"]}
     assert entries[(TICKER_QUOTES_VERSION, "PLATFORM")]["snapshot_id"] == str(quotes.snapshot_id)
@@ -222,34 +243,28 @@ def test_writer_on_persists_one_hot_row_and_names_it_in_the_release(monkeypatch)
     assert carried[(TICKER_QUOTES_VERSION, "PLATFORM")] == entries[(TICKER_QUOTES_VERSION, "PLATFORM")]
 
 
-def test_writer_on_session_close_keeps_no_copy(monkeypatch):
-    monkeypatch.setenv(TICKER_QUOTES_SNAPSHOT_SWITCH, "ON")
+def test_writer_session_close_keeps_no_copy(monkeypatch):
     cycle = _cycle()
     calls = []
     monkeypatch.setattr(ticker_repository, "persist_portal_snapshot_cursor",
                         lambda cursor, snapshot, **kwargs: calls.append((snapshot.snapshot_type, kwargs)) or snapshot)
-    published, kept = persist_realtime_ticker_cycle_cursor(object(), cycle, session_close=True)
+    published, kept = persist_realtime_ticker_cycle_cursor(SplitQuotesStore(), cycle, session_close=True)
     assert published[-1].snapshot_type == TICKER_QUOTES_VERSION
     assert TICKER_QUOTES_VERSION not in {snapshot.snapshot_type for snapshot in kept}
     assert calls[-1] == (TICKER_QUOTES_VERSION, {})  # hot only
 
 
-def test_a_failing_build_never_fails_the_publication_and_an_invalid_switch_refuses_before_any_write(monkeypatch, caplog):
+def test_a_failing_build_never_fails_the_publication(monkeypatch, caplog):
     import realtime.ticker_projection as ticker_projection_module
 
-    cycle, store = _cycle(), QuotesStore()
-    monkeypatch.setenv(TICKER_QUOTES_SNAPSHOT_SWITCH, "ON")
+    cycle, store = _cycle(), SplitQuotesStore()
+    expected = persist_realtime_ticker_cycle_cursor(SplitQuotesStore(), cycle)[0][:-1]
     monkeypatch.setattr(ticker_projection_module, "produce_realtime_ticker_quotes_snapshot",
                         lambda *args: (_ for _ in ()).throw(KeyError("quote")))
     with caplog.at_level(logging.WARNING):
         published, _ = persist_realtime_ticker_cycle_cursor(store, cycle)
-    assert published == (*cycle.projection.snapshots, cycle.summary, cycle.pattern_publication)
+    assert published == expected  # the pages, summary and Pattern Watch, without TICKER_QUOTES_V1
     assert any("TICKER_QUOTES_SNAPSHOT_SKIPPED" in record.getMessage() for record in caplog.records)
-    monkeypatch.setenv(TICKER_QUOTES_SNAPSHOT_SWITCH, "yes")
-    store = QuotesStore()
-    with pytest.raises(ValueError):
-        persist_realtime_ticker_cycle_cursor(store, cycle)
-    assert store.snapshots == {}
 
 
 # ---- reader
@@ -422,58 +437,67 @@ def _app(store):
                                       clock=lambda: OBSERVED_AT), reader
 
 
+def _get(store, path, read_mode="retained"):
+    app, _ = _app(store)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        return client.get(path, params=dict(cohort_id=str(COHORT_ID), read_mode=read_mode))
+
+
 @pytest.mark.parametrize("path", ["/api/stocks/quotes", "/api/stocks/session-bars"])
 @pytest.mark.parametrize("read_mode", ["retained", "current", "session_close"])
-@pytest.mark.parametrize("set_reads", ["OFF", "ON"])
-def test_routes_answer_the_same_off_record_and_on(monkeypatch, caplog, path, read_mode, set_reads):
-    monkeypatch.setenv(SET_READS, set_reads)
-    bodies, lines = {}, {}
-    for mode in ("OFF", "RECORD", "ON"):
-        monkeypatch.setenv(MODEL, mode)
-        app, _ = _app(_store())
+def test_routes_answer_from_the_snapshot_as_the_set_based_read_does(monkeypatch, caplog, path, read_mode):
+    """r205: the snapshot read answers (the body names it in `read_model`) and equals the set-based answer of the same
+    release without the snapshot; the retired keys (OFF, RECORD or an invalid value) are ignored, no RECORD line."""
+    for key in (MODEL, SET_READS):
+        monkeypatch.delenv(key, raising=False)
+    without = _get(_store(quotes=False), path, read_mode)
+    # this store holds no session-close views: that read mode answers 503 whatever path reads it
+    assert without.status_code == (503 if read_mode == "session_close" else 200)
+    bodies = {}
+    for retired in (None, "OFF", "RECORD", "yes"):
+        for key in (MODEL, SET_READS):
+            if retired is None:
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, retired)
         caplog.clear()
-        with TestClient(app, raise_server_exceptions=False) as client:
-            with caplog.at_level(logging.WARNING):
-                response = client.get(path, params=dict(cohort_id=str(COHORT_ID), read_mode=read_mode))
-        # this store holds no session-close views: today's path answers that read mode 503, and so must every mode
-        assert response.status_code == (503 if read_mode == "session_close" else 200)
-        bodies[mode] = (response.status_code, response.content) if read_mode == "session_close" else response.json()
-        lines[mode] = [record.getMessage() for record in caplog.records
-                       if record.getMessage().startswith("API_BATCH_READ_MODEL_RECORD")]
-    if read_mode == "session_close":  # not covered: answered as before, and RECORD says why
-        assert bodies["OFF"] == bodies["RECORD"] == bodies["ON"]
-        assert json.loads(lines["RECORD"][0].split(" ", 1)[1])["reason"] == "NOT_COVERED"
-    else:
-        assert bodies["OFF"] == bodies["RECORD"] and "read_model" not in bodies["OFF"]
-        on = dict(bodies["ON"])
-        label = on.pop("read_model", None)
-        assert on == bodies["OFF"]
-        assert label == dict(source=TICKER_QUOTES_VERSION, snapshot_id=label["snapshot_id"],
-                             compact_members=len(MEMBERS), payload_members=0)
-        record = json.loads(lines["RECORD"][0].split(" ", 1)[1])
-        assert record["served"] is True and record["equal"] is True and record["differing"] == 0
-    assert not lines["OFF"] and not lines["ON"]
+        with caplog.at_level(logging.WARNING):
+            response = _get(_store(), path, read_mode)
+        assert not [record for record in caplog.records if "_RECORD " in record.getMessage()]
+        bodies[retired] = (response.status_code, response.content)
+    assert bodies[None] == bodies["OFF"] == bodies["RECORD"] == bodies["yes"]
+    if read_mode == "session_close":  # not covered by the snapshot read: answered as before
+        assert bodies[None] == (without.status_code, without.content)
+        return
+    on = json.loads(bodies[None][1])
+    label = on.pop("read_model", None)
+    assert on == without.json() and "read_model" not in without.json()
+    assert label == dict(source=TICKER_QUOTES_VERSION, snapshot_id=label["snapshot_id"],
+                         compact_members=len(MEMBERS), payload_members=0)
 
 
-def test_without_a_snapshot_on_answers_as_before_and_says_why_once(monkeypatch, caplog):
-    monkeypatch.setenv(MODEL, "ON")
+def test_without_a_snapshot_the_set_based_read_answers_and_says_why_once(monkeypatch, caplog):
+    monkeypatch.delenv(MODEL, raising=False)
+    # the note is once per process, release and reason: earlier route tests read this release without a snapshot
+    monkeypatch.setitem(batch_reads._READ_MODEL_NOTES, "cache", None)
     app, _ = _app(_store(quotes=False))
     with TestClient(app, raise_server_exceptions=False) as client:
         with caplog.at_level(logging.WARNING):
             first = client.get("/api/stocks/quotes", params=dict(cohort_id=str(COHORT_ID)))
-            client.get("/api/stocks/quotes", params=dict(cohort_id=str(COHORT_ID)))
-    monkeypatch.setenv(MODEL, "OFF")
-    app, _ = _app(_store(quotes=False))
-    with TestClient(app, raise_server_exceptions=False) as client:
-        assert client.get("/api/stocks/quotes", params=dict(cohort_id=str(COHORT_ID))).json() == first.json()
+            second = client.get("/api/stocks/quotes", params=dict(cohort_id=str(COHORT_ID)))
+    assert first.status_code == 200 and first.json() == second.json() and "read_model" not in first.json()
     notes = [record.getMessage() for record in caplog.records
              if record.getMessage().startswith("API_BATCH_READ_MODEL_FALLBACK") and "NO_SNAPSHOT" in record.getMessage()]
     assert len(notes) == 1
 
 
-def test_off_never_calls_the_snapshot_read_and_errors_fall_back(monkeypatch):
+def test_a_failing_snapshot_read_falls_back_and_a_full_read_slot_is_the_503(monkeypatch):
     from realtime.portal_api import PortalReadCapacityTimeout
 
+    monkeypatch.delenv(MODEL, raising=False)
+    params = dict(cohort_id=str(COHORT_ID))
+    expected = _get(_store(quotes=False), "/api/stocks/quotes")
+    assert expected.status_code == 200
     app, reader = _app(_store())
     calls = []
 
@@ -482,36 +506,17 @@ def test_off_never_calls_the_snapshot_read_and_errors_fall_back(monkeypatch):
         raise RuntimeError("snapshot read broke")
 
     monkeypatch.setattr(reader, "read_batch_compact", broken)
-    params = dict(cohort_id=str(COHORT_ID))
     with TestClient(app, raise_server_exceptions=False) as client:
-        monkeypatch.setenv(MODEL, "OFF")
-        expected = client.get("/api/stocks/quotes", params=params)
-        assert expected.status_code == 200 and calls == []
-        monkeypatch.delenv(MODEL)
-        assert client.get("/api/stocks/quotes", params=params).content == expected.content and calls == []
-        for mode in ("RECORD", "ON"):  # neither changes the answer when the snapshot read fails
-            monkeypatch.setenv(MODEL, mode)
-            assert client.get("/api/stocks/quotes", params=params).content == expected.content
+        assert client.get("/api/stocks/quotes", params=params).content == expected.content
+        monkeypatch.setenv(MODEL, "OFF")  # r205: ignored, the snapshot read is still tried (and fails)
+        assert client.get("/api/stocks/quotes", params=params).content == expected.content
         assert len(calls) == 2
 
         def full(*args, **kwargs):
             raise PortalReadCapacityTimeout("no read slot")
 
         monkeypatch.setattr(reader, "read_batch_compact", full)
-        monkeypatch.setenv(MODEL, "ON")  # a full read slot is the request's 503, as for the set-based read
         assert client.get("/api/stocks/quotes", params=params).status_code == 503
-
-
-def test_the_reader_switch_reads_off_record_on_and_refuses_anything_else(monkeypatch):
-    assert batch_reads.batch_read_model_mode({}) == "OFF"
-    assert batch_reads.batch_read_model_mode({MODEL: " record "}) == "RECORD"
-    assert batch_reads.batch_read_model_mode({MODEL: "on"}) == "ON"
-    with pytest.raises(ValueError):
-        batch_reads.batch_read_model_mode({MODEL: "yes"})
-    monkeypatch.setenv(MODEL, "yes")
-    app, _ = _app(_store())
-    with TestClient(app, raise_server_exceptions=False) as client:
-        assert client.get("/api/stocks/quotes", params=dict(cohort_id=str(COHORT_ID))).status_code == 503
 
 
 def test_the_snapshot_payload_hash_is_its_body_hash():

@@ -133,14 +133,15 @@ RESPONSE_CACHE_POLICY = tuple((re.compile(pattern), seconds) for pattern, second
     (r"^/api/options/(flow|exposure|gamma|iv-summary)$", 10.0),
     (r"^/api/options/alerts/(datasets|schedule|detector-runs|evaluations)$", 10.0),
 ))
-# Dec 1 (r202, REALTIME_V2_API_READ_CACHE_V2=ON): also stored. The Market Board is built from the retained Ticker
+# Dec 1 (r202 read cache v2, permanent since r205; was REALTIME_V2_API_READ_CACHE_V2=ON, the key is no longer read and
+# a value still set is ignored): also stored. The Market Board is built from the retained Ticker
 # Workspace summary and the members' stored daily / monthly bars (one bulk read per cohort and session), the same inputs
 # as /api/stocks/market-conditions; its board is already kept per summary snapshot (market_board.MarketBoardReader).
 READ_CACHE_V2_POLICY = tuple((re.compile(pattern), seconds) for pattern, seconds in (
     (r"^/api/stocks/market-board$", 10.0),
 ))
 
-# Dec 1 (r202, READ_CACHE_V2=ON): what part of the publication identity (equity, options) a stored answer is keyed by.
+# Dec 1 (r202 read cache v2): what part of the publication identity (equity, options) a stored answer is keyed by.
 # Checked per route of the policy (Dec 1): every /api/stock*, /api/tickers*, /api/scan, /api/chart-patterns,
 # /api/strategies, /api/sector-intelligence, /api/market-regime, /api/latest-price-date, /api/equity/security and
 # /api/options/calendar read is served from the Equity cohort (the cohort middleware names it) and reads Equity
@@ -153,7 +154,7 @@ BOTH_PRODUCTS_READS = tuple(re.compile(pattern) for pattern in (
 ))
 
 
-def response_cache_seconds(method: str, path: str, query_items, *, read_cache_v2: bool = False) -> float | None:
+def response_cache_seconds(method: str, path: str, query_items) -> float | None:
     """How long this request's answer may be shared, or None when it is never stored."""
     if method != "GET":
         return None
@@ -163,14 +164,14 @@ def response_cache_seconds(method: str, path: str, query_items, *, read_cache_v2
     for key, value in query_items:
         if key == "refresh" and value.strip().lower() in ("1", "true", "yes", "on"):
             return None
-    for pattern, seconds in RESPONSE_CACHE_POLICY + (READ_CACHE_V2_POLICY if read_cache_v2 else ()):
+    for pattern, seconds in RESPONSE_CACHE_POLICY + READ_CACHE_V2_POLICY:
         if pattern.match(path):
             return seconds
     return None
 
 
 def publication_scope(path: str, published, options_read):
-    """Dec 1 (r202, READ_CACHE_V2=ON): the part of `published` (the (equity, options) publication identity) an answer
+    """Dec 1 (r202 read cache v2): the part of `published` (the (equity, options) publication identity) an answer
     of `path` depends on, tagged with its product: an Options read (`options_read(path)`, the cohort middleware's own
     rule) by the Options publication, a read of BOTH_PRODUCTS_READS by both, any other by the Equity publication. An
     identity of another shape is kept whole."""
@@ -315,26 +316,22 @@ def install_serving(app, environ=None, publication_identity=None, options_read=N
     """Adds the response cache and the request log to the portal app when their switches are ON. Returns what was
     installed. With both switches unset nothing is added. `publication_identity` is a callable naming the current
     publication (hashable); without one, or while it cannot be read, no answer is stored or served from the store.
-    Dec 1 (r202): with REALTIME_V2_API_READ_CACHE_V2=ON (read here; an invalid value refuses the start) and
-    `options_read` (path -> whether it is an Options read) an answer is keyed by its own product's part of a two-part
-    (equity, options) identity (`publication_scope`), and READ_CACHE_V2_POLICY is stored too."""
-    from .read_cache_v2 import read_cache_v2_enabled
-
+    Dec 1 (r202 read cache v2, permanent since r205): with `options_read` (path -> whether it is an Options read) an
+    answer is keyed by its own product's part of a two-part (equity, options) identity (`publication_scope`), and
+    READ_CACHE_V2_POLICY is stored too."""
     cache_on, log_on = response_cache_enabled(environ), request_log_enabled(environ)
-    cache_v2 = read_cache_v2_enabled(environ)
     installed = {"response_cache": cache_on, "request_log": log_on}
     if cache_on:
-        if cache_v2:
-            installed["read_cache_v2"] = True
+        installed["read_cache_v2"] = True
         cache = SharedResponseCache()
         app.state.shared_response_cache = cache
         publication = None if publication_identity is None else PublicationIdentity(publication_identity)
-        scoped = cache_v2 and options_read is not None
+        scoped = options_read is not None
 
         @app.middleware("http")
         async def shared_response_cache(request: Request, call_next):
             items = request.query_params.multi_items()
-            seconds = response_cache_seconds(request.method, request.url.path, items, read_cache_v2=cache_v2)
+            seconds = response_cache_seconds(request.method, request.url.path, items)
             if seconds is None or publication is None:
                 return await call_next(request)
             try:

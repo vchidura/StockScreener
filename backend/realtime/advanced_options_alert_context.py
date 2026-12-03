@@ -31,6 +31,22 @@ Direction context (the alert's direction: O1 = the contract type, call +1 / put 
 - `dex_tilt_in_direction`: dex_tilt x direction (> 0: the call / put delta tilt agrees with the alert);
 - `gex_sign`, `regime_at_spot`, `zero_dte_share` as the page.
 Dealer side is not observable: the page's convention DEALER_LONG_CALLS_SHORT_PUTS is a stated hypothesis.
+
+r206 row 6 (G106 D5 / D15, Dec 4 2026): F0DTE gamma labels, RECORD labels only, NO gate (the user's rule: walls are
+not support / resistance; labels until the outcomes separate winners from losers). `REALTIME_V3_F0DTE_GAMMA_LABELS` on
+the Options window:
+| OFF (default, unset, blank) | nothing (this module as at 7f84322c; the O1 / OS context above is its own switch) |
+| RECORD | F0DTE notes each would-alert (kind WOULD_ALERT, key = the F0DTE event id = the alert's) and each activity
+           candidate (kind CANDIDATE: prints, volume and premium tests passed, not an alert; at most 24 a window, by
+           premium); the same after-window read and `OPTIONS_ALERT_CONTEXT_RECORD` line (detector F0DTE) with the
+           context above plus `labels`: pin risk (the nearest large-gamma strike of the capture - top gamma levels and
+           the 0DTE gamma peak - its distance in % and in daily ATR14, whether it lies in the alert's direction, the
+           minutes to the close), the 0DTE peak's own distance, the flip distance in % and ATR, the strike's distance to
+           the pin. ATR14 = the mean true range of the 14 completed sessions before this one (final RTH 1d bars known by
+           the cutoff, read once per name and session). The W4 after-close job takes these lines as columns
+           (`options_alert_outcomes_daily --context-lines`). |
+ON and anything else stop the window service at start. Either switch alone runs the after-window read for its own
+notes; with ALERT_CONTEXT OFF no O1 / OS note is made.
 """
 from __future__ import annotations
 
@@ -75,6 +91,40 @@ def options_alert_context_mode(environ: Mapping[str, str] | None = None) -> Aler
         return AlertContextMode(value)
     except ValueError:
         raise ValueError(f"{ALERT_CONTEXT_SETTING} must be OFF or RECORD, not {raw!r}") from None
+
+
+F0DTE_LABELS_SETTING = "REALTIME_V3_F0DTE_GAMMA_LABELS"
+F0DTE_LABELS_VERSION = "f0dte-gamma-labels-v1"
+F0DTE_CANDIDATES_PER_WINDOW = 24
+
+
+def f0dte_gamma_labels_mode(environ: Mapping[str, str] | None = None) -> AlertContextMode:
+    """`REALTIME_V3_F0DTE_GAMMA_LABELS` (r206 row 6); unset or blank is OFF; ON and anything else raise."""
+    raw = (os.environ if environ is None else environ).get(F0DTE_LABELS_SETTING)
+    value = (raw or "").strip().upper() or AlertContextMode.OFF.value
+    if value == "ON":
+        raise ValueError(f"{F0DTE_LABELS_SETTING} must be OFF or RECORD, not {raw!r}: labels only, no gate (walls are "
+                         "not support / resistance until outcomes separate winners from losers)")
+    try:
+        return AlertContextMode(value)
+    except ValueError:
+        raise ValueError(f"{F0DTE_LABELS_SETTING} must be OFF or RECORD, not {raw!r}") from None
+
+
+def f0dte_gamma_labels_on(environ: Mapping[str, str] | None = None) -> bool:
+    try:
+        return f0dte_gamma_labels_mode(environ) is AlertContextMode.RECORD
+    except Exception:  # noqa: BLE001 - refused at start; a window never fails on it
+        return False
+
+
+def prepare_f0dte_gamma_labels(environ: Mapping[str, str] | None = None) -> AlertContextMode:
+    """The window service's start check for the F0DTE labels (raises when invalid); RECORD loads the page's modules
+    here, as `prepare_options_alert_context`."""
+    mode = f0dte_gamma_labels_mode(environ)
+    if mode is AlertContextMode.RECORD:
+        prepare_options_alert_context({ALERT_CONTEXT_SETTING: AlertContextMode.RECORD.value})
+    return mode
 
 
 def prepare_options_alert_context(environ: Mapping[str, str] | None = None) -> AlertContextMode:
@@ -209,6 +259,55 @@ def note_os_alert_context(detector: str, cutoff: datetime, evaluations: Sequence
                 direction=int(signal.direction), contract_ticker=outcome.confirmed_contract,
                 detail={"first_window": signal.first_window, "v2_confirmed": outcome.confirmed,
                         "flow20_confirmed": flow20, "signal_market_time": signal.market_time.isoformat()}))
+        _note(items)
+    except Exception:  # noqa: BLE001 - recording never fails the window
+        pass
+
+
+def note_f0dte_alert_context(cutoff: datetime, result, *, cohort_id, session_close: datetime,
+                             environ: Mapping[str, str] | None = None) -> None:
+    """F0DTE's note (REALTIME_V3_F0DTE_GAMMA_LABELS=RECORD only): each would-alert (key = its event id) and each activity
+    candidate that is not an alert (prints, volume and premium tests passed; at most 24, by premium). Never raises;
+    OFF does nothing."""
+    try:
+        if not f0dte_gamma_labels_on(environ):
+            return
+        if not getattr(result, "in_entry_time", False):
+            return
+        from .advanced_options_f0dte import (
+            F0DTE_DAY_VOLUME_UNAVAILABLE, F0DTE_NO_PRINTS, F0DTE_PREMIUM_BELOW_THRESHOLD, F0DTE_PRINTS_UNAVAILABLE,
+            F0DTE_VOLUME_BELOW_THRESHOLD, f0dte_event_id,
+        )
+
+        activity_reasons = {F0DTE_NO_PRINTS, F0DTE_PRINTS_UNAVAILABLE, F0DTE_VOLUME_BELOW_THRESHOLD,
+                            F0DTE_DAY_VOLUME_UNAVAILABLE, F0DTE_PREMIUM_BELOW_THRESHOLD}
+        alerts = {row.contract.contract_ticker for row in result.alerts}
+        capped = {row.contract.contract_ticker: reason for row, reason in result.capped}
+        minutes = round(max((session_close - cutoff).total_seconds(), 0.0) / 60.0, 1)
+
+        def item(row, kind, key, verdict, reasons):
+            contract = row.contract
+            return AlertContextItem(
+                cutoff=cutoff, detector="F0DTE", kind=kind, key=key, underlyer=str(contract.underlyer),
+                direction=int(contract.direction), contract_ticker=contract.contract_ticker,
+                contract_type=contract.contract_type, dte=(contract.expiration_date - cutoff.date()).days,
+                detail={"strike": str(contract.strike), "verdict": verdict, "reasons": list(reasons),
+                        "f0dte_spot": None if row.spot is None else str(row.spot),
+                        "delta": None if row.delta is None else round(row.delta, 3),
+                        "premium": None if row.tally is None else str(int(row.tally.premium)),
+                        "minutes_to_close": minutes, "labels_version": F0DTE_LABELS_VERSION})
+
+        items = [item(row, "WOULD_ALERT", str(f0dte_event_id(cohort_id, row.contract.contract_ticker, cutoff)),
+                      "ALERT", ()) for row in result.alerts]
+        candidates = [row for row in result.candidates if row.contract.contract_ticker not in alerts
+                      and row.tally is not None and row.tally.trades and not (set(row.reasons) & activity_reasons)]
+        candidates.sort(key=lambda row: (-(row.tally.premium if row.tally is not None else 0),
+                                         row.contract.contract_ticker))
+        for row in candidates[:F0DTE_CANDIDATES_PER_WINDOW]:
+            ticker = row.contract.contract_ticker
+            verdict = "CAPPED" if ticker in capped else "ELIGIBLE" if not row.reasons else "REJECTED"
+            items.append(item(row, "CANDIDATE", f"{ticker}@{cutoff.isoformat()}", verdict,
+                              [capped[ticker]] if ticker in capped else row.reasons))
         _note(items)
     except Exception:  # noqa: BLE001 - recording never fails the window
         pass
@@ -376,6 +475,127 @@ def alert_context_documents(items: Sequence[AlertContextItem], reads: Mapping[st
     return documents, computed, reasons
 
 
+# ---- r206 row 6: the F0DTE labels (pin risk, flip distance; labels only) ---------------------------------------------------
+
+_ATR_CACHE: dict[tuple[str, str], tuple[float | None, int]] = {}
+_INSTRUMENTS_SQL = (
+    "SELECT DISTINCT revision.ticker,instrument.instrument_id FROM ref.security_revisions AS revision "
+    "JOIN rt.instruments AS instrument ON instrument.security_id=revision.security_id AND instrument.contract_id IS NULL "
+    "WHERE revision.ticker=ANY(%s) AND revision.effective_from<=%s AND (revision.effective_to IS NULL OR "
+    "revision.effective_to>%s)"
+)
+
+
+def atr14_from_daily(rows: Sequence[Mapping]) -> tuple[float | None, int]:
+    """(the mean true range of the last 14 completed sessions, the true ranges used) from 1d bars in time order: the
+    15 newest final bars give 14 true ranges (the canonical stock signal's ATR14); fewer -> None."""
+    bars = [(float(row["high_price"]), float(row["low_price"]), float(row["close_price"])) for row in rows][-15:]
+    ranges = [max(high - low, abs(high - previous[2]), abs(low - previous[2]))
+              for previous, (high, low, _close) in zip(bars, bars[1:])]
+    if len(ranges) < 14:
+        return None, len(ranges)
+    value = sum(ranges) / len(ranges)
+    return (value if value > 0 else None), len(ranges)
+
+
+def read_daily_atr_cursor(cursor, *, names: Sequence[str], session_date: date, known_by: datetime) -> dict:
+    """name -> (ATR14 of the sessions before `session_date`, true ranges): final RTH RAW_UNADJUSTED 1d bars known by
+    `known_by`, once per name and session in this process (savepoint; a failure leaves the name None)."""
+    from datetime import timedelta
+
+    from .equity_bar_repository import load_known_bar_revisions_cursor
+
+    wanted = sorted({str(name).strip().upper() for name in names if name})
+    out = {name: _ATR_CACHE[(name, str(session_date))] for name in wanted if (name, str(session_date)) in _ATR_CACHE}
+    missing = [name for name in wanted if name not in out]
+    if not missing:
+        return out
+    cursor.execute("SAVEPOINT alert_context_atr")
+    try:
+        cursor.execute(_INSTRUMENTS_SQL, (missing, known_by, known_by))
+        instruments: dict[str, set[int]] = {}
+        for row in cursor.fetchall():
+            ticker = str(_value(row, 0, "ticker")).strip().upper()
+            instruments.setdefault(ticker, set()).add(int(_value(row, 1, "instrument_id")))
+        ids = sorted({value for values in instruments.values() for value in values})
+        loaded = load_known_bar_revisions_cursor(
+            cursor, instrument_ids=ids, interval="1d", basis="RAW_UNADJUSTED", known_by=known_by,
+            start=known_by - timedelta(days=45), end=known_by, scopes=("RTH",), latest=25) if ids else {}
+        cursor.execute("RELEASE SAVEPOINT alert_context_atr")
+    except Exception:  # noqa: BLE001 - the labels say ATR unavailable
+        cursor.execute("ROLLBACK TO SAVEPOINT alert_context_atr")
+        return {**out, **{name: (None, 0) for name in missing}}
+    for name in missing:
+        rows = {}
+        for instrument_id in instruments.get(name, ()):
+            for row in loaded.get(instrument_id, ()):
+                day = row.get("session_date")
+                if row.get("is_final") and day is not None and day < session_date:
+                    rows[row["bar_start"]] = row
+        value = atr14_from_daily([rows[key] for key in sorted(rows)])
+        _ATR_CACHE[(name, str(session_date))] = value
+        out[name] = value
+    if len(_ATR_CACHE) > 4000:
+        _ATR_CACHE.clear()
+    return out
+
+
+def _distance(level, spot: float, atr: float | None) -> tuple[float | None, float | None]:
+    try:
+        value = float(level)
+    except (TypeError, ValueError):
+        return None, None
+    return round((value - spot) / spot * 100.0, 3), (None if not atr else round((value - spot) / atr, 3))
+
+
+def f0dte_labels(level: Mapping[str, object], *, direction: int, strike, cutoff: datetime,
+                 session_close: datetime | None, atr: tuple[float | None, int] | None) -> dict:
+    """Pin risk and flip distance of one F0DTE item from the capture's levels (labels only, never a gate). Pure."""
+    atr_value, ranges = atr if atr is not None else (None, 0)
+    out: dict = {"version": F0DTE_LABELS_VERSION, "gate": False, "atr14": None if atr_value is None else round(atr_value, 4),
+                 "atr14_ranges": ranges,
+                 "minutes_to_close": None if session_close is None else round(
+                     max((session_close - cutoff).total_seconds(), 0.0) / 60.0, 1)}
+    if not level.get("available"):
+        return {**out, "available": False}
+    try:
+        spot = float(level.get("spot"))
+    except (TypeError, ValueError):
+        return {**out, "available": False}
+    if not spot:
+        return {**out, "available": False}
+    pins = []
+    for row in level.get("top_gamma") or ():
+        if row.get("strike") is not None:
+            pins.append((float(row["strike"]), "TOP_GAMMA", row.get("share")))
+    peak = level.get("zero_dte_peak") or {}
+    if peak.get("strike") is not None:
+        pins.append((float(peak["strike"]), "ZERO_DTE_PEAK", peak.get("share_of_0dte")))
+    out["available"] = True
+    if pins:
+        nearest = min(pins, key=lambda pin: (abs(pin[0] - spot), pin[1]))
+        sources = sorted({source for value, source, _share in pins if value == nearest[0]})
+        pct, in_atr = _distance(nearest[0], spot, atr_value)
+        out.update(pin_strike=nearest[0], pin_source="+".join(sources), pin_share=nearest[2],
+                   pin_distance_pct=pct, pin_distance_atr=in_atr,
+                   pin_in_direction=None if nearest[0] == spot else (nearest[0] - spot) * direction > 0)
+        try:
+            strike_value = float(strike)
+            out["strike_to_pin_pct"] = round((nearest[0] - strike_value) / spot * 100.0, 3)
+            out["strike_to_pin_atr"] = None if not atr_value else round((nearest[0] - strike_value) / atr_value, 3)
+        except (TypeError, ValueError):
+            pass
+    else:
+        out.update(pin_strike=None, pin_source=None)
+    if peak.get("strike") is not None:
+        out["zero_dte_peak_distance_pct"], out["zero_dte_peak_distance_atr"] = _distance(peak["strike"], spot,
+                                                                                          atr_value)
+    flip = level.get("flip")
+    out["flip_distance_pct"], out["flip_distance_atr"] = _distance(flip, spot, atr_value)
+    out["flip_in_direction"] = None if flip is None or float(flip) == spot else (float(flip) - spot) * direction > 0
+    return out
+
+
 # ---- the window's record -----------------------------------------------------------------------------------------------
 
 def _emit(event: str, document: Mapping[str, object]) -> None:
@@ -391,10 +611,11 @@ def record_options_alert_context(provider, *, session_date: date, cutoff: dateti
     earlier window, read and logged. OFF: None and nothing else. Never raises."""
     started = time.monotonic()
     try:
-        if options_alert_context_mode() is AlertContextMode.OFF:
+        if options_alert_context_mode() is AlertContextMode.OFF and not f0dte_gamma_labels_on():
             return None
     except Exception:  # noqa: BLE001 - the service refuses to start on an invalid value; never fail a window here
-        return None
+        if not f0dte_gamma_labels_on():
+            return None
     items: list[AlertContextItem] = []
     head = {"contract": "options-alert-context-window-v1", "mode": AlertContextMode.RECORD.value, "applied": False,
             "session": str(session_date), "cutoff": _iso(cutoff), "equity_cutoff": _iso(equity_cutoff),
@@ -408,12 +629,18 @@ def record_options_alert_context(provider, *, session_date: date, cutoff: dateti
         from .database_access_v2 import APP_ROLE
 
         read_started = time.monotonic()
+        f0dte_names = sorted({item.underlyer.strip().upper() for item in items if item.detector == "F0DTE"})
+        atr: dict = {}
         with provider.transaction(APP_ROLE, read_only=True) as unit:
             reads = read(unit.cursor, session_date=session_date, equity_cutoff=equity_cutoff or cutoff,
                          underlyings=names)
+            if f0dte_names:  # r206 row 6: the labels' ATR14 (F0DTE items only; RECORD of its own switch)
+                atr = _f0dte_atr(unit.cursor, names=f0dte_names, session_date=session_date, known_by=cutoff)
         read_seconds = round(time.monotonic() - read_started, 3)
         documents, computed, reasons = alert_context_documents(
             items, reads, session_date=session_date, equity_cutoff=equity_cutoff, window_id=window_id)
+        if f0dte_names:
+            _add_f0dte_labels(documents, computed, atr, session_date=session_date)
         for document in documents:
             emit(ALERT_CONTEXT_RECORD_EVENT, document)
         summary = {
@@ -441,7 +668,38 @@ def _iso(value) -> str | None:
     return None if value is None else value.isoformat()
 
 
+def _f0dte_atr(cursor, *, names, session_date: date, known_by: datetime) -> dict:
+    try:
+        return read_daily_atr_cursor(cursor, names=names, session_date=session_date, known_by=known_by)
+    except Exception:  # noqa: BLE001 - the labels then say ATR unavailable
+        return {}
+
+
+def _add_f0dte_labels(documents: list[dict], computed: Mapping[str, dict], atr: Mapping, *, session_date: date) -> None:
+    """r206 row 6: the `labels` block on each F0DTE document (labels only). Never raises."""
+    try:
+        from options.calendar import OptionExchangeCalendar
+
+        close = OptionExchangeCalendar().session_close(session_date)
+    except Exception:  # noqa: BLE001
+        close = None
+    for document in documents:
+        if document.get("detector") != "F0DTE":
+            continue
+        try:
+            name = str(document["underlyer"]).strip().upper()
+            document["labels"] = f0dte_labels(
+                computed.get(name, {"available": False}), direction=int(document["direction"]),
+                strike=(document.get("detail") or {}).get("strike"), cutoff=datetime.fromisoformat(document["cutoff"]),
+                session_close=close, atr=atr.get(name))
+        except Exception as error:  # noqa: BLE001
+            document["labels"] = {"version": F0DTE_LABELS_VERSION, "available": False,
+                                  "reason": f"LABELS:{type(error).__name__}"}
+
+
 __all__ = [
+    "F0DTE_LABELS_SETTING", "atr14_from_daily", "f0dte_gamma_labels_mode", "f0dte_gamma_labels_on", "f0dte_labels",
+    "note_f0dte_alert_context", "prepare_f0dte_gamma_labels", "read_daily_atr_cursor",
     "ALERT_CONTEXT_RECORD_EVENT", "ALERT_CONTEXT_SETTING", "ALERT_CONTEXT_WINDOW_EVENT", "AlertContextItem",
     "AlertContextMode", "CaptureRead", "alert_context_documents", "direction_context", "drain_alert_context_notes",
     "note_o1_alert_context", "note_os_alert_context", "options_alert_context_mode", "prepare_options_alert_context",

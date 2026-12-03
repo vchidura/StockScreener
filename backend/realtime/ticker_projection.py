@@ -1964,24 +1964,16 @@ def produce_realtime_ticker_workspace_summary(
     )
 
 
-# r202 (Dec 1): REALTIME_V2_TICKER_QUOTES_SNAPSHOT (OFF|ON), read by the process that publishes a window, when it
-# persists the cycle (`ticker_repository.persist_realtime_ticker_cycle_cursor`). ON adds one platform-wide
+# r202 (Dec 1), permanent since r205 (Dec 3; was REALTIME_V2_TICKER_QUOTES_SNAPSHOT=ON on the Equity scheduler, live
+# from Dec 1; the key is no longer read and a value still set is ignored): the process that publishes a window adds,
+# when it persists the cycle (`ticker_repository.persist_realtime_ticker_cycle_cursor`), one platform-wide
 # TICKER_QUOTES_V1 snapshot to the window's release (about 1 KB per member): per published workspace the payload
 # fields the batch quote and 5m chart reads take, with the workspace's snapshot id and hashes. The API
-# (REALTIME_V2_API_BATCH_READ_MODEL, `ticker_batch_reads.read_members_compact`) answers `/api/stocks/quotes` and
-# `/api/stocks/session-bars` from it instead of loading every member's payload after each publication, and serves a
-# member from it only while the release names exactly that workspace. Unset / OFF: nothing is built or written.
+# (`ticker_batch_reads.read_members_compact`) answers `/api/stocks/quotes` and `/api/stocks/session-bars` from it
+# instead of loading every member's payload after each publication, and serves a member from it only while the
+# release names exactly that workspace.
 TICKER_QUOTES_VERSION = "TICKER_QUOTES_V1"
-TICKER_QUOTES_SNAPSHOT_SWITCH = "REALTIME_V2_TICKER_QUOTES_SNAPSHOT"
 TICKER_QUOTES_CHART_INTERVAL = "5m"  # the batch chart route (`/api/stocks/session-bars`) serves only 5m
-
-
-def ticker_quotes_snapshot_enabled(environ=None) -> bool:
-    raw = (os.environ if environ is None else environ).get(TICKER_QUOTES_SNAPSHOT_SWITCH)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in ("OFF", "ON"):
-        raise ValueError(f"{TICKER_QUOTES_SNAPSHOT_SWITCH} must be OFF or ON, not {raw!r}")
-    return value == "ON"
 
 
 def _ticker_quotes_chart(payload, manifest):

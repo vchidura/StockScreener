@@ -17,18 +17,20 @@ minutes. It never applied live (`from_first_frame=False` every day: the first bi
 journal start), so switch batch 2 (Nov 27 2026) removed it and kept the path that ran: the late start above, always.
 The key is no longer read (a value still set is ignored); the journal's age is not read either.
 
-r202 "optact" (Dec 1 2026): `REALTIME_V3_P8_STATE_AT_ACTIVATION` (OFF | BIND | ON; unset = OFF), set on the
-market-state and flow services. OFF: nothing here or in the roles differs from before.
-- BIND and ON: the market-state and flow roles bind at the session's first attached downstream binding (the moment the
-  ingress role binds, ~3 minutes after the first Equity cutoff) instead of waiting for that window's release (the
-  Options cutoff, E+300 s at most), see `advanced_options_p8_roles._v3_role_binding`. Both keep the late start above.
-- ON only: the flow consumer with no checkpoint starts at the journal's first frame (`options_journal_start_point`)
-  when the journal began at most OPTIONS_JOURNAL_START_MAX_AGE ago, so the session's stored prints (Tide, the
-  since-open Flow read) cover the stream from its start instead of from two minutes before the bind; an older journal
-  (a late bind or a restart without a checkpoint later in the day) late-starts as above. Market-state keeps the late
-  start: it serves only the current state, and its detector router is the CPU-bound reader (cpus 2.0 cap).
-BIND is the fallback when the flow replay from the journal start proves too slow for the first window's barrier.
-Any other value fails at the role's start.
+r202 "optact" (Dec 1 2026): the market-state and flow roles bind at the session's first attached downstream binding
+(the moment the ingress role binds, ~3 minutes after the first Equity cutoff) instead of waiting for that window's
+release (the Options cutoff, E+300 s at most), see `advanced_options_p8_roles._v3_role_binding`. Both keep the late
+start above. Permanent since r205 (Dec 3; was REALTIME_V3_P8_STATE_AT_ACTIVATION=BIND on market-state and flow, live
+from Dec 1): the OFF mode (wait for the first release) is gone.
+
+`REALTIME_V3_P8_STATE_AT_ACTIVATION` stays for its ON mode only (unset, blank or BIND = the permanent binding above;
+ON = BIND plus): the flow consumer with no checkpoint starts at the journal's first frame (`options_journal_start_point`)
+when the journal began at most OPTIONS_JOURNAL_START_MAX_AGE ago, so the session's stored prints (Tide, the since-open
+Flow read) cover the stream from its start instead of from two minutes before the bind; an older journal (a late bind
+or a restart without a checkpoint later in the day) late-starts as above. Market-state keeps the late start: it serves
+only the current state, and its detector router is the CPU-bound reader (cpus 2.0 cap). ON has never run live (the
+r206 "Options output within the first minute" design owns it). A value OFF left in an environment is read as BIND
+(one warning at the role's start); any other value fails at the role's start.
 """
 from __future__ import annotations
 
@@ -51,22 +53,28 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def p8_state_at_activation_mode(environment=None) -> str:
-    """REALTIME_V3_P8_STATE_AT_ACTIVATION: OFF (unset, the default), BIND or ON; any other value raises (the role
-    refuses to start rather than run silently OFF)."""
+    """REALTIME_V3_P8_STATE_AT_ACTIVATION: BIND (unset, blank or BIND: the permanent binding at activation) or ON (BIND
+    plus the flow's journal-start replay). OFF is no longer a mode: it reads as BIND with a warning. Any other value
+    raises (the role refuses to start)."""
     raw = (os.environ if environment is None else environment).get(P8_STATE_AT_ACTIVATION_ENVIRONMENT)
     value = "" if raw is None else str(raw).strip().upper()
-    if value in ("", "OFF"):
-        return "OFF"
-    if value in ("BIND", "ON"):
-        return value
-    raise ValueError(f"{P8_STATE_AT_ACTIVATION_ENVIRONMENT} must be OFF, BIND or ON, not {str(raw)[:40]!r}")
+    if value in ("", "BIND"):
+        return "BIND"
+    if value == "ON":
+        return "ON"
+    if value == "OFF":
+        _LOGGER.warning(
+            "P8_STATE_AT_ACTIVATION value=OFF ignored: the binding at activation is permanent since r205 (mode=BIND)"
+        )
+        return "BIND"
+    raise ValueError(f"{P8_STATE_AT_ACTIVATION_ENVIRONMENT} must be unset, BIND or ON, not {str(raw)[:40]!r}")
 
 
 def options_journal_start_point(path, *, environment=None, now: datetime | None = None):
     """ON only: (journal start, 0, 0) when the journal began at most OPTIONS_JOURNAL_START_MAX_AGE before `now`, i.e.
     the consumer with no checkpoint starts at the journal's first frame (offsets 0: the normal start, no late cutoff).
-    None otherwise - OFF or BIND (the journal is not read), an older journal, a journal with no start, or any read
-    failure - and the caller late-starts exactly as before."""
+    None otherwise - BIND (the journal is not read), an older journal, a journal with no start, or any read failure -
+    and the caller late-starts exactly as before."""
     if p8_state_at_activation_mode(environment) != "ON":
         return None
     checked = now or datetime.now(timezone.utc)

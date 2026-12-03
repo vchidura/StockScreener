@@ -1,9 +1,11 @@
-"""r202 optact (Dec 1 2026): REALTIME_V3_P8_STATE_AT_ACTIVATION (OFF | ON) on the Options market-state and flow roles.
+"""r202 optact (Dec 1 2026): the Options market-state and flow roles bind at activation; BIND is permanent since r205
+(Dec 3; was REALTIME_V3_P8_STATE_AT_ACTIVATION=BIND live; the OFF mode - wait in `_wait_v3_binding` for the first
+released window - is gone, a stale OFF reads as BIND with a warning).
 
-OFF (unset): nothing differs - MARKET_STATE / FLOW wait in `_wait_v3_binding` for the first released window and every
-consumer without a checkpoint late-starts two minutes back. ON: they bind at the session's first attached downstream
-binding, as INGRESS does (a window already released is used exactly as before), and the flow consumer with no checkpoint
-starts at the journal's first frame when the journal is at most ten minutes old. Market-state keeps the late start.
+Unset / BIND: MARKET_STATE / FLOW bind at the session's first attached downstream binding, as INGRESS does (a window
+already released is used exactly as before), and every consumer without a checkpoint late-starts two minutes back. The
+key lives on for its ON mode only: the flow consumer with no checkpoint starts at the journal's first frame when the
+journal is at most ten minutes old (r206 design). Market-state keeps the late start.
 The real `_v3_role_binding`, `run_p8_role` gate, `_snapshot_v3_resident_windows`, `options_journal_start_point`,
 flow stage `_start_session` and V3 market-state loop run on fakes (and a real SQLite journal where the journal's start
 is the subject)."""
@@ -67,16 +69,24 @@ def _binding(window_id):
 
 # --- the knob ---------------------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("value", (None, "", "OFF", "off", " Off "))
-def test_unset_or_off_is_off(value):
+@pytest.mark.parametrize("value", (None, "", " ", "BIND", " bind "))
+def test_unset_blank_or_bind_is_bind(value):
     environment = {} if value is None else {KNOB: value}
-    assert p8_state_at_activation_mode(environment) == "OFF"
+    assert p8_state_at_activation_mode(environment) == "BIND"
 
 
-@pytest.mark.parametrize(("value", "mode"), (("ON", "ON"), ("on", "ON"), (" On ", "ON"), ("BIND", "BIND"),
-                                             (" bind ", "BIND")))
-def test_bind_and_on(value, mode):
-    assert p8_state_at_activation_mode({KNOB: value}) == mode
+@pytest.mark.parametrize("value", ("OFF", "off", " Off "))
+def test_a_stale_off_reads_as_bind_with_a_warning(caplog, value):
+    """r205: OFF is no longer a mode - a value left in an environment binds at activation and says so once."""
+    with caplog.at_level(logging.WARNING):
+        assert p8_state_at_activation_mode({KNOB: value}) == "BIND"
+    lines = [record.getMessage() for record in caplog.records if "P8_STATE_AT_ACTIVATION" in record.getMessage()]
+    assert len(lines) == 1 and "value=OFF ignored" in lines[0] and "mode=BIND" in lines[0]
+
+
+@pytest.mark.parametrize("value", ("ON", "on", " On "))
+def test_on(value):
+    assert p8_state_at_activation_mode({KNOB: value}) == "ON"
 
 
 @pytest.mark.parametrize("value", ("RECORD", "YES", "1", "true"))
@@ -89,7 +99,7 @@ def test_the_process_environment_is_the_default(monkeypatch):
     _set(monkeypatch, KNOB, "ON")
     assert p8_state_at_activation_mode() == "ON"
     _set(monkeypatch, KNOB, None)
-    assert p8_state_at_activation_mode() == "OFF"
+    assert p8_state_at_activation_mode() == "BIND"
 
 
 # --- _v3_role_binding ------------------------------------------------------------------------------------------------
@@ -110,27 +120,19 @@ def _binding_fakes(monkeypatch, *, released):
     return waits, looks
 
 
+@pytest.mark.parametrize("state", (None, "BIND", "ON"))
 @pytest.mark.parametrize("kind", (MARKET_STATE, FLOW))
-def test_off_market_state_and_flow_wait_for_a_released_window(monkeypatch, kind):
-    waits, looks = _binding_fakes(monkeypatch, released=())
-    template = _binding(FIRST_WINDOW)
-    for arguments in ({}, {"state_at_activation": "OFF"}):
-        chosen = roles_module._v3_role_binding(object(), template, {}, threading.Event(), kind, **arguments)
-        assert chosen.window_id == RELEASED_WINDOW
-    assert waits == [FIRST_WINDOW, FIRST_WINDOW] and looks == []
-
-
-@pytest.mark.parametrize("state", ("BIND", "ON"))
-@pytest.mark.parametrize("kind", (MARKET_STATE, FLOW))
-def test_on_binds_the_attached_template_when_nothing_is_released(monkeypatch, caplog, kind, state):
+def test_market_state_and_flow_bind_the_attached_template_when_nothing_is_released(monkeypatch, caplog, kind, state):
+    """r205: the default (no `state_at_activation`) is BIND; the role never waits for the first release."""
     waits, looks = _binding_fakes(monkeypatch, released=())
     template = _binding(FIRST_WINDOW)
     bundle = {"v3_authorities": {}}
     provider = object()
     before = datetime.now(UTC)
+    arguments = {} if state is None else {"state_at_activation": state}
     with caplog.at_level(logging.WARNING):
-        chosen = roles_module._v3_role_binding(
-            provider, template, bundle, threading.Event(), kind, state_at_activation=state)
+        chosen = roles_module._v3_role_binding(provider, template, bundle, threading.Event(), kind, **arguments)
+    state = state or "BIND"
     assert chosen is template and waits == []
     assert len(looks) == 1 and looks[0]["binding"] is template and looks[0]["bundle"] is bundle
     assert looks[0]["provider"] is provider and before <= looks[0]["available_at"] <= datetime.now(UTC)
@@ -149,7 +151,7 @@ def test_on_uses_a_released_window_exactly_as_before(monkeypatch, caplog, kind):
     assert "bound=RELEASED_WINDOW" in caplog.text
 
 
-@pytest.mark.parametrize("state", ("OFF", "ON"))
+@pytest.mark.parametrize("state", (None, "BIND", "ON"))
 def test_ingress_takes_the_template_either_way(monkeypatch, state):
     waits, looks = _binding_fakes(monkeypatch, released=())
     template = _binding(FIRST_WINDOW)
@@ -158,7 +160,7 @@ def test_ingress_takes_the_template_either_way(monkeypatch, state):
     assert waits == [] and looks == []
 
 
-def test_on_never_changes_another_kind(monkeypatch):
+def test_another_kind_still_waits_for_a_released_window(monkeypatch):
     waits, looks = _binding_fakes(monkeypatch, released=())
     roles_module._v3_role_binding(object(), _binding(FIRST_WINDOW), {}, threading.Event(), WINDOW,
                                   state_at_activation="ON")
@@ -238,21 +240,11 @@ def _run_role(monkeypatch, kind, environment, *, released=(), role_error=None):
                            looks=looks, state=state, closed=closed, template=template)
 
 
+@pytest.mark.parametrize("state", (None, "OFF", "BIND", "ON"))
 @pytest.mark.parametrize("kind", (MARKET_STATE, FLOW))
-@pytest.mark.parametrize("environment", ({}, {KNOB: "OFF"}))
-def test_role_off_runs_at_the_released_window_as_before(monkeypatch, kind, environment):
-    run = _run_role(monkeypatch, kind, environment)
-    assert run.error is None and run.result["status"] == "COMPLETE"
-    assert run.waits == [FIRST_WINDOW] and run.looks == []
-    assert [binding.window_id for binding, _state in run.ran] == [RELEASED_WINDOW]
-    assert [name for name, _evidence in run.observed] == ["BOUND_TO_E", "BOUND_TO_E"]
-    assert run.observed[1][1] == {"target_window_id": str(RELEASED_WINDOW)}
-
-
-@pytest.mark.parametrize("state", ("BIND", "ON"))
-@pytest.mark.parametrize("kind", (MARKET_STATE, FLOW))
-def test_role_on_runs_at_the_first_attach_with_the_attached_template(monkeypatch, kind, state):
-    run = _run_role(monkeypatch, kind, {KNOB: state})
+def test_role_runs_at_the_first_attach_with_the_attached_template(monkeypatch, kind, state):
+    """r205: unset (the live compose after the key's removal), a stale OFF, BIND and ON all bind at activation."""
+    run = _run_role(monkeypatch, kind, {} if state is None else {KNOB: state})
     assert run.error is None and run.result["status"] == "COMPLETE"
     assert run.waits == [] and len(run.looks) == 1
     (binding, session_state), = run.ran
@@ -280,7 +272,7 @@ def test_role_on_failure_row_names_the_bound_window(monkeypatch, kind):
     assert run.failures == [(FIRST_WINDOW, kind)] and run.closed == [True]
 
 
-@pytest.mark.parametrize("state", ("OFF", "ON"))
+@pytest.mark.parametrize("state", ("OFF", "BIND", "ON"))
 def test_ingress_role_is_unchanged(monkeypatch, state):
     run = _run_role(monkeypatch, INGRESS, {KNOB: state})
     assert run.error is None and run.waits == [] and run.looks == []
@@ -341,7 +333,7 @@ def test_resident_snapshot_targets_come_from_the_session_not_the_bound_window(mo
 
 # --- options_journal_start_point (a real SQLite journal) ------------------------------------------------------------
 
-def test_off_and_bind_never_read_the_journal(monkeypatch):
+def test_unset_off_and_bind_never_read_the_journal(monkeypatch):
     _set(monkeypatch, KNOB, None)
     assert options_journal_start_point(object()) is None
     for state in ("OFF", "BIND"):
@@ -392,7 +384,7 @@ def _flow(monkeypatch, tmp_path, knob, journal_age, **kwargs):
     return r67b._flow(monkeypatch, tmp_path, first_frame=None, late_start=True, journal_age=journal_age, **kwargs)
 
 
-def test_flow_off_and_bind_late_start_as_before(monkeypatch, tmp_path):
+def test_flow_unset_off_and_bind_late_start_as_before(monkeypatch, tmp_path):
     for knob in (None, "OFF", "BIND"):
         _world, outcome, session, late_reads = _flow(monkeypatch, tmp_path, knob, r67b.YOUNG)
         assert session.start.offset == 5 and session.start.reason == WARMING_LATE_START

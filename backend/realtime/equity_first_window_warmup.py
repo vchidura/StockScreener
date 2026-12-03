@@ -10,8 +10,9 @@ Nov 30 E:14:35 released 14:35:15 and published 14:37:52 (~157 s) against ~55-75 
 `REALTIME_V2_TICKER_PROJECTION_SHARDS` >= 2 the per-ticker state lives in the shard workers (one pair each); live runs
 serial (the switch is unset), so the scheduler process is the one that computes the first window.
 
-What the warm-up computes (`REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP=ON`)
----------------------------------------------------------------------
+What the warm-up computes (permanent since r205, Dec 3; was REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP=ON on the Equity
+scheduler, live from Dec 1; the key is no longer read and a value still set is ignored)
+---------------------------------------------------------------------------------------------------------------------
 Started by the scheduler once today's scope (cohort) exists, not before open - 25 min (the previous session's close
 recovery stops then), in a background thread of the scheduler process, at most once per cohort, read-only:
 
@@ -93,7 +94,6 @@ from uuid import UUID
 
 import exchange_calendars
 
-WARMUP_SWITCH = "REALTIME_V2_EQUITY_FIRST_WINDOW_WARMUP"
 LOG_EVENT = "equity_first_window_warmup"
 # Not before the previous session's close recovery stops (scheduler COMPLETED_SESSION_RECOVERY_LEAD): no other window
 # of this process runs while the warm-up does, and a pair of the previous cohort can no longer be used.
@@ -105,15 +105,6 @@ NICE_INCREMENT = 10
 STATEMENT_TIMEOUT_CAP_MS = 300_000  # the window's own statement timeout
 TERMINAL = frozenset({"ADOPTED", "ABANDONED", "FAILED", "DISCARDED", "SKIPPED"})
 DEPTH_FROM_SWITCH = object()
-
-
-def warmup_mode(environ=None) -> str:
-    """OFF (unset) or ON; anything else is refused like the other OFF|ON knobs (the scheduler treats it as OFF)."""
-    raw = (os.environ if environ is None else environ).get(WARMUP_SWITCH)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in ("OFF", "ON"):
-        raise ValueError(f"{WARMUP_SWITCH} must be OFF or ON, not {raw!r}")
-    return value
 
 
 class WarmupAbandoned(RuntimeError):
@@ -400,15 +391,6 @@ class FirstWindowWarmup:
         """Called on every scheduler tick before the due windows: starts the warm-up for this cohort when it is due."""
         try:
             if cohort_id in self._decided:
-                return
-            try:
-                mode = warmup_mode(self._environ)
-            except ValueError as error:
-                self._decided.add(cohort_id)
-                self._emit("SKIPPED", cohort_id=str(cohort_id), session=str(session), reason="INVALID_SWITCH",
-                           error=str(error)[:200])
-                return
-            if mode != "ON":
                 return
             from .ticker_projection_shards import ticker_projection_shards
 

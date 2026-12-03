@@ -2644,13 +2644,7 @@ def load_advanced_options_page_release_cursor(
         raise ValueError("Advanced Options page artifact kind is invalid")
     checked = _utc(available_by, "available_by")
     exact_cutoff = _utc(release_cutoff, "release_cutoff")
-    from .read_cache_v2 import read_cache_v2_enabled
-
-    if not read_cache_v2_enabled():
-        verified = _verified_page_release_cursor(
-            cursor, cohort_id=cohort_id, checked=checked, release_id=release_id, exact_cutoff=exact_cutoff)
-        return None if verified is None else _page_release_answer(verified, artifact_kind, checked)
-    # Dec 1 (r202): a release's rows and page snapshots never change once published, so its verified payloads are
+    # Dec 1 (r202 read cache v2, permanent since r205; REALTIME_V2_API_READ_CACHE_V2 is no longer read): a release's rows and page snapshots never change once published, so its verified payloads are
     # kept by (cohort, release, cutoff). Each read gets its own copy of the page it reads, and the release is visible
     # only from its cutoff, as the statement below makes it.
     key = (str(cohort_id), str(release_id), exact_cutoff)

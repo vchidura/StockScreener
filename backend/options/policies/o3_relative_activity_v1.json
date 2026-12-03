@@ -1,0 +1,26 @@
+{
+  "version": "o3-relative-activity-v1",
+  "description": "G106 W5 follow-up, r206, Dec 4 2026: O3 credit verticals judged with the REST broad-scan route's RELATIVE_ACTIVITY rule in place of O1's day volume / prior OI >= 3, RECORD only. Evidence: rollout/r204/w2w5-replay/W5_DTE_RATIO_20261203.md (Nov 27 / Nov 30 / Dec 1: x3 0 distinct pairs at 7-30 DTE, this rule 18 on 8 names with the legacy baseline). Seeds, not calibrated thresholds; candidate existence, not quality.",
+  "applied": false,
+  "execution_permission": false,
+  "rule": "per O3 pair, the leg source the producer's evaluate picks (O1 event source first, else the REST activity source; the highest day volume / prior OI) passes when its trailing ~15-minute volume reaches the P99 15-minute volume of its baseline bucket (options_broad_selector.relative_test, volume only). Trailing volume = the window's rolling checkpoints' cumulative volumes through options_broad_selector.trailing_activity (a start checkpoint 780-1,020 s back, scaled to 900 s, unavailable in the session's first 15 minutes). Bucket = options_broad_selector.Baseline.bucket: same underlying, call / put, 30-minute New York slot of the trailing window's midpoint, DTE group, the selector's lookup with no delta passed (MONEYNESS, then POOLED scaled by the name's volume), at least minimum_sessions sessions. Every other part of O1's activity rule stays (OI > 0, dated prior-session OI, source age 30 minutes, causal clocks), and every other O3 check decides as today (direction by the canonical 30m trend, leg floors, pricing, credit, invalidation and shorts beyond it, stale marks, 2 per underlying).",
+  "variants": [
+    {"name": "O3_RELATIVE_ACTIVITY_7_30", "minimum_dte": 7, "maximum_dte": 30, "sources": "O1_REST"}
+  ],
+  "baseline": {
+    "file": "rb_relative_baseline_legacy_v1.json",
+    "sha256": "1f1e3cdadb8b410c1a022e645409a67b9f02b03e49da4f0ea54411d7cb0d6e9d",
+    "sha256_of": "the canonical hash of the parsed file (contracts.canonical_sha256); must equal the broad selector policy's baseline_sha256",
+    "minimum_sessions": 10,
+    "own_baseline": "rb_relative_baseline_own_v1.json is not used (provisional, < 10 sessions until ~Dec 9; in-sample for the W5 replay days)"
+  },
+  "test": "P99",
+  "basis": "VOLUME_ONLY",
+  "delta": "NOT_PASSED",
+  "checkpoint_lookback_seconds": 1080,
+  "read_timeout_ms": 2000,
+  "keep_per_underlying": 2,
+  "budget_ms": 3000,
+  "listed": 12,
+  "on": "refused at start: ON needs a new O3 credit policy version (o3_options_first_credit_v3, activity basis RELATIVE_ACTIVITY_P99), because ActivityFinding / CanonicalTrendSignalDecision pin O1's ACTIVITY_POLICY"
+}

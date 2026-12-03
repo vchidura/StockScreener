@@ -30,7 +30,10 @@ def generation_of(snapshot):
     return snapshot.payload["context"]["cohort"]["generation"]
 
 
-def run_compute(monkeypatch, projection, store):
+def run_compute(monkeypatch, projection, store, splits=None):
+    """r205: the page split is permanent and the compute stage writes the new slow parts after the screening
+    generation; ScreeningStore holds screening generations only, so the split is recorded here instead (its writer
+    is pinned by test_ticker_page_split_dec1)."""
     compute = object.__new__(RealtimeProcessDatabase)
     compute._process_plan = MagicMock(role=RealtimeDatabaseRole.COMPUTE)
     inputs = ticker_fixture()
@@ -54,6 +57,9 @@ def run_compute(monkeypatch, projection, store):
     monkeypatch.setattr(
         ticker_repository, "persist_screening_generation_cursor",
         lambda cursor, generation: persist_screening_generation_cursor(cursor, generation, values_executor=store.values))
+    recorded = [] if splits is None else splits
+    monkeypatch.setattr(ticker_repository, "_split_cycle_pages",
+                        lambda inputs, projection, **options: recorded.append((projection, options)))
     return lambda: compute_realtime_ticker_cycle(compute, cohort_id=inputs.cohort_id)
 
 
@@ -71,9 +77,13 @@ def test_the_projection_exposes_the_complete_generation_its_workspaces_name():
 
 
 def test_compute_persists_the_generation_once_and_a_replay_changes_nothing(monkeypatch):
-    projection, inputs, store = ticker_projection(), ticker_fixture(), ScreeningStore()
-    cycle = run_compute(monkeypatch, projection, store)()
+    projection, inputs, store, splits = ticker_projection(), ticker_fixture(), ScreeningStore(), []
+    cycle = run_compute(monkeypatch, projection, store, splits)()
     generation = projection.screening_generation
+    # The compute stage splits the pages once, after the generation is persisted, writing through the compute role.
+    ((split_projection, options),) = splits
+    assert split_projection.screening_generation is None and split_projection.snapshots == projection.snapshots
+    assert options["stage"] == "compute" and options["database"] is not None
     assert list(store.generations) == [str(generation.generation_id)] and store.current == str(generation.generation_id)
     assert len(store.rows[str(generation.generation_id)]) == 9
     # The cycle no longer carries the (large) generation, and every workspace is exactly what was projected.

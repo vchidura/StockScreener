@@ -396,7 +396,7 @@ def test_request_log_writes_one_line_per_request_with_times(caplog):
         client.get("/api/realtime/health")
     finally:
         logger.removeHandler(handler)
-    assert installed == {"response_cache": True, "request_log": True}
+    assert installed == {"response_cache": True, "request_log": True, "read_cache_v2": True}  # r205: v2 permanent
     assert [(line["route"], line["status"], line["cache"]) for line in lines] == [
         ("/api/tickers", 200, "MISS"), ("/api/tickers", 200, "HIT")]
     assert set(lines[0]) == {"event", "method", "route", "status", "ms", "db_ms", "slot_wait_ms", "tx", "cache"}

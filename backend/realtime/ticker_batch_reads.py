@@ -8,12 +8,9 @@ cold one, and inside every identity check the source-manifest identity validates
 again (21 statements). Nov 27 at 147 names: 291 / 295 transactions and 22-30 s per response-cache miss (live);
 11.9 / 41.9 s warm and 86 / 157 s cold on the idle copy, growing with the universe.
 
-REALTIME_V2_API_BATCH_SET_READS (API role; read at every batch request):
-- unset / blank / OFF: today's per-member reads, unchanged.
-- RECORD: today's answer is served; the set-based read then runs as well and one `API_BATCH_SET_READS_RECORD` line
-  says whether its values and failures are the same, byte for byte, with both timings and the members that differ.
-- ON: the set-based read answers.
-Anything else raises (the batch request answers 503).
+Permanent since r205 (Dec 3; was REALTIME_V2_API_BATCH_SET_READS=ON on the API, live from Nov 28; OFF and RECORD are
+gone, the key is no longer read and a value still set is ignored): the set-based read answers; a repository without
+it, or a read it does not cover, is read per member (`portal_api`).
 
 The set-based read (`read_members`) holds one transaction (one read slot) for the whole cohort:
 - the release pointer once, each member's entry from it (an older release only for a retained member the current
@@ -38,9 +35,7 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from contextlib import contextmanager
-from datetime import datetime
 from uuid import UUID
 
 import exchange_calendars
@@ -57,7 +52,6 @@ from .ticker_projection import TICKER_WORKSPACE_VERSION
 from .ticker_reconstruction import publication_source_cutoff
 from .ticker_references import chart_group_ranges
 
-BATCH_SET_READS_SWITCH = "REALTIME_V2_API_BATCH_SET_READS"
 # Members per chart head read: one statement for 147 cold 5m heads took 20 s on the idle-but-contended copy, and every
 # API statement has a 30 s limit; chunks keep each statement well inside it (a failing chunk fails only its members).
 CHART_HEAD_CHUNK_MEMBERS = 50
@@ -77,14 +71,6 @@ _DRIFT_SQL = (
     + ") AS action_drift FROM unnest(%s::uuid[], %s::timestamptz[], %s::timestamptz[]) WITH ORDINALITY "
     "AS member(security_id, since, until, position)"
 )
-
-
-def batch_set_reads_mode(environ=None) -> str:
-    raw = (os.environ if environ is None else environ).get(BATCH_SET_READS_SWITCH)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in ("OFF", "RECORD", "ON"):
-        raise ValueError(f"{BATCH_SET_READS_SWITCH} must be OFF, RECORD or ON, not {raw!r}")
-    return value
 
 
 def _store_quote_lateral_sql(by_instrument: bool) -> str:
@@ -424,13 +410,13 @@ class _Batch:
                 except Exception:  # noqa: BLE001
                     logger.warning("Equity store quote unavailable for %s", member["payload"]["ticker"])
                     member["stored"] = None
-        if running is not None and getattr(self.repository, "_live_1m_quotes", False):
+        if running is not None:  # r202 live 1m quotes, permanent since r205
             self._live_1m(running, logger)
         for ticker, member in self.pending.items():
             self.values[ticker] = member["stored"] if member["stored"] is not None else member["payload"]["quote"]
 
     def _live_1m(self, running, logger):
-        """Dec 1 (r202, REALTIME_V2_API_LIVE_1M_QUOTES=ON): `read`'s 1m layer for every member in one statement
+        """Dec 1 (r202 live 1m quotes, permanent since r205): `read`'s 1m layer for every member in one statement
         (LIVE_1M_SQL over all the members' instruments): a member's answer becomes the newest final 1m close when it
         is newer (`_live_1m_quote_value`). A failing statement or member keeps its answer, as its own read would."""
         from .ticker_repository import LIVE_1M_SQL, _live_1m_quote_value, _session_bounds
@@ -590,32 +576,17 @@ def read_members(repository, tickers, contract, *, available_by, cohort_id, read
     return values, failed
 
 
-def record_line(contract, read_mode, tickers, today, set_based, today_seconds, set_seconds) -> str:
-    """The RECORD line: whether the set-based answer equals today's, byte for byte, and where it differs."""
-    same = json.dumps(list(today), default=str) == json.dumps(list(set_based), default=str)
-    members = list(dict.fromkeys(tickers))
-    differing = [ticker for ticker in members
-                 if (today[0].get(ticker), today[1].get(ticker)) != (set_based[0].get(ticker), set_based[1].get(ticker))]
-    return "API_BATCH_SET_READS_RECORD " + json.dumps(dict(
-        contract=contract, read_mode=read_mode, members=len(members), equal=same, differing=len(differing),
-        differing_members=differing[:20], today_ms=round(today_seconds * 1000, 1),
-        set_ms=round(set_seconds * 1000, 1), at=datetime.now().astimezone().isoformat(),
-    ), separators=(",", ":"))
-
-
 # ---- r202 (Dec 1): the batch reads from the release's TICKER_QUOTES_V1 snapshot (`read_members_compact`)
 #
 # Every Equity window publishes new workspace snapshots for every member, so the first batch read after a publication
-# loaded every payload again (Nov 30 live: 45-50 s at 147 names). With REALTIME_V2_TICKER_QUOTES_SNAPSHOT=ON the
-# window also publishes TICKER_QUOTES_V1 (`ticker_projection.produce_realtime_ticker_quotes_snapshot`): per member the
-# payload fields the quote and the 5m chart reads take, with the member's workspace snapshot id and hashes.
+# loaded every payload again (Nov 30 live: 45-50 s at 147 names). Every window also publishes TICKER_QUOTES_V1
+# (`ticker_projection.produce_realtime_ticker_quotes_snapshot`, permanent since r205): per member the payload fields
+# the quote and the 5m chart reads take, with the member's workspace snapshot id and hashes.
 #
-# REALTIME_V2_API_BATCH_READ_MODEL (API role; read at every batch request):
-# - unset / blank / OFF: the batch reads as before (REALTIME_V2_API_BATCH_SET_READS decides how).
-# - RECORD: that answer is served; this read then runs as well and one `API_BATCH_READ_MODEL_RECORD` line says
-#   whether its values and failures are the same, byte for byte, with both timings.
-# - ON: this read answers; a release without the snapshot, a read it does not cover, or any error answers as before.
-# Anything else raises (the batch request answers 503).
+# Permanent since r205 (Dec 3; was REALTIME_V2_API_BATCH_READ_MODEL=ON on the API, live from Dec 1; OFF and RECORD are
+# gone, the key is no longer read and a value still set is ignored): this read answers the batch reads; a release
+# without the snapshot, a read it does not cover, or any error other than a full read slot answers with the
+# set-based read (`read_members`).
 #
 # The read is `read_members`' set-based read with one step replaced: the release pointer, every member's entry, the
 # identity statement, the source-manifest identity, the security revisions and the corporate-action drift run as
@@ -627,19 +598,10 @@ def record_line(contract, read_mode, tickers, today, set_based, today_seconds, s
 # transaction. `_Batch.quotes` / `_Batch.charts` then answer unchanged. What the snapshot path does not repeat at read
 # time: `_load_snapshot`'s first-load evidence checks (setup evidence refs and bodies), which neither contract serves.
 
-BATCH_READ_MODEL_SWITCH = "REALTIME_V2_API_BATCH_READ_MODEL"
 QUOTES_SNAPSHOT_CACHE_SIZE = 4
 _QUOTES_SNAPSHOT_KEY = "PLATFORM"
 _QUOTES_UNUSABLE = ("UNUSABLE",)  # cached for a snapshot id that failed verification (its content never changes)
 _READ_MODEL_NOTES = {"cache": None}
-
-
-def batch_read_model_mode(environ=None) -> str:
-    raw = (os.environ if environ is None else environ).get(BATCH_READ_MODEL_SWITCH)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in ("OFF", "RECORD", "ON"):
-        raise ValueError(f"{BATCH_READ_MODEL_SWITCH} must be OFF, RECORD or ON, not {raw!r}")
-    return value
 
 
 def _quotes_snapshot_sql() -> str:
@@ -864,28 +826,8 @@ def read_members_compact(repository, tickers, contract, *, available_by, cohort_
     return values, failed
 
 
-def read_model_record_line(contract, read_mode, tickers, today, compact, today_seconds, compact_seconds,
-                           report) -> str:
-    """The RECORD line: whether the snapshot read's answer equals today's, byte for byte, where it differs, and why
-    it did not answer (`reason`) when it returned None."""
-    members = list(dict.fromkeys(tickers))
-    equal, differing = None, []
-    if compact is not None:
-        equal = json.dumps(list(today), default=str) == json.dumps(list(compact), default=str)
-        differing = [ticker for ticker in members
-                     if (today[0].get(ticker), today[1].get(ticker)) != (compact[0].get(ticker), compact[1].get(ticker))]
-    return "API_BATCH_READ_MODEL_RECORD " + json.dumps(dict(
-        contract=contract, read_mode=read_mode, members=len(members), served=compact is not None,
-        reason=report.get("reason"), snapshot_id=report.get("snapshot_id"),
-        compact_members=report.get("compact_members"), payload_members=report.get("payload_members"),
-        equal=equal, differing=len(differing), differing_members=differing[:20],
-        today_ms=round(today_seconds * 1000, 1), compact_ms=round(compact_seconds * 1000, 1),
-        at=datetime.now().astimezone().isoformat(),
-    ), separators=(",", ":"))
-
-
 def note_read_model(report) -> None:
-    """ON: one warning per release and reason when the snapshot read did not answer, and one per snapshot when some
+    """One warning per release and reason when the snapshot read did not answer, and one per snapshot when some
     members were read from their payloads (the next window's snapshot normally covers them). Never raises."""
     try:
         from .portal_compatibility_repository import BoundedCache

@@ -112,7 +112,7 @@ _CHART_LINEAGE = (
 )
 
 
-# r203 (Dec 1, REALTIME_V2_TICKER_PAGE_SPLIT=ON): a release may name a workspace page by its parts (entry
+# r203 (Dec 1, the page split; permanent since r205): a release may name a workspace page by its parts (entry
 # `representation: SPLIT`). Such a page has no hot row of its own: its fast part (id derived from the page id; it holds
 # the page manifest and `chart_refs`) and its slow part (named by the fast part's `split` header; it holds
 # `evidence_index`) stand for it. Without such an entry the statements above run unchanged.

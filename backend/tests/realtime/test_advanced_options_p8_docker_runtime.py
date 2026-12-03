@@ -645,12 +645,18 @@ def test_flow_volume_reconciler_ignores_contracts_outside_the_scope(monkeypatch)
 
 
 def test_ingress_reconciles_session_without_pending_window(monkeypatch):
-    binding = object()
+    binding = SimpleNamespace(window_id="W-TEMPLATE")
     waited = []
     monkeypatch.setattr(
         roles_module,
         "_wait_v3_binding",
         lambda *_args: waited.append(True),
+    )
+    # r205: MARKET_STATE / FLOW bind at activation (REALTIME_V3_P8_STATE_AT_ACTIVATION=BIND is permanent): with no
+    # window released yet they take the attached template, as INGRESS does, instead of waiting for a release.
+    monkeypatch.setattr(
+        "realtime.advanced_options_p8_production.load_v3_pending_window_bindings",
+        lambda **_kwargs: [],
     )
 
     assert roles_module._v3_role_binding(
@@ -662,14 +668,14 @@ def test_ingress_reconciles_session_without_pending_window(monkeypatch):
     ) is binding
     assert not waited
 
-    roles_module._v3_role_binding(
+    assert roles_module._v3_role_binding(
         object(),
         binding,
         {},
         threading.Event(),
         AdvancedOptionsProcessKind.FLOW,
-    )
-    assert waited == [True]
+    ) is binding
+    assert not waited
 
 
 def test_terminal_journal_reconciliation_is_exact_and_write_free():

@@ -1091,7 +1091,7 @@ def _release_entry(snapshot: RealtimePortalSnapshot, stored) -> dict[str, object
     }
 
 
-# r203 (Dec 1, REALTIME_V2_TICKER_PAGE_SPLIT=ON): a Ticker Workspace page published by its parts. The release still
+# r203 (Dec 1, the page split; permanent since r205): a Ticker Workspace page published by its parts. The release still
 # names the page (its id P, type and key), with `representation: SPLIT`; the catalog rows checked are its fast part
 # (id derived from P, the page manifest) and its slow part. A full entry has no `representation` key.
 def _split_parts(row):
@@ -1140,7 +1140,9 @@ def _entry_rank(entry: Mapping[str, object]) -> tuple[int, datetime]:
 # at the first window. A release that carries none of the job's products is ordered against the generation of the
 # products it competes with (the current release without the job's entries); every carried entry still keeps the
 # newer of the two versions (per-entry rank in the merge), so an older-generation snapshot never replaces a newer one.
-JOB_ORDERING_SNAPSHOT_TYPES = frozenset({"DAILY_STRATEGIES_V1", "DASHBOARD_V1"})
+# Dec 3: the mid-session hourly strategies job publishes the same way (one generation above the windows), so its
+# snapshot is ordered the same way.
+JOB_ORDERING_SNAPSHOT_TYPES = frozenset({"DAILY_STRATEGIES_V1", "DASHBOARD_V1", "HOURLY_STRATEGIES_V1"})
 
 
 def _competing_generation(previous_manifest, previous_generation: int, incoming_types) -> int:

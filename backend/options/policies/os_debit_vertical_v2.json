@@ -1,0 +1,30 @@
+{
+  "version": "os-debit-vertical-v2",
+  "description": "G106 D7 v2 (r206, Dec 3 2026): the OS1 / OS2 debit vertical with more leg marks and chain short legs, RECORD only. The O1 rule (advanced_options_o1_debit_vertical.select_debit_vertical) unchanged, run on (1) the window's watched contracts with each leg marked by the first usable source below, then, when no watched short leg qualifies, (2) the same plus the window's DQ2 chain contracts (rt.option_breadth_current rows the OS lanes read, observed at or before the cutoff, not watched) as short legs. O1's own vertical (o1_debit_vertical_v1.json) is untouched; the v1 OS record fields stay the v1 rule's.",
+  "applied": false,
+  "vertical": {
+    "minimum_dte": 0,
+    "maximum_dte": 60,
+    "minimum_width_fraction": "0.005",
+    "maximum_width_fraction": "0.10",
+    "minimum_return_on_risk": "1.0",
+    "minimum_leg_open_interest": 250,
+    "minimum_leg_day_volume": 100,
+    "source": "o1_debit_vertical_v1.json thresholds, copied (O1's environment overrides do not apply here)"
+  },
+  "marks": {
+    "sources": ["STREAM_NBBO", "STREAM_NBBO_OLDER", "REST_CUTOFF"],
+    "stream_older_maximum_age_seconds": 5,
+    "rule": "STREAM_NBBO = the window's cutoff mark (ADVANCED_NBBO, at most 1 s old at K), always first. Otherwise the youngest of: STREAM_NBBO_OLDER = the stream's last quote at the window barrier (the journal head the window already reads, GOOD, two-sided, sizes and exchanges, this journal generation / stream session / session date, at or before K, at most stream_older_maximum_age_seconds old; the O1DV mark-tolerance rule), and REST_CUTOFF = W1's REST cutoff mark (options_rest_cutoff_mark policy: the window's pinned X5 as-of-K quote, at most its maximum_age_seconds old). Ties go to the stream. A chain contract can only be REST_CUTOFF. Mark = midpoint in every source.",
+    "bound_evidence": "Nov 19-20 O1_DEBIT_VERTICAL_MARKS_RECORD (journal heads, 146 windows): 5 s marks 55-57 % of the contracts the 1 s rule left out and cuts O1DV_LONG_LEG_UNMARKED by 64-67 %; 15 s marks 81-84 % and cuts it by 89-90 %. W1's REST mark uses 5 s too (Dec 1 X5 quotes: 81 % within 5 s). 5 s = one bound for both sources; the record counts what 15 s would add."
+  },
+  "chain_short_leg": {
+    "enabled": true,
+    "when": "no watched short leg qualifies (O1DV_NO_FURTHER_OTM_WATCHED_CONTRACT, a short-leg reason or O1DV_NO_SHORT_WITHIN_WIDTH_POLICY on the watched contracts)",
+    "liquidity": "the chain row's open interest and day volume against minimum_leg_open_interest / minimum_leg_day_volume",
+    "mark": "REST_CUTOFF only (the chain contract is not streamed)"
+  },
+  "long_leg_from_chain": "an OS contract the window does not watch (O1DV_LONG_LEG_NOT_WATCHED) is taken from the chain rows the same way (REST_CUTOFF mark, chain liquidity)",
+  "exit": "SESSION_CLOSE",
+  "on": "not offered: REALTIME_V3_OS_DEBIT_VERTICAL=ON is refused at the window start (see advanced_options_os_debit_vertical.ON_NOT_BUILT)"
+}

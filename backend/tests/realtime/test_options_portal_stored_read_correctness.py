@@ -396,6 +396,17 @@ def test_expired_checksum_valid_page_is_served_with_stale_metadata():
     assert cursor.parameters[1:3] == (str(RELEASE), release_cutoff)
 
 
+@pytest.fixture(autouse=True)
+def _no_kept_page_release():
+    """r205: the Options page payloads of a verified release are kept per (cohort, release, cutoff) permanently (read
+    cache v2); tests that reuse one release id must not see another test's verified release."""
+    import realtime.advanced_options_projection as projection
+
+    projection._PAGE_RELEASE_CACHE.clear()
+    yield
+    projection._PAGE_RELEASE_CACHE.clear()
+
+
 def test_stale_page_checksum_corruption_remains_fail_closed():
     rows, release_cutoff = _retained_page_rows()
     corrupt = deepcopy(rows)

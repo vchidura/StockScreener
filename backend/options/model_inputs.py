@@ -44,6 +44,11 @@ TREASURY_CURVE_URL = (
     "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
     "pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value={year}"
 )
+# r206 (Dec 3 2026): the Atom feed above answers HTTP 404 + an HTML page since about Dec 1; the same dataset is
+# published on the same host as a weekly rolling file (current week only) - see parse_treasury_yield_xml.
+TREASURY_YIELD_XML_URL = (
+    "https://home.treasury.gov/sites/default/files/interest-rates/yield.xml"
+)
 TREASURY_TENORS = {
     "BC_1MONTH": 30,
     "BC_1_5MONTH": 45,
@@ -232,6 +237,94 @@ def parse_treasury_curve(
             ))
     if not parsed:
         raise ValueError("Treasury curve response contains no rates")
+    return _treasury_observations(parsed, received=received, source_observed_at=source_observed_at)
+
+
+_YIELD_XML_MONTHS = {
+    "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+    "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+
+
+def _yield_xml_text(node) -> str:
+    return "" if node is None or node.text is None else node.text.strip()
+
+
+def parse_treasury_yield_xml(
+    xml: str,
+    *,
+    received_at: datetime,
+    source_observed_at: datetime | None = None,
+) -> tuple[RiskFreeRateObservation, ...]:
+    """r206 (Dec 3 2026): the Daily Treasury Par Yield Curve from the weekly rolling file TREASURY_YIELD_XML_URL
+    (root QR_BC_CM, one G_NEW_DATE per business day of the current week). Same dataset, tenor map, rate/100, row
+    identity and source (`us_treasury_par_yield_v1`) as the Atom feed parse; the hashed payload also carries
+    "feed": "yield_xml", so a row's digest names the document it came from. Only the per-day curves under
+    LIST_G_WEEK_OF_MONTH/G_WEEK_OF_MONTH/LIST_G_NEW_DATE/G_NEW_DATE are read: the weekly SUM_/AVERAGE_ fields and the
+    CF_/CP_ year and all-time high/low blocks are ignored. NEW_DATE (MM-DD-YYYY) is the rate date and must agree with
+    BID_CURVE_DATE (DD-MON-YY) when present; a date flagged BOND_MKT_UNAVAIL=Y is skipped (an empty tenor is skipped
+    field by field, so an incomplete day never passes the 14-tenor check downstream). The file carries no
+    publication time, so `source_observed_at` is the caller's (HTTP Last-Modified when usable), else the receipt."""
+    received = _utc(received_at)
+    observed = received if source_observed_at is None else _utc(source_observed_at)
+    root = ElementTree.fromstring(xml)
+    if root.tag != "QR_BC_CM":
+        raise ValueError("Treasury yield.xml root is not QR_BC_CM")
+    parsed: list[tuple[date, int, float, dict[str, object]]] = []
+    seen: set[date] = set()
+    for day in root.findall(
+        "LIST_G_WEEK_OF_MONTH/G_WEEK_OF_MONTH/LIST_G_NEW_DATE/G_NEW_DATE"
+    ):
+        date_text = _yield_xml_text(day.find("NEW_DATE"))
+        if not date_text:
+            continue
+        try:
+            rate_date = datetime.strptime(date_text, "%m-%d-%Y").date()
+        except ValueError as exc:
+            raise ValueError("Treasury yield.xml NEW_DATE is not MM-DD-YYYY") from exc
+        bid_text = _yield_xml_text(day.find("BID_CURVE_DATE")).upper()
+        if bid_text:
+            parts = bid_text.split("-")
+            if (len(parts) != 3 or parts[1] not in _YIELD_XML_MONTHS
+                    or not parts[0].isdigit() or not parts[2].isdigit()
+                    or (int(parts[0]), _YIELD_XML_MONTHS[parts[1]], 2000 + int(parts[2]))
+                    != (rate_date.day, rate_date.month, rate_date.year)):
+                raise ValueError("Treasury yield.xml BID_CURVE_DATE and NEW_DATE disagree")
+        if rate_date in seen:
+            raise ValueError("Treasury yield.xml repeats a curve date")
+        seen.add(rate_date)
+        if _yield_xml_text(day.find("LIST_G_BC_CAT/G_BC_CAT/BOND_MKT_UNAVAIL")).upper() in {
+            "Y", "YES", "TRUE", "1",
+        }:
+            continue
+        categories = day.findall("LIST_G_BC_CAT/G_BC_CAT")
+        if len(categories) != 1:
+            raise ValueError("Treasury yield.xml curve date has no single G_BC_CAT")
+        for field, tenor_days in TREASURY_TENORS.items():
+            text = _yield_xml_text(categories[0].find(field))
+            if not text:
+                continue
+            annual_rate = float(text) / 100.0
+            if not math.isfinite(annual_rate):
+                raise ValueError("Treasury rate must be finite")
+            parsed.append((
+                rate_date,
+                tenor_days,
+                annual_rate,
+                {"rate_date": rate_date.isoformat(), "field": field, "value": text,
+                 "feed": "yield_xml"},
+            ))
+    if not parsed:
+        raise ValueError("Treasury yield.xml contains no rates")
+    return _treasury_observations(parsed, received=received, source_observed_at=observed)
+
+
+def _treasury_observations(
+    parsed: list[tuple[date, int, float, dict[str, object]]],
+    *,
+    received: datetime,
+    source_observed_at: datetime | None,
+) -> tuple[RiskFreeRateObservation, ...]:
     latest_date = max(row[0] for row in parsed)
     results = []
     for rate_date, tenor_days, annual_rate, payload in parsed:

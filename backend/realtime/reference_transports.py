@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Protocol
 from urllib.parse import quote, urlsplit
+from xml.etree import ElementTree
 
 from http_client import get_session
 from market_events import (
@@ -14,7 +15,7 @@ from market_events import (
     FomcCalendarSnapshot,
     parse_fomc_calendar,
 )
-from options.model_inputs import TREASURY_CURVE_URL
+from options.model_inputs import TREASURY_CURVE_URL, TREASURY_YIELD_XML_URL
 from provider_endpoints import REST_BASE_URL, REST_HOSTS
 
 from .reference_adapters import (
@@ -136,12 +137,13 @@ class _BoundedReferenceTransport:
             self._rows,
         )
 
-    def _get(
+    def _get_response(
         self,
         url: str,
         params: Mapping[str, str],
         headers: Mapping[str, str],
     ) -> ReferenceHttpResponse:
+        """The bounded request (host, request and byte limits) with any HTTP status; `_get` adds the status checks."""
         parsed = urlsplit(url)
         if parsed.scheme != "https" or parsed.hostname != self.allowed_host:
             raise ValueError("reference request must remain on its approved HTTPS host")
@@ -157,6 +159,15 @@ class _BoundedReferenceTransport:
         self._generation_response_bytes += response_bytes
         if self._generation_response_bytes > self.limits.maximum_total_bytes:
             raise ValueError("reference transport exceeded its total byte limit")
+        return response
+
+    def _get(
+        self,
+        url: str,
+        params: Mapping[str, str],
+        headers: Mapping[str, str],
+    ) -> ReferenceHttpResponse:
+        response = self._get_response(url, params, headers)
         if response.status_code == 403:
             raise ProviderEntitlementUnavailable(
                 "reference provider entitlement unavailable"
@@ -517,6 +528,116 @@ class TreasuryReferenceTransport(_BoundedReferenceTransport):
             return response.body.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError("Treasury curve response is not UTF-8") from exc
+
+    def fetch_feed(self, feed: str, year: int) -> "TreasuryFeedDocument":
+        """r206: one bounded request to one Treasury curve document. An answer that is not a usable document of
+        that feed (non-200, an HTML page, not UTF-8, not XML, the wrong XML root) raises TreasuryFeedError whose
+        message names the cause, e.g. "Treasury Atom feed HTTP 404 text/html (57457 bytes)". Errors of the request
+        itself (network, request / byte / time budget, authorization) propagate unchanged, as from fetch_xml."""
+        if year < 2000 or year > 2100:
+            raise ValueError("Treasury curve year is outside the supported range")
+        if feed == TREASURY_FEED_ATOM:
+            url = TREASURY_CURVE_URL.format(year=year)
+        elif feed == TREASURY_FEED_YIELD_XML:
+            url = TREASURY_YIELD_XML_URL
+        else:
+            raise ValueError("unknown Treasury curve feed")
+        label = TREASURY_FEED_LABELS[feed]
+        response = self._get_response(
+            url,
+            {},
+            {"User-Agent": "StockScreener/1.0 realtime-reference"},
+        )
+        content_type = _treasury_content_type(response)
+        size = len(response.body)
+        if response.status_code != 200:
+            raise TreasuryFeedError(
+                f"Treasury {label} HTTP {response.status_code} {content_type} ({size} bytes)"
+            )
+        try:
+            text = response.body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise TreasuryFeedError(
+                f"Treasury {label} HTTP 200 {content_type} body is not UTF-8 ({size} bytes)"
+            ) from exc
+        # Judged by the body, not the header: a feed body served with an odd Content-Type still parses as before.
+        if _looks_like_html(response.body):
+            raise TreasuryFeedError(
+                f"Treasury {label} HTTP 200 {content_type} is an HTML page, not a curve document ({size} bytes)"
+            )
+        try:
+            root = ElementTree.fromstring(text)
+        except ElementTree.ParseError as exc:
+            raise TreasuryFeedError(
+                f"Treasury {label} HTTP 200 {content_type} body is not XML ({size} bytes)"
+            ) from exc
+        expected_root = _TREASURY_FEED_ROOTS[feed]
+        if root.tag != expected_root:
+            raise TreasuryFeedError(
+                f"Treasury {label} HTTP 200 XML root {_safe_header_text(root.tag)} is not {expected_root}"
+            )
+        return TreasuryFeedDocument(
+            feed=feed,
+            text=text,
+            content_type=content_type,
+            last_modified=_response_header(response, "last-modified"),
+        )
+
+
+TREASURY_FEED_ATOM = "atom"
+TREASURY_FEED_YIELD_XML = "yield_xml"
+TREASURY_FEED_LABELS = {
+    TREASURY_FEED_ATOM: "Atom feed",
+    TREASURY_FEED_YIELD_XML: "yield.xml",
+}
+_TREASURY_FEED_ROOTS = {
+    TREASURY_FEED_ATOM: "{http://www.w3.org/2005/Atom}feed",
+    TREASURY_FEED_YIELD_XML: "QR_BC_CM",
+}
+
+
+class TreasuryFeedError(ValueError):
+    """A Treasury feed answered, but not with a usable curve document; the message names the cause."""
+
+
+@dataclass(frozen=True, slots=True)
+class TreasuryFeedDocument:
+    feed: str
+    text: str
+    content_type: str
+    last_modified: str | None
+
+
+def _response_header(response: ReferenceHttpResponse, name: str) -> str | None:
+    for key, value in response.headers or ():
+        if str(key).lower() == name:
+            return str(value)
+    return None
+
+
+def _safe_header_text(value: str) -> str:
+    kept = "".join(
+        character for character in str(value)
+        if character.isalnum() or character in "/.+-_{}:"
+    )
+    return kept[:80] or "unknown"
+
+
+def _looks_like_html(body: bytes) -> bool:
+    head = body[:512].lstrip().lower()
+    return head.startswith(b"<!doctype html") or head.startswith(b"<html")
+
+
+def _treasury_content_type(response: ReferenceHttpResponse) -> str:
+    """The response's media type (no parameters), or one sniffed from the body when the header is absent."""
+    header = _response_header(response, "content-type")
+    if header:
+        return _safe_header_text(header.split(";", 1)[0].strip().lower())
+    if _looks_like_html(response.body):
+        return "text/html"
+    if response.body[:512].lstrip().startswith(b"<"):
+        return "xml"
+    return "unknown"
 
 
 def build_live_reference_service(

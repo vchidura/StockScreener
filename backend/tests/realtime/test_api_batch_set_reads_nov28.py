@@ -1,7 +1,10 @@
 """Nov 28 2026 (fix session, P1-3): the batch routes' set-based read equals the per-member reads.
 
 The in-memory store of the ticker vertical slice answers the per-ticker statements; `SetStore` answers the set
-statements by asking it once per member, so both paths read the same rows."""
+statements by asking it once per member, so both paths read the same rows.
+
+r205 (Dec 3): the set-based read is permanent (REALTIME_V2_API_BATCH_SET_READS is no longer read); the OFF / RECORD
+route tests and the switch-parsing test are gone, a value still set is ignored."""
 import json
 import logging
 from contextlib import contextmanager
@@ -23,7 +26,7 @@ from tests.realtime.test_ticker_vertical_slice import (
 from realtime.ticker_projection import produce_realtime_ticker_workspace_summary
 import realtime.ticker_repository as ticker_repository
 
-SWITCH = batch_reads.BATCH_SET_READS_SWITCH
+SWITCH = "REALTIME_V2_API_BATCH_SET_READS"  # r205: no longer read; a value still set is ignored
 
 
 class SetStore(TickerStore):
@@ -179,36 +182,26 @@ def test_uncovered_reads_return_none_so_the_route_reads_per_member():
 
 @pytest.mark.parametrize("path", ["/api/stocks/quotes", "/api/stocks/session-bars"])
 @pytest.mark.parametrize("read_mode", ["retained", "current", "session_close"])
-def test_routes_answer_byte_for_byte_the_same_with_the_switch_off_record_and_on(monkeypatch, caplog, path, read_mode):
+def test_routes_answer_byte_for_byte_the_same_whatever_the_retired_key_says(monkeypatch, caplog, path, read_mode):
+    """r205: the set-based read answers with the key unset; OFF, RECORD or an invalid value left in the environment
+    is ignored (same body, never a 503, no RECORD line)."""
     bodies = {}
-    for mode in ("OFF", "RECORD", "ON"):
-        monkeypatch.setenv(SWITCH, mode)
+    for mode in (None, "OFF", "RECORD", "yes"):
+        if mode is None:
+            monkeypatch.delenv(SWITCH, raising=False)
+        else:
+            monkeypatch.setenv(SWITCH, mode)
         app, _, _ = _app()
         with TestClient(app, raise_server_exceptions=False) as client:
             with caplog.at_level(logging.WARNING):
                 response = client.get(path, params=dict(cohort_id=str(COHORT_ID), read_mode=read_mode))
         bodies[mode] = (response.status_code, response.content)
-    assert bodies["OFF"] == bodies["RECORD"] == bodies["ON"]
-    lines = [record.getMessage() for record in caplog.records if "API_BATCH_SET_READS_RECORD" in record.getMessage()]
-    if read_mode == "session_close":
-        assert not lines  # not covered: per member only
-    else:
-        assert len(lines) == 1 and json.loads(lines[0].split(" ", 1)[1])["equal"] is True
+    assert bodies[None][0] == (503 if read_mode == "session_close" else 200)  # the fixture has no closing view
+    assert bodies[None] == bodies["OFF"] == bodies["RECORD"] == bodies["yes"]
+    assert not [record for record in caplog.records if "API_BATCH_SET_READS_RECORD" in record.getMessage()]
 
 
-def test_the_switch_reads_off_record_on_and_refuses_anything_else(monkeypatch):
-    assert batch_reads.batch_set_reads_mode({}) == "OFF"
-    assert batch_reads.batch_set_reads_mode({SWITCH: " record "}) == "RECORD"
-    assert batch_reads.batch_set_reads_mode({SWITCH: "on"}) == "ON"
-    with pytest.raises(ValueError):
-        batch_reads.batch_set_reads_mode({SWITCH: "yes"})
-    monkeypatch.setenv(SWITCH, "yes")
-    app, _, _ = _app()
-    with TestClient(app, raise_server_exceptions=False) as client:
-        assert client.get("/api/stocks/quotes", params=dict(cohort_id=str(COHORT_ID))).status_code == 503
-
-
-def test_a_failing_set_read_is_the_batch_503_and_off_never_calls_it(monkeypatch):
+def test_a_failing_set_read_is_the_batch_503(monkeypatch):
     app, _, reader = _app()
     calls = []
 
@@ -218,13 +211,11 @@ def test_a_failing_set_read_is_the_batch_503_and_off_never_calls_it(monkeypatch)
 
     monkeypatch.setattr(reader, "read_batch", broken)
     with TestClient(app, raise_server_exceptions=False) as client:
-        monkeypatch.setenv(SWITCH, "OFF")
-        assert client.get("/api/stocks/quotes", params=dict(cohort_id=str(COHORT_ID))).status_code == 200
-        assert calls == []
-        monkeypatch.setenv(SWITCH, "RECORD")  # RECORD never changes today's answer
-        assert client.get("/api/stocks/quotes", params=dict(cohort_id=str(COHORT_ID))).status_code == 200
-        monkeypatch.setenv(SWITCH, "ON")
+        monkeypatch.delenv(SWITCH, raising=False)
         assert client.get("/api/stocks/quotes", params=dict(cohort_id=str(COHORT_ID))).status_code == 503
+        monkeypatch.setenv(SWITCH, "OFF")  # r205: ignored, the set-based read still answers (here: fails)
+        assert client.get("/api/stocks/quotes", params=dict(cohort_id=str(COHORT_ID))).status_code == 503
+    assert len(calls) == 2
 
 
 def test_the_single_identity_statement_is_unchanged():

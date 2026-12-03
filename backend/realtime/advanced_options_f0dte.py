@@ -1431,6 +1431,22 @@ def _run(mode, policy, state, *, provider, binding, rolling, marks, flow_environ
         _OUTPUTS[cutoff.isoformat()] = output
         for key in sorted(_OUTPUTS)[:-4]:
             _OUTPUTS.pop(key, None)
+    # r206 row 7: REALTIME_V3_F0DTE_RELATIVE_ACTIVITY=RECORD only (OFF returns at once: no read, no line), after the
+    # lane's output is handed over: today's activity test and the relative rule side by side, one F0DTE_ACTIVITY_RECORD
+    # line; never raises, changes nothing.
+    # r206 row 6: REALTIME_V3_F0DTE_GAMMA_LABELS=RECORD only (OFF returns at once): the would-alerts and activity
+    # candidates noted for the window's alert-context record (labels only, no gate); memory only. Neither call can
+    # fail F0DTE (both never raise; the guard covers an import).
+    try:
+        from .advanced_options_alert_context import note_f0dte_alert_context
+        from .advanced_options_f0dte_activity import record_f0dte_activity
+
+        record_f0dte_activity(provider, result=result, rolling=rolling, cohort_id=control.cohort_id,
+                              session_date=session_date, cutoff=cutoff, contracts=contracts, prior_alerts=prior,
+                              f0dte_policy=policy)
+        note_f0dte_alert_context(cutoff, result, cohort_id=control.cohort_id, session_close=session_close)
+    except Exception:  # noqa: BLE001
+        pass
     return output
 
 

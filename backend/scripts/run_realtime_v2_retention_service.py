@@ -71,7 +71,13 @@ from realtime.retention_maintenance import (  # noqa: E402
 )
 from realtime.security_v2 import build_role_names_v2  # noqa: E402
 from realtime.session_archive import SESSION_KINDS, ArchiveIdentity  # noqa: E402
-from realtime.session_archive_repository import PostgresSessionArchiveRepository  # noqa: E402
+from realtime.session_archive_repository import (  # noqa: E402
+    FINALIZE_DRAIN_OFF,
+    FINALIZE_DRAIN_ON,
+    FINALIZE_DRAIN_SETTING,
+    PostgresSessionArchiveRepository,
+    finalize_drain_mode,
+)
 from realtime.session_archive_worker import SessionArchiveWorker  # noqa: E402
 from realtime.statistics_maintenance import (  # noqa: E402
     STATISTICS_INTERVAL_SECONDS,
@@ -80,6 +86,9 @@ from realtime.statistics_maintenance import (  # noqa: E402
 
 UTC = timezone.utc
 LOCK_NAME = "realtime-v2-retention-service-v1"
+# r206 maint (row 3): REALTIME_V2_RETENTION_FINALIZE_DRAIN ships OFF / RECORD; ON is parsed but refused at start until
+# one RECORD session has named the transactions that hold a pending detach (RECORD before ON).
+FINALIZE_DRAIN_ON_ALLOWED = False
 DEFAULT_INTERVAL_SECONDS = 3600
 DEFAULT_MAXIMUM_STATUS_AGE_SECONDS = 7200
 DEFAULT_FAILURE_THRESHOLD = 2
@@ -597,17 +606,30 @@ def _wait_until_next_cycle(
     return True
 
 
+def finalize_drain_at_start(environ=None) -> str:
+    """The detach drain mode for this start (r206): OFF / RECORD; ON refused while FINALIZE_DRAIN_ON_ALLOWED is False."""
+    mode = finalize_drain_mode(environ)
+    if mode == FINALIZE_DRAIN_ON and not FINALIZE_DRAIN_ON_ALLOWED:
+        raise SystemExit(
+            f"{FINALIZE_DRAIN_SETTING}=ON is refused in r206: run RECORD for one session first "
+            "(retention_detach_lock_wait lines name what holds a pending detach)"
+        )
+    return mode
+
+
 def _build_cycle(
     args: argparse.Namespace,
     app_connect: RoleConnectionFactory,
     admin_connect: RoleConnectionFactory,
     *,
     clock: Callable[[], datetime] = _now,
+    finalize_drain: str = FINALIZE_DRAIN_OFF,
 ) -> RetentionMaintenanceCycle:
     timeout = f"{args.statement_timeout_seconds}s"
     archive_repository = PostgresSessionArchiveRepository(
         admin_connect,
         statement_timeout=timeout,
+        finalize_drain=finalize_drain,
     )
     return RetentionMaintenanceCycle(
         AppPartitionMaintenance(app_connect, args.partition_relation),
@@ -615,6 +637,7 @@ def _build_cycle(
             PostgresPartitionRetentionRepository(
                 admin_connect,
                 statement_timeout=timeout,
+                finalize_drain=finalize_drain,
             ),
             clock=clock,
         ),
@@ -665,11 +688,14 @@ def main(argv=None) -> int:
         )
         print(json.dumps(payload, indent=2, sort_keys=True))
         return code
+    finalize_drain = finalize_drain_at_start()
     with closing(app_connect()):
         pass
     with closing(admin_connect()):
         pass
-    cycle = _build_cycle(args, app_connect, admin_connect)
+    cycle = _build_cycle(args, app_connect, admin_connect, finalize_drain=finalize_drain)
+    if finalize_drain != FINALIZE_DRAIN_OFF:
+        print(json.dumps({"retention_finalize_drain": finalize_drain}), file=sys.stderr, flush=True)
     stop = threading.Event()
     if args.continuous:
         def request_stop(signum, _frame):

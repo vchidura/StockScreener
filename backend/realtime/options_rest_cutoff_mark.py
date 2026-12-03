@@ -48,6 +48,11 @@ What the window does (RECORD)
        publication freshness and monitoring for REST-marked legs (`rest_mark_publication_hold`), and the replay
        acceptance of W1 |
 Anything else stops the window service at start.
+
+r206 (D7, Dec 3 2026): while D7's v2 legs run (REALTIME_V3_OS_DEBIT_VERTICAL=RECORD and
+REALTIME_V3_OS_DEBIT_VERTICAL_V2=RECORD) the window runs this module's v2 policy (`options_rest_cutoff_mark_v2.json`,
+`active_policy`): v1 plus feed.os_vertical, under which the OSDV requests of the OS_PACKAGE_LEG source are D7 v2's own
+`needs` (bounded per window) instead of v1's. Everything else is v1's; otherwise this module runs v1 exactly as before.
 """
 from __future__ import annotations
 
@@ -74,6 +79,9 @@ VERSION = "rest-cutoff-mark-record-v1"
 MARK_SOURCE = "REST_CUTOFF"
 STREAM_MARK_SOURCE = "STREAM_NBBO"
 POLICY_PATH = Path(__file__).resolve().parents[1] / "options" / "policies" / "options_rest_cutoff_mark_v1.json"
+# r206 D7: v1 + feed.os_vertical (the OS debit verticals' legs from D7 v2), used while D7's v2 legs run
+# (`active_policy_path`); otherwise everything here runs v1 exactly as before.
+POLICY_V2_PATH = Path(__file__).resolve().parents[1] / "options" / "policies" / "options_rest_cutoff_mark_v2.json"
 LINE_BYTE_LIMIT = 15_000
 LIST_LIMIT = 30
 
@@ -130,6 +138,7 @@ class RestMarkPolicy:
     o1_requests_maximum: int
     route_strikes_per_expiry: int = 1
     max_unique_contracts: int = 20
+    os_vertical: Mapping | None = None  # r206 v2 feed.os_vertical; None = v1's OSDV feed
 
 
 def policy_from_document(document: Mapping) -> RestMarkPolicy:
@@ -168,10 +177,17 @@ def policy_from_document(document: Mapping) -> RestMarkPolicy:
     strikes = feed.get("route_strikes_per_expiry")
     if type(strikes) is not int or not 1 <= strikes <= 10:
         raise ValueError("REST cutoff mark policy: feed.route_strikes_per_expiry must be a whole number in [1, 10]")
+    os_vertical = feed.get("os_vertical")  # r206 v2 only; v1 has none (validated exactly as before)
+    if os_vertical is not None:
+        maximum = os_vertical.get("requests_maximum") if isinstance(os_vertical, Mapping) else None
+        if type(maximum) is not int or not 0 <= maximum <= contracts:
+            raise ValueError("REST cutoff mark policy: feed.os_vertical.requests_maximum must be a whole number in "
+                             f"[0, {contracts}] (feed.max_unique_contracts)")
+        os_vertical = {"requests_maximum": maximum}
     return RestMarkPolicy(version=str(document["version"]), sha256=canonical_sha256(dict(document)),
                           document=dict(document), maximum_age_seconds=age, record_ages=tuple(ages),
                           priority=priority, o1_requests_maximum=o1_maximum, route_strikes_per_expiry=strikes,
-                          max_unique_contracts=contracts)
+                          max_unique_contracts=contracts, os_vertical=os_vertical)
 
 
 _POLICY_CACHE: dict = {}
@@ -185,6 +201,19 @@ def load_policy(path: Path | str = POLICY_PATH) -> RestMarkPolicy:
     return cached
 
 
+def active_policy_path(environ: Mapping[str, str] | None = None) -> Path:
+    """r206 D7: the v2 policy while D7's v2 legs run (REALTIME_V3_OS_DEBIT_VERTICAL=RECORD and
+    REALTIME_V3_OS_DEBIT_VERTICAL_V2=RECORD: D7 v2 names the OS legs), else v1. An invalid D7 value gives v1 here (the
+    D7 start check refuses it)."""
+    from .advanced_options_os_debit_vertical import os_debit_vertical_v2_enabled
+
+    return POLICY_V2_PATH if os_debit_vertical_v2_enabled(environ) else POLICY_PATH
+
+
+def active_policy(environ: Mapping[str, str] | None = None) -> RestMarkPolicy:
+    return load_policy(active_policy_path(environ))
+
+
 def prepare_rest_cutoff_mark(environ: Mapping[str, str] | None = None) -> RestCutoffMarkMode:
     """The window service's start check (raises when the setting cannot run). OFF: nothing is read. ON: refused (not
     built). RECORD: the policy file must load and X5 must be RECORD (it holds the quotes)."""
@@ -194,7 +223,7 @@ def prepare_rest_cutoff_mark(environ: Mapping[str, str] | None = None) -> RestCu
         return mode
     if mode is RestCutoffMarkMode.ON:
         raise ValueError(ON_NOT_BUILT)
-    load_policy()
+    load_policy(active_policy_path(environment))
     from .options_rest_cutoff_quotes import SETTING as X5_SETTING, RestCutoffQuotesMode, rest_cutoff_quotes_mode
 
     if rest_cutoff_quotes_mode(environment) is not RestCutoffQuotesMode.RECORD:
@@ -211,7 +240,7 @@ def log_rest_cutoff_mark_setting(mode: RestCutoffMarkMode, emit: Callable = _emi
     if mode is RestCutoffMarkMode.OFF:
         return
     try:
-        policy = load_policy()
+        policy = active_policy()
         emit(SETTING_EVENT, {"mode": mode.value, "setting": SETTING, "version": VERSION, "applied": False,
                              "policy": policy.document, "policy_sha256": policy.sha256, "mark_source": MARK_SOURCE})
     except Exception:  # noqa: BLE001 - a setting line never stops the service (the start check already ran)
@@ -716,6 +745,27 @@ class WindowMarkContext:
             legs.append(_ticker(short.contract_ticker))
         return legs
 
+    def _feed_os_vertical(self, requests: list, counts: Counter) -> None:
+        """r206 v2: one OS_PACKAGE_LEG request per OS invocation whose D7 v2 vertical still needs REST marks (its
+        `needs`, legs with a fresh streamed mark dropped), deduplicated by legs, at most
+        feed.os_vertical.requests_maximum a window (the rest counted, not offered)."""
+        from .options_rest_cutoff_quotes import PromotionRequest
+
+        limit = int(self.policy.os_vertical["requests_maximum"])
+        seen: set = set()
+        for detector, outcome in os_vertical_outcomes(self.bundle):
+            needs = tuple(getattr(getattr(outcome, "v2", None), "needs", ()) or ())
+            legs = tuple(leg for leg in (_ticker(value) for value in needs) if leg and leg not in self.marked)
+            if not legs or legs in seen:
+                continue
+            seen.add(legs)
+            if counts["osdv_requests"] >= limit:
+                counts["osdv_requests_not_offered"] += 1
+                continue
+            requests.append(PromotionRequest(SOURCE_OS_LEG, f"OSDV:{detector}:{outcome.signal_id}", legs, 1))
+            counts["osdv_requests"] += 1
+            counts["osdv_legs"] += len(legs)
+
     def kept_signals(self) -> list[tuple[str, int]]:
         return sorted({(_ticker(entry.get("underlyer")), int(entry.get("direction")))
                        for entry in self.entries.values() if entry.get("underlyer") and entry.get("direction")})
@@ -743,14 +793,18 @@ class WindowMarkContext:
                 if legs:
                     requests.append(PromotionRequest(SOURCE_OS_LEG, f"ARM:{detector}:{signal_id}", tuple(legs), 2))
                     counts["os_arm_requests"] += 1
-            for detector, outcome in os_vertical_outcomes(self.bundle):
-                if outcome.reason not in UNLOCKABLE or not outcome.contract_ticker:
-                    continue
-                legs = self._needs(view, outcome.contract_ticker)
-                if legs:
-                    requests.append(PromotionRequest(SOURCE_OS_LEG, f"OSDV:{detector}:{outcome.signal_id}",
-                                                     tuple(legs), 1))
-                    counts["osdv_requests"] += 1
+            if self.policy.os_vertical is not None:
+                # r206 v2 (REALTIME_V3_OS_DEBIT_VERTICAL not OFF): D7 v2's needs, bounded per window.
+                self._feed_os_vertical(requests, counts)
+            else:
+                for detector, outcome in os_vertical_outcomes(self.bundle):
+                    if outcome.reason not in UNLOCKABLE or not outcome.contract_ticker:
+                        continue
+                    legs = self._needs(view, outcome.contract_ticker)
+                    if legs:
+                        requests.append(PromotionRequest(SOURCE_OS_LEG, f"OSDV:{detector}:{outcome.signal_id}",
+                                                         tuple(legs), 1))
+                        counts["osdv_requests"] += 1
             # W3: the RB9 route's expression contracts of the kept OS1 signals.
             picks = route_picks(self.kept_signals(), self.rows, session_date=self.session_date, cutoff=self.cutoff,
                                 route_policy=self.route_policy, dte_of=self.dte_of)
@@ -899,7 +953,7 @@ def window_context(provider, plan, preflight, *, mode: RestCutoffMarkMode, polic
             inputs, reason = load_o1_vertical_inputs_guarded(unit.cursor, plan)
     except Exception as error:  # noqa: BLE001
         reason = f"INPUTS_READ_FAILED:{type(error).__name__}"
-    return WindowMarkContext(plan, preflight, policy=policy or load_policy(), mode=mode, inputs=inputs,
+    return WindowMarkContext(plan, preflight, policy=policy or active_policy(), mode=mode, inputs=inputs,
                              inputs_reason=reason)
 
 
@@ -955,6 +1009,7 @@ def record_window(context: WindowMarkContext | None, provider, plan, *, window_i
 
 
 __all__ = [
+    "POLICY_V2_PATH", "active_policy", "active_policy_path",
     "ChainContract", "FEED_SOURCES", "LegView", "MARK_SOURCE", "RECORD_EVENT", "RestCutoffMarkMode", "RestMark",
     "RestMarkPolicy", "RestMarks", "SETTING", "WindowMarkContext", "arm_reasons", "chain_contracts", "is_marked",
     "leg_view", "load_policy", "log_rest_cutoff_mark_setting", "mark_summary", "marked_tickers",

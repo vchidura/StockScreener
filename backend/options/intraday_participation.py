@@ -633,14 +633,19 @@ def _liquidity_gate(stock):
         formula_id=CANONICAL_TREND_SOURCE_POLICY.liquidity_formula_id, comparator="PRESENT", actual_float=value)
 
 
-def assess_canonical_trend(source, stock, *, direction, market_cutoff, decision_at):
-    """Return (finding, disposition, reasons, gates, valid_until) for the V35 O1 stock trend check."""
+def assess_canonical_trend(source, stock, *, direction, market_cutoff, decision_at, activity=None):
+    """Return (finding, disposition, reasons, gates, valid_until) for the V35 O1 stock trend check.
+
+    `activity` (G106 W5 follow-up, r206, RECORD only): a finding precomputed by another activity rule (its own detector
+    policy; it carries disposition, reasons and valid_until) used in place of O1's participation rule. Not passed (every
+    caller today): O1's rule, exactly as before."""
     if direction not in (-1, 1) or isinstance(direction, bool):
         raise ValueError("an explicit stock thesis direction is required")
     source = ActivitySource.model_validate_json(source.canonical_json())
     if market_cutoff.utcoffset() is None or decision_at.utcoffset() is None or market_cutoff > decision_at:
         raise ValueError("canonical trend cutoffs must be aware and causal")
-    finding = detect_option_participation(source, market_cutoff=market_cutoff, decision_at=decision_at)
+    finding = (detect_option_participation(source, market_cutoff=market_cutoff, decision_at=decision_at)
+               if activity is None else activity)
     reasons = list(finding.reasons)
     disposition = "CONFIRMED" if finding.disposition == "DETECTED" else finding.disposition
     valid_until = finding.valid_until

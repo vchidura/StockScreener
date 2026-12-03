@@ -13,23 +13,18 @@ every check keep reading it in process), and a pure function cuts it into
 `compose_page(slow, fast)` rebuilds the page payload; the page keeps its id (`page_snapshot_id` of the composed digest
 and the fast part's manifest digest) and every pin, member list and digest that names it.
 
-REALTIME_V2_TICKER_PAGE_SPLIT (Equity scheduler, publication retry and API; read where it is used):
-- unset / blank / OFF: nothing is split, nothing new is written; the API reads full pages as before and composes only
-  pages a release names `representation: SPLIT` (a release an ON writer made).
-- DUAL: the window writes full pages as today plus every fast part and every new slow part (release entries stay
-  full); the API serves full pages and compares a composed page with every full page it loads (log line
-  `ticker_page_split_shadow`).
-- ON: the window writes fast parts and new slow parts instead of full pages; the release names each page with
-  `representation: SPLIT`; a ticker whose split failed publishes its full page. The API serves composed pages where
-  the parts exist (log `ticker_page_split_read source=COMPOSED|FULL_FALLBACK`).
-Anything else raises (a window fails before any write, the API refuses to start), as the other REALTIME_V2_* switches.
+Permanent since r205 (Dec 3 2026; was REALTIME_V2_TICKER_PAGE_SPLIT=ON on the Equity scheduler and the API, live from
+Dec 2; the OFF and DUAL modes are gone, the key is no longer read and a value still set is ignored): the window writes
+fast parts and new slow parts instead of full pages; the release names each page with `representation: SPLIT`; a
+ticker whose split failed publishes its full page. The API serves composed pages where the parts exist and reads the
+full pages of releases written before the split (Dec 1 and older) or of a failed split (log
+`ticker_page_split_read source=COMPOSED|FULL|FULL_FALLBACK|UNAVAILABLE`).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
-import os
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -41,8 +36,6 @@ from .contracts import canonical_sha256
 from .portal_projection import RealtimePortalSnapshot, _jsonb_stable, build_portal_snapshot
 from .preflight import ProviderTier
 
-TICKER_PAGE_SPLIT_SWITCH = "REALTIME_V2_TICKER_PAGE_SPLIT"
-SPLIT_MODES = ("OFF", "DUAL", "ON")
 # Kept equal to ticker_projection.TICKER_WORKSPACE_VERSION (a test pins it); not imported, so the release writer can
 # use this module without loading the projection.
 WORKSPACE_SNAPSHOT_TYPE = "TICKER_WORKSPACE_V1"
@@ -95,15 +88,6 @@ logger = logging.getLogger(__name__)
 
 class PageSplitError(ValueError):
     """A page that cannot be split exactly (its ticker then publishes the full page)."""
-
-
-def ticker_page_split_mode(environ=None) -> str:
-    """`REALTIME_V2_TICKER_PAGE_SPLIT`: unset, blank or OFF -> "OFF"; DUAL; ON. Anything else raises."""
-    raw = (os.environ if environ is None else environ).get(TICKER_PAGE_SPLIT_SWITCH)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in SPLIT_MODES:
-        raise ValueError(f"{TICKER_PAGE_SPLIT_SWITCH} must be OFF, DUAL or ON, not {raw!r}")
-    return value
 
 
 def fast_snapshot_id(page_snapshot_id) -> UUID:
@@ -514,7 +498,7 @@ def split_cycle_pages(snapshots) -> CycleSplit:
 class _KnownSlowParts:
     """Slow part ids this process has seen committed in the catalog (by the compute stage, or found there), for the
     current cohort only. It only saves the existence check of the next window; a wrong entry would make the release
-    writer refuse the page (ON) or the API shadow report it (DUAL), never serve a wrong page."""
+    writer refuse the page, never serve a wrong page."""
 
     LIMIT = 8192
 
@@ -566,7 +550,7 @@ def unique_slow_parts(parts):
 
 
 def persist_slow_parts(database, parts, *, cohort_id, should_stop=None) -> dict:
-    """Compute stage (DUAL / ON): write the slow parts the catalog does not hold yet, before publication, in
+    """Compute stage: write the slow parts the catalog does not hold yet, before publication, in
     transactions of SLOW_PART_WRITE_CHUNK. A slow row is inert until a release names a page whose fast part names it;
     an abandoned window leaves inert rows the hot retention drops with their day. Returns the counts for the log."""
     from .portal_projection_repository import persist_portal_snapshot_cursor

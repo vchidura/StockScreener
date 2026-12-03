@@ -486,11 +486,14 @@ def _docker_service_main(argv) -> int | None:
         # D7, OFF / RECORD): an invalid value stops the window service here. The window input snapshot (G102 R93) and
         # the safe stop (G102 R90) are permanent since r189 (were REALTIME_V3_WINDOW_INPUT_SNAPSHOT /
         # REALTIME_V3_WINDOW_SAFE_STOP=ON).
-        from realtime.advanced_options_os_debit_vertical import os_debit_vertical_mode
+        from realtime.advanced_options_os_debit_vertical import os_debit_vertical_mode, prepare_os_debit_vertical
         from realtime.advanced_options_vterm import prepare_vterm
 
         prepare_vterm()
         os_debit_vertical_mode()
+        # r206 D7: ON is refused here (not built: ON_NOT_BUILT); REALTIME_V3_OS_DEBIT_VERTICAL_V2 (OFF / RECORD, the v2
+        # legs) is checked: RECORD needs the vertical at RECORD and loads the v2 policy.
+        prepare_os_debit_vertical()
         # --- end Nov 18 night
         # G106 DIRECTIONAL_DEBIT_SPREAD (Nov 23) is retired in switch batch 2 (was REALTIME_V3_OS_CHAIN_VERTICAL=RECORD;
         # the key is not read any more).
@@ -539,6 +542,27 @@ def _docker_service_main(argv) -> int | None:
         if service_mode:
             log_o3_activity_policy_setting(o3_rest_activity, o3_dte_review)
         # --- end G106 W2 / W5
+        # --- r206 W5 follow-up (Dec 4): REALTIME_V3_O3_RELATIVE_ACTIVITY (OFF / RECORD; ON is refused: needs a new O3
+        # credit policy). An invalid value, a broken policy file or a baseline that is not the broad selector's stops
+        # the window service here; RECORD logs one O3_RELATIVE_ACTIVITY_SETTING line (service mode).
+        from realtime.advanced_options_o3_relative_activity import (
+            log_o3_relative_activity_setting,
+            prepare_o3_relative_activity,
+        )
+
+        o3_relative_activity = prepare_o3_relative_activity()
+        if service_mode:
+            log_o3_relative_activity_setting(o3_relative_activity)
+        # --- end r206 W5 follow-up
+        # --- r206 rows 7 / 6 (Dec 4): REALTIME_V3_F0DTE_RELATIVE_ACTIVITY and REALTIME_V3_F0DTE_GAMMA_LABELS (OFF /
+        # RECORD; ON is refused): an invalid value (or, RECORD, a baseline that is not the broad selector's) stops the
+        # window service here.
+        from realtime.advanced_options_alert_context import prepare_f0dte_gamma_labels
+        from realtime.advanced_options_f0dte_activity import prepare_f0dte_relative_activity
+
+        prepare_f0dte_relative_activity()
+        prepare_f0dte_gamma_labels()
+        # --- end r206 rows 7 / 6
         # --- G106 DQ5 (Nov 21): REALTIME_V3_O3_GEOMETRY (OFF / RECORD): an invalid value stops the window service here
         # (never silently OFF); one O3_GEOMETRY_SETTING line names the mode and policy.
         from realtime.advanced_options_o3_geometry import log_o3_geometry_setting, o3_geometry_mode

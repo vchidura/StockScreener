@@ -1223,6 +1223,12 @@ def test_rehydration_accepts_only_the_publication_role_and_a_cycle_whose_receipt
         return inputs, projection, "summary", "pattern"
 
     monkeypatch.setattr(repository, "_project_ticker_cycle", project)
+    # r205: the page split is permanent; rehydration splits the rebuilt pages (stage "rehydrate") and writes nothing.
+    # The fake projection's pages are placeholders, so the split is recorded instead (pinned by
+    # test_ticker_page_split_dec1::test_rehydration_splits_the_same_way_and_writes_nothing).
+    splits = []
+    monkeypatch.setattr(repository, "_split_cycle_pages",
+                        lambda inputs, projection, **options: splits.append(options) or "parts")
     groups, verified = [], []
     monkeypatch.setattr(repository, "_materialization_write_groups", lambda projection, inputs: iter(groups))
     monkeypatch.setattr(repository, "verify_realtime_equity_materializations_persisted_cursor",
@@ -1234,6 +1240,7 @@ def test_rehydration_accepts_only_the_publication_role_and_a_cycle_whose_receipt
     groups.extend((("workspace-writes",), ("pattern-writes",)))
     cycle = repository.rehydrate_realtime_ticker_cycle(publication, **names, **scope)
     assert (cycle.inputs, cycle.summary, cycle.pattern_publication) == (inputs, "summary", "pattern")
+    assert cycle.page_parts == "parts" and splits == [dict(stage="rehydrate")]
     # Stateless: the long-lived loader and projection state are never touched, and the scope is forwarded as is.
     assert seen == dict(state=None, loader=None, scope=scope)
     # Every evidence group of the rebuilt cycle was checked against the durable rows, read-only.

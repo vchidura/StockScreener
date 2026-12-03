@@ -1150,6 +1150,9 @@ class TickerStore(PortalV2Statements):
             self.result = [dict(action_drift=self.action_drift)]
         elif sql.startswith("SELECT alert_id::text AS alert_id,projection FROM rt.alert_current"):
             self.result = []
+        elif sql.startswith("SELECT snapshot_id FROM rt.snapshot_catalog WHERE snapshot_id=ANY"):
+            # r205: the page split is permanent; its writer asks which slow parts the catalog already holds.
+            self.result = [dict(snapshot_id=value) for value in params[0] if value in self.snapshots]
         else:
             raise AssertionError(f"Unexpected SQL: {sql}")
 
@@ -1658,7 +1661,22 @@ def test_ticker_materialization_requires_separate_publication_role():
         materialize_realtime_ticker_workspace(compute, not_publication)
 
 
+def _full_page_writes(monkeypatch):
+    """r205: the page split is permanent (its writer is pinned by test_ticker_page_split_dec1). The tests below are
+    about the order of evidence, screening and portal writes and about the session-close kept rows, on fake cursors
+    that cannot hold page parts, so here the pages are written whole."""
+    monkeypatch.setattr(ticker_repository, "_split_cycle_pages", lambda *args, **kwargs: None)
+
+    def full(cursor, cycle):
+        for snapshot in cycle.projection.snapshots:
+            ticker_repository.persist_portal_snapshot_cursor(cursor, snapshot)
+        return tuple(cycle.projection.snapshots)
+
+    monkeypatch.setattr(ticker_repository, "_persist_page_parts_cursor", full)
+
+
 def test_ticker_materialization_persists_evidence_before_portal(monkeypatch):
+    _full_page_writes(monkeypatch)
     compute = object.__new__(RealtimeProcessDatabase)
     compute._process_plan = MagicMock(role=RealtimeDatabaseRole.COMPUTE)
     publication = object.__new__(RealtimeProcessDatabase)
@@ -1738,6 +1756,7 @@ def test_session_close_materialization_keeps_summary_and_pattern_only_and_publis
 ):
     from realtime.portal_projection_repository import PortalReleaseReceipt, session_close_snapshot
     from realtime.ticker_projection import PATTERN_WATCH_PUBLICATION_VERSION
+    _full_page_writes(monkeypatch)
     compute = object.__new__(RealtimeProcessDatabase)
     compute._process_plan = MagicMock(role=RealtimeDatabaseRole.COMPUTE)
     publication = object.__new__(RealtimeProcessDatabase)
@@ -1773,15 +1792,17 @@ def test_session_close_materialization_keeps_summary_and_pattern_only_and_publis
     materialize_realtime_ticker_workspace(compute, publication, receipt=receipt, session_close=True,
                                           cohort_id=COHORT_ID)
 
+    # r205: the window's TICKER_QUOTES_V1 is permanent (hot only, in the intraday release).
     assert [row for row in persisted if row[1] is None] == [
         (TICKER_WORKSPACE_VERSION, None)
-    ] * len(inputs.members)
+    ] * len(inputs.members) + [("TICKER_QUOTES_V1", None)]
     assert sorted(row for row in persisted if row[1]) == [
         (PATTERN_WATCH_PUBLICATION_VERSION, RETENTION_HOT_AND_KEPT),
         ("TICKER_WORKSPACE_SUMMARY_V1", RETENTION_HOT_AND_KEPT),
     ]
     assert len(releases) == 2
-    assert len(releases[0][0]) == len(inputs.members) + 2 and releases[0][1] == {}
+    assert len(releases[0][0]) == len(inputs.members) + 3 and releases[0][1] == {}
+    assert releases[0][0][-1].snapshot_type == "TICKER_QUOTES_V1"
     kept = releases[1][0]
     assert sorted(row.snapshot_type for row in kept) == [PATTERN_WATCH_PUBLICATION_VERSION, "TICKER_WORKSPACE_SUMMARY_V1"]
     assert releases[1][1]["release_class"] == "SESSION_CLOSE"
@@ -2310,8 +2331,11 @@ def test_reader_composes_the_charts_and_evidence_the_payload_used_to_embed():
                 cursor, manifest, stored, cohort_id=COHORT_ID, cutoff=OBSERVED_AT)
         assert as_stored_json(compose_evidence(stored["evidence_index"], bodies)) == as_stored_json(
             old_embedded_evidence(snapshot))
-    # Reads only (the G102 A4 head read is a read-only WITH ... SELECT).
-    assert all(sql.startswith(("SELECT", "SET", "WITH candidate AS (SELECT")) for sql in store.statements[start:])
+    # Reads only (the G102 A4 head read is a read-only WITH ... SELECT; r205: a page named in full is first looked up
+    # by its parts inside a savepoint, the split being permanent).
+    assert all(sql.startswith(("SELECT", "SET", "WITH candidate AS (SELECT", "SAVEPOINT ticker_page_split",
+                               "ROLLBACK TO SAVEPOINT ticker_page_split", "RELEASE SAVEPOINT ticker_page_split"))
+               for sql in store.statements[start:])
     assert not any("canonical" in sql or "public." in sql for sql in store.statements)
 
 

@@ -72,13 +72,13 @@ TICKER_EVIDENCE_CHUNK_SIZE = 100
 TICKER_SNAPSHOT_CACHE_SIZE = 512
 # One entry is one interval of one workspace snapshot: up to about 5,900 points (5m), so the entry bound is
 # also the memory bound.
-TICKER_CHART_CACHE_SIZE = 128
-# Dec 1 (r202, REALTIME_V2_API_READ_CACHE_V2=ON): more than two charts per member at 147 members, so the session bars
-# (every member's 5m chart) and the ticker pages no longer evict each other. A 5m chart of ~5,900 points is ~2-2.6 MB of
-# Python objects (~350-440 bytes a point), a 1d chart ~0.1-0.5 MB: ~380 MB for all 147 5m charts, ~830 MB worst case.
-TICKER_CHART_CACHE_SIZE_V2 = 320
-# Dec 1 (r202, READ_CACHE_V2=ON): the summary's member part (evidence references, running-close clock) per summary
-# snapshot; one entry is ~0.1 MB at 147 members.
+# Dec 1 (r202 read cache v2, permanent since r205; was 128 before): more than two charts per member at 147 members, so
+# the session bars (every member's 5m chart) and the ticker pages no longer evict each other. A 5m chart of ~5,900
+# points is ~2-2.6 MB of Python objects (~350-440 bytes a point), a 1d chart ~0.1-0.5 MB: ~380 MB for all 147 5m
+# charts, ~830 MB worst case.
+TICKER_CHART_CACHE_SIZE = 320
+# Dec 1 (r202 read cache v2, permanent since r205): the summary's member part (evidence references, running-close
+# clock) per summary snapshot; one entry is ~0.1 MB at 147 members.
 SUMMARY_MEMBER_CACHE_SIZE = 8
 # r203 (Dec 1): verified slow parts of split pages, keyed by (cohort, ticker, slow part id), with what their first
 # load verified (setup evidence digests, evidence bodies): one cohort's set (147 members) plus slack.
@@ -289,9 +289,9 @@ class TickerCycle:
     projection: object
     summary: object
     pattern_publication: object
-    # r203 (REALTIME_V2_TICKER_PAGE_SPLIT DUAL / ON): the pages' slow and fast parts (`ticker_page_split.CycleSplit`),
-    # in process only like `summary_charts`; None with the switch OFF (and for a cycle built elsewhere: the
-    # publication then splits the pages itself).
+    # r203 (page split, permanent ON since r205): the pages' slow and fast parts (`ticker_page_split.CycleSplit`), in
+    # process only like `summary_charts`; None for a cycle built by a caller that never publishes it, or elsewhere
+    # (the publication then splits the pages itself).
     page_parts: object = None
 
 
@@ -416,23 +416,26 @@ def _materialization_write_groups(projection, inputs):
         )
 
 
-def _page_split_mode():
-    from .ticker_page_split import ticker_page_split_mode
+# r203 (Dec 1): the Ticker Workspace page split, permanent ON since r205 (Dec 3; was REALTIME_V2_TICKER_PAGE_SPLIT=ON
+# on the Equity scheduler and the API, live from Dec 2; OFF and DUAL are gone, the key is no longer read and a value
+# still set is ignored). A window writes each page's fast part and the slow parts the catalog lacks instead of the
+# full page, and the release names the page by its parts (`representation: SPLIT`); a page whose split fails
+# publishes in full. The readers still read full pages (releases written before the split, Dec 1 and older).
+PAGE_SPLIT_MODE = "ON"  # the `mode=` of the `ticker_page_split` lines
 
-    return ticker_page_split_mode()
 
-
-def _split_cycle_pages(inputs, projection, *, mode, stage, database=None, should_stop=None):
-    """r203: the cycle's page parts (DUAL / ON). With `database` (the compute stage) the slow parts the catalog does
-    not hold yet are written now, before publication; rehydration writes nothing (the publication writes what is
-    missing). One `ticker_page_split` line per window and stage."""
+def _split_cycle_pages(inputs, projection, *, stage, database=None, should_stop=None):
+    """r203: the cycle's page parts. With `database` (the compute stage) the slow parts the catalog does not hold yet
+    are written now, before publication; rehydration writes nothing (the publication writes what is missing). One
+    `ticker_page_split` line per window and stage."""
     from .ticker_page_split import log_window_split, persist_slow_parts, split_cycle_pages
 
     split = split_cycle_pages(projection.snapshots)
     counts = {}
     if database is not None:
         counts = persist_slow_parts(database, split.parts, cohort_id=inputs.cohort_id, should_stop=should_stop)
-    log_window_split(mode, cutoff=inputs.cutoff, pages=len(projection.snapshots), split=split, stage=stage, **counts)
+    log_window_split(PAGE_SPLIT_MODE, cutoff=inputs.cutoff, pages=len(projection.snapshots), split=split, stage=stage,
+                     **counts)
     return split
 
 
@@ -446,12 +449,11 @@ def compute_realtime_ticker_cycle(
     market boundary), source_generation and optionally `known_by` (when a bar must have been recorded, not
     before the cutoff; default the cutoff), all forwarded unchanged to the loader.
 
-    r203 (REALTIME_V2_TICKER_PAGE_SPLIT DUAL / ON, `split_pages`): the pages are also split and the slow parts the
-    catalog does not hold yet are written here, after the evidence (an invalid switch value fails before any
-    write). `split_pages=False` (a caller that never publishes the cycle) splits and writes nothing."""
+    r203 (page split, `split_pages`): the pages are also split and the slow parts the catalog does not hold yet are
+    written here, after the evidence. `split_pages=False` (a caller that never publishes the cycle) splits and writes
+    nothing."""
     if not isinstance(compute_database, RealtimeProcessDatabase) or compute_database.process_plan.role is not RealtimeDatabaseRole.COMPUTE:
         raise ValueError("Realtime ticker production requires the target-local COMPUTE role")
-    split_mode = _page_split_mode() if split_pages else "OFF"
     inputs, projection, summary, pattern_publication = _project_ticker_cycle(
         compute_database,
         state=state,
@@ -478,11 +480,11 @@ def compute_realtime_ticker_cycle(
             persist_screening_generation_cursor(cursor, generation)
         # Persisted: do not keep its megabytes of lineage alive until the publication half runs.
         projection = replace(projection, screening_generation=None)
-    if split_mode == "OFF":
+    if not split_pages:
         return TickerCycle(inputs, projection, summary, pattern_publication)
     _projection_checkpoint(should_stop)
-    page_parts = _split_cycle_pages(inputs, projection, mode=split_mode, stage="compute",
-                                    database=compute_database, should_stop=should_stop)
+    page_parts = _split_cycle_pages(inputs, projection, stage="compute", database=compute_database,
+                                    should_stop=should_stop)
     return TickerCycle(inputs, projection, summary, pattern_publication, page_parts)
 
 
@@ -520,7 +522,6 @@ def rehydrate_realtime_ticker_cycle(
     window may be older than what they hold."""
     if not isinstance(publication_database, RealtimeProcessDatabase) or publication_database.process_plan.role is not RealtimeDatabaseRole.PUBLICATION:
         raise ValueError("Realtime ticker rehydration requires the target-local PUBLICATION role")
-    split_mode = _page_split_mode()
     inputs, projection, summary, pattern_publication = _project_ticker_cycle(
         publication_database,
         state=None,
@@ -542,11 +543,9 @@ def rehydrate_realtime_ticker_cycle(
     if generation is not None:
         _require_workspace_generation(inputs, projection.snapshots, generation)
         projection = replace(projection, screening_generation=None)
-    if split_mode == "OFF":
-        return TickerCycle(inputs, projection, summary, pattern_publication)
     # r203: the same deterministic split; nothing is written here (the publication writes missing slow parts).
     return TickerCycle(inputs, projection, summary, pattern_publication,
-                       _split_cycle_pages(inputs, projection, mode=split_mode, stage="rehydrate"))
+                       _split_cycle_pages(inputs, projection, stage="rehydrate"))
 
 
 def publish_realtime_ticker_cycle(
@@ -572,13 +571,11 @@ def publish_realtime_ticker_cycle(
 
 
 def _ticker_quotes_snapshot(cycle):
-    """r202 (Dec 1): the window's TICKER_QUOTES_V1 when REALTIME_V2_TICKER_QUOTES_SNAPSHOT=ON, else None (unset / OFF:
-    nothing is built). A build that fails is logged and skipped - the publication never depends on it; the API then
-    finds no snapshot in the release and reads the payloads as before."""
-    from .ticker_projection import produce_realtime_ticker_quotes_snapshot, ticker_quotes_snapshot_enabled
+    """r202 (Dec 1, permanent since r205): the window's TICKER_QUOTES_V1. A build that fails is logged and skipped
+    (None) - the publication never depends on it; the API then finds no snapshot in the release and reads the
+    payloads."""
+    from .ticker_projection import produce_realtime_ticker_quotes_snapshot
 
-    if not ticker_quotes_snapshot_enabled():
-        return None
     try:
         return produce_realtime_ticker_quotes_snapshot(cycle.inputs, cycle.projection.snapshots, cycle.summary)
     except Exception:  # noqa: BLE001 - a read model never fails the publication it describes
@@ -587,12 +584,11 @@ def _ticker_quotes_snapshot(cycle):
         return None
 
 
-def _persist_page_parts_cursor(cursor, cycle: TickerCycle, *, mode):
-    """r203 (REALTIME_V2_TICKER_PAGE_SPLIT DUAL / ON), inside the publication transaction: the slow parts the catalog
-    does not hold (normally none: the compute stage wrote them; a rehydrated or retried cycle writes them here), then
-    per page its fast part and - DUAL, or a page whose split failed - the full page. Returns the pages as the release
-    names them: ON names a split page by its parts (`RealtimeSplitPagePublication`, entry `representation: SPLIT`),
-    DUAL and a failed split name the full page."""
+def _persist_page_parts_cursor(cursor, cycle: TickerCycle):
+    """r203 (page split), inside the publication transaction: the slow parts the catalog does not hold (normally
+    none: the compute stage wrote them; a rehydrated or retried cycle writes them here), then per page its fast part
+    or - a page whose split failed - the full page. Returns the pages as the release names them: a split page by its
+    parts (`RealtimeSplitPagePublication`, entry `representation: SPLIT`), a failed split by the full page."""
     from .ticker_page_split import (
         WORKSPACE_SNAPSHOT_TYPE, RealtimeSplitPagePublication, log_window_split, split_cycle_pages,
         stored_snapshot_ids_cursor, unique_slow_parts,
@@ -600,7 +596,7 @@ def _persist_page_parts_cursor(cursor, cycle: TickerCycle, *, mode):
 
     snapshots = cycle.projection.snapshots
     split = cycle.page_parts
-    if split is None:  # a cycle built without its parts (another caller, or the switch turned on in between)
+    if split is None:  # a cycle built without its parts (another caller)
         split = split_cycle_pages(snapshots)
     by_page = split.by_page()
     parts = {}
@@ -618,31 +614,26 @@ def _persist_page_parts_cursor(cursor, cycle: TickerCycle, *, mode):
     published = []
     for snapshot in snapshots:
         part = parts.get(str(snapshot.snapshot_id))
-        if part is None or mode == "DUAL":
+        if part is None:
             persist_portal_snapshot_cursor(cursor, snapshot)
-        if part is not None:
+            published.append(snapshot)
+        else:
             persist_portal_snapshot_cursor(cursor, part.fast)
-        published.append(RealtimeSplitPagePublication.of(part) if part is not None and mode == "ON" else snapshot)
-    full_pages = sum(1 for snapshot in snapshots if str(snapshot.snapshot_id) not in parts or mode == "DUAL")
-    log_window_split(mode, cutoff=getattr(cycle.inputs, "cutoff", None), pages=len(snapshots), split=split,
+            published.append(RealtimeSplitPagePublication.of(part))
+    full_pages = sum(1 for snapshot in snapshots if str(snapshot.snapshot_id) not in parts)
+    log_window_split(PAGE_SPLIT_MODE, cutoff=getattr(cycle.inputs, "cutoff", None), pages=len(snapshots), split=split,
                      stage="publish", fast_rows=len(parts), full_pages=full_pages, slow_parts=len(slow),
                      slow_new=len(missing))
     return tuple(published)
 
 
 def persist_realtime_ticker_cycle_cursor(cursor, cycle: TickerCycle, *, session_close=False):
-    # r203: REALTIME_V2_TICKER_PAGE_SPLIT is read first, so an invalid value fails before any write; OFF (unset) writes
-    # and returns exactly what it did before.
-    split_mode = _page_split_mode()
+    # r203 / r205: the pages by their parts (`_persist_page_parts_cursor`), then the summary and Pattern Watch, then
+    # the window's TICKER_QUOTES_V1 (intraday only).
     snapshots, summary = cycle.projection.snapshots, cycle.summary
     pattern_publication = cycle.pattern_publication
     quotes = _ticker_quotes_snapshot(cycle)
-    if split_mode == "OFF":
-        for snapshot in snapshots:
-            persist_portal_snapshot_cursor(cursor, snapshot)
-        pages = snapshots
-    else:
-        pages = _persist_page_parts_cursor(cursor, cycle, mode=split_mode)
+    pages = _persist_page_parts_cursor(cursor, cycle)
     if session_close:
         kept = (
             persist_portal_snapshot_cursor(
@@ -973,9 +964,12 @@ def _store_quote_value(quote, row, running):
     )
 
 
-LIVE_1M_QUOTES_SWITCH = "REALTIME_V2_API_LIVE_1M_QUOTES"
-
-# Dec 1 (r202 read): the running session from its final 1-minute bars. One statement for any number of instruments
+# Dec 1 (r202 read, permanent since r205; was REALTIME_V2_API_LIVE_1M_QUOTES=ON on the API, live from Dec 1; the key
+# is no longer read and a value still set is ignored): during an open XNYS session a quote is the newer of today's
+# answer and the newest final RTH 1-minute bar (`source="1m_live"`, with the day's bar so far in `session_bar`), and
+# the All Tickers / Pattern Watch session lists name `running_session`.
+#
+# The running session from its final 1-minute bars. One statement for any number of instruments
 # (the batch read passes every member, the per-ticker read one): per instrument the session's final RTH 1m bars known by
 # the read clock, from rt.bar_head through its primary key (instrument, interval, bar start), aggregated to the day's
 # bar so far - first open, high, low, last close, volume, bar count, first bar start and last bar end. Parameters:
@@ -995,20 +989,6 @@ LIVE_1M_SQL = (
     "AND head.bar_start>=%s AND head.bar_end<=%s AND head.observed_at<=%s) AS minute "
     "WHERE minute.minute_bars>0 ORDER BY member.position"
 )
-
-
-def live_1m_quotes_enabled(environ=None) -> bool:
-    """`REALTIME_V2_API_LIVE_1M_QUOTES` (API role, read when the repository starts): unset, blank or OFF = every quote
-    and closing-session answer exactly as before. ON = during an open XNYS session a quote is the newer of today's
-    answer and the newest final RTH 1-minute bar (`source="1m_live"`, with the day's bar so far in `session_bar`), and
-    the All Tickers / Pattern Watch session lists name `running_session`. Anything else raises (refuses the start)."""
-    import os
-
-    raw = (os.environ if environ is None else environ).get(LIVE_1M_QUOTES_SWITCH)
-    value = (raw or "").strip().upper() or "OFF"
-    if value not in ("OFF", "ON"):
-        raise ValueError(f"{LIVE_1M_QUOTES_SWITCH} must be OFF or ON, not {raw!r}")
-    return value == "ON"
 
 
 def _session_bounds(running):
@@ -1328,20 +1308,16 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
         super().__init__(cursor_factory, transaction_configured=transaction_configured)
         self._cache_guard = Lock()
         self._snapshot_cache = BoundedCache(TICKER_SNAPSHOT_CACHE_SIZE)
-        # Dec 1 (r202): REALTIME_V2_API_READ_CACHE_V2 and REALTIME_V2_API_LIVE_1M_QUOTES, read once; an invalid value
-        # refuses the start. OFF (unset) = the caches and every answer as before.
-        from .read_cache_v2 import read_cache_v2_enabled
-
-        self._read_cache_v2 = read_cache_v2_enabled()
-        self._live_1m_quotes = live_1m_quotes_enabled()
-        self._chart_cache = BoundedCache(TICKER_CHART_CACHE_SIZE_V2 if self._read_cache_v2 else TICKER_CHART_CACHE_SIZE)
+        # Dec 1 (r202): the read cache v2 sizes and the live 1m quotes are permanent since r205 (their switches
+        # REALTIME_V2_API_READ_CACHE_V2 / REALTIME_V2_API_LIVE_1M_QUOTES are no longer read).
+        self._chart_cache = BoundedCache(TICKER_CHART_CACHE_SIZE)
         self._summary_member_cache = BoundedCache(SUMMARY_MEMBER_CACHE_SIZE)
         self._snapshot_load_locks = {}
         # Nov 24 (serving S1): REALTIME_V2_API_QUOTE_BY_INSTRUMENT, read once; an invalid value refuses the start.
         self._quote_by_instrument = quote_by_instrument_enabled()
-        # r203 (Dec 1): REALTIME_V2_TICKER_PAGE_SPLIT, read once; an invalid value refuses the start. Whatever its value,
-        # a page a release names by its parts (`representation: SPLIT`) is composed; OFF reads full pages as before.
-        self._page_split_mode = _page_split_mode()
+        # r203 (Dec 1; the ON read is permanent since r205, REALTIME_V2_TICKER_PAGE_SPLIT is no longer read): a page a
+        # release names by its parts (`representation: SPLIT`) is composed; a page named in full (Dec 1 and older
+        # releases) is composed from its parts where they exist, else read as stored.
         self._slow_cache = BoundedCache(SLOW_PART_CACHE_SIZE)
         self._split_reads = _SplitReadLog()
         # Nov 25: REALTIME_V2_TICKER_PUBLICATION_GRACE_SECONDS is read at every freshness check; an invalid value
@@ -1394,7 +1370,7 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
     SUMMARY_MEMBER_LOCKS = 16
 
     def _summary_member_lock(self, key):
-        """r204: the lock of one summary's member part (`workspace_publication`, page split switch DUAL / ON)."""
+        """r204: the lock of one summary's member part (`workspace_publication`)."""
         with self._cache_guard:
             locks = getattr(self, "_summary_member_locks", None)
             if locks is None:
@@ -1596,48 +1572,31 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             current = entries[0] if entries else None
             if current is None or datetime.fromisoformat(current["generated_at"]) > cutoff:
                 raise TickerPublicationUnavailable("Ticker has no stored publication for this cohort")
-            from .ticker_page_split import REPRESENTATION_SPLIT, TICKER_PAGE_FAST_VERSION, entry_representation
+            from .ticker_page_split import TICKER_PAGE_FAST_VERSION
 
-            if (entry_representation(current) == REPRESENTATION_SPLIT
-                    or getattr(self, "_page_split_mode", "OFF") != "OFF"):
-                # r203: the closing pages of a cohort whose pages are (or may be) published by their parts: full pages
-                # and fast parts alike (a fast part carries the quote), a fast part standing for its page id.
-                page_id = (
-                    "(CASE WHEN snapshot.snapshot_type=%s THEN (snapshot.payload->'split'->>'page_snapshot_id')::uuid "
-                    "ELSE snapshot.snapshot_id END)"
-                )
-                cursor.execute(
-                    "SELECT DISTINCT ON ((snapshot.payload->'quote'->>'trade_date')::date) "
-                    "(snapshot.payload->'quote'->>'trade_date')::date AS session_date," + page_id + " AS snapshot_id,"
-                    "snapshot.payload->'quote'->>'as_of' AS market_time "
-                    "FROM " + SNAPSHOT_RELATION + " WHERE snapshot.cohort_id=%s "
-                    "AND snapshot.snapshot_type=ANY(%s::text[]) AND snapshot.snapshot_key=%s "
-                    "AND (snapshot.payload->'quote'->>'trade_date')::date BETWEEN %s AND %s "
-                    "AND snapshot.generated_at<=%s "
-                    "AND (snapshot.payload->'quote'->>'as_of')::timestamptz=ANY(%s::timestamptz[]) "
-                    "ORDER BY (snapshot.payload->'quote'->>'trade_date')::date,"
-                    "(" + page_id + "=%s::uuid) DESC,"
-                    "snapshot.generated_at DESC,snapshot.source_generation DESC," + page_id + " LIMIT 21",
-                    (TICKER_PAGE_FAST_VERSION, str(cohort_id), [TICKER_WORKSPACE_VERSION, TICKER_PAGE_FAST_VERSION],
-                     symbol, first, last.date(), cutoff, closes, TICKER_PAGE_FAST_VERSION, current["snapshot_id"],
-                     TICKER_PAGE_FAST_VERSION),
-                )
-            else:
-                cursor.execute(
-                    "SELECT DISTINCT ON ((snapshot.payload->'quote'->>'trade_date')::date) "
-                    "(snapshot.payload->'quote'->>'trade_date')::date AS session_date,snapshot.snapshot_id,"
-                    "snapshot.payload->'quote'->>'as_of' AS market_time "
-                    "FROM " + SNAPSHOT_RELATION + " WHERE snapshot.cohort_id=%s "
-                    "AND snapshot.snapshot_type=%s AND snapshot.snapshot_key=%s "
-                    "AND (snapshot.payload->'quote'->>'trade_date')::date BETWEEN %s AND %s "
-                    "AND snapshot.generated_at<=%s "
-                    "AND (snapshot.payload->'quote'->>'as_of')::timestamptz=ANY(%s::timestamptz[]) "
-                    "ORDER BY (snapshot.payload->'quote'->>'trade_date')::date,"
-                    "(snapshot.snapshot_id=%s::uuid) DESC,"
-                    "snapshot.generated_at DESC,snapshot.source_generation DESC,snapshot.snapshot_id LIMIT 21",
-                    (str(cohort_id), TICKER_WORKSPACE_VERSION, symbol, first, last.date(), cutoff, closes,
-                     current["snapshot_id"]),
-                )
+            # r203 (the split-aware read, the only one since r205): the closing pages of a cohort whose pages are (or
+            # may be) published by their parts: full pages (Dec 1 and older) and fast parts alike (a fast part
+            # carries the quote), a fast part standing for its page id.
+            page_id = (
+                "(CASE WHEN snapshot.snapshot_type=%s THEN (snapshot.payload->'split'->>'page_snapshot_id')::uuid "
+                "ELSE snapshot.snapshot_id END)"
+            )
+            cursor.execute(
+                "SELECT DISTINCT ON ((snapshot.payload->'quote'->>'trade_date')::date) "
+                "(snapshot.payload->'quote'->>'trade_date')::date AS session_date," + page_id + " AS snapshot_id,"
+                "snapshot.payload->'quote'->>'as_of' AS market_time "
+                "FROM " + SNAPSHOT_RELATION + " WHERE snapshot.cohort_id=%s "
+                "AND snapshot.snapshot_type=ANY(%s::text[]) AND snapshot.snapshot_key=%s "
+                "AND (snapshot.payload->'quote'->>'trade_date')::date BETWEEN %s AND %s "
+                "AND snapshot.generated_at<=%s "
+                "AND (snapshot.payload->'quote'->>'as_of')::timestamptz=ANY(%s::timestamptz[]) "
+                "ORDER BY (snapshot.payload->'quote'->>'trade_date')::date,"
+                "(" + page_id + "=%s::uuid) DESC,"
+                "snapshot.generated_at DESC,snapshot.source_generation DESC," + page_id + " LIMIT 21",
+                (TICKER_PAGE_FAST_VERSION, str(cohort_id), [TICKER_WORKSPACE_VERSION, TICKER_PAGE_FAST_VERSION],
+                 symbol, first, last.date(), cutoff, closes, TICKER_PAGE_FAST_VERSION, current["snapshot_id"],
+                 TICKER_PAGE_FAST_VERSION),
+            )
             rows = tuple(cursor.fetchall())
         selected = self._snapshot(
             symbol,
@@ -1775,13 +1734,12 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             data_interval="1d",
             provider_fetch_performed=False,
         )
-        if getattr(self, "_live_1m_quotes", False):
-            # Dec 1 (r202, REALTIME_V2_API_LIVE_1M_QUOTES=ON): the XNYS session open at the read clock, whatever
-            # publication is current (the last close's until today's first window publishes). Additive: the date
-            # pickers keep reading `current_session` / `sessions`; live prices follow this from the open.
-            running_now = _running_session(calendar, cutoff)
-            if running_now is not None:
-                result["running_session"] = running_now
+        # Dec 1 (r202 live 1m quotes): the XNYS session open at the read clock, whatever publication is current (the
+        # last close's until today's first window publishes). Additive: the date pickers keep reading
+        # `current_session` / `sessions`; live prices follow this from the open.
+        running_now = _running_session(calendar, cutoff)
+        if running_now is not None:
+            result["running_session"] = running_now
         return result
 
     def trading_sessions(self, *, interval, limit, available_by, cohort_id=None):
@@ -2198,19 +2156,16 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                                    mapping_identity(setup_evidence_refs),
                                    name="Ticker Workspace summary setup evidence")
             else:
-                # Dec 1 (r202, REALTIME_V2_API_READ_CACHE_V2=ON): the member part below depends only on the summary
+                # Dec 1 (r202 read cache v2, permanent since r205): the member part below depends only on the summary
                 # (its workspace list) - the evidence it names is immutable and durable before the summary published -
                 # so it is kept per summary snapshot and digest. `_summary_snapshot` above still checks the summary's
                 # identity, references and corporate actions on every read.
                 member_key = (str(cohort_id), str(row["snapshot_id"]), row["payload_sha256"], running_close)
-                # r204: with the page split switch DUAL / ON, one reader at a time composes a new summary's member part
-                # (147 pages); readers that arrive meanwhile (All Tickers, Market Board, Stocks Research, ...) wait for
-                # it and take it from the member cache. OFF: no lock, as before.
-                single_flight = (getattr(self, "_read_cache_v2", False)
-                                 and getattr(self, "_page_split_mode", "OFF") != "OFF")
-                with (self._summary_member_lock(member_key) if single_flight else nullcontext()):
-                    kept = (self._summary_member_cache.get(member_key)
-                            if getattr(self, "_read_cache_v2", False) else None)
+                # r204: one reader at a time composes a new summary's member part (147 pages); readers that arrive
+                # meanwhile (All Tickers, Market Board, Stocks Research, ...) wait for it and take it from the member
+                # cache.
+                with self._summary_member_lock(member_key):
+                    kept = self._summary_member_cache.get(member_key)
                     if kept is not None:
                         setup_evidence_refs, price_market_time = deepcopy(kept[0]), kept[1]
                     else:
@@ -2238,8 +2193,7 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                         )["1d"] for item in members}
                         if running_close:
                             price_market_time = _running_close_market_time(payload, members)
-                        if getattr(self, "_read_cache_v2", False):
-                            self._summary_member_cache.put(member_key, (deepcopy(setup_evidence_refs), price_market_time))
+                        self._summary_member_cache.put(member_key, (deepcopy(setup_evidence_refs), price_market_time))
         read_state = row.get("_retained_read_state")
         availability_interval = (
             "1d"
@@ -2733,8 +2687,9 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
         return row, slow
 
     def _page_row(self, cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode, representation):
-        """(row, slow part or None). SPLIT: composed from the parts, else the page is unavailable. FULL: the stored
-        page; with the switch ON the parts are tried first and any missing / mismatching part falls back to it."""
+        """(row, slow part or None). SPLIT: composed from the parts, else the page is unavailable. FULL (a release
+        written before the split, or a page whose split failed): the parts are tried first and any missing /
+        mismatching part falls back to the stored full page."""
         if representation == "SPLIT":
             try:
                 return self._composed_page_row(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode)
@@ -2742,49 +2697,21 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 self._split_reads.note("UNAVAILABLE", ticker=symbol, page=snapshot_id, reason=error.reason)
                 raise TickerPublicationUnavailable(
                     "Ticker Workspace page parts are not available for this publication") from None
-        if getattr(self, "_page_split_mode", "OFF") == "ON":
-            try:
-                with _read_savepoint(cursor):
-                    composed = self._composed_page_row(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode)
-            except _PartsUnavailable as error:
-                if error.reason == "FAST_MISSING":  # a page the writer stored in full only
-                    self._split_reads.note("FULL")
-                else:
-                    self._split_reads.note("FULL_FALLBACK", ticker=symbol, page=snapshot_id, reason=error.reason)
-            except Exception as error:  # noqa: BLE001 - the stored full page answers
-                self._split_reads.note("FULL_FALLBACK", ticker=symbol, page=snapshot_id,
-                                       reason=f"ERROR:{type(error).__name__}")
-            else:
-                self._split_reads.note("COMPOSED")
-                return composed
-        return self._full_page_row(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode), None
-
-    def _split_shadow(self, cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode, row):
-        """DUAL: compose the page from its parts beside the full page just loaded and log whether the two are
-        byte-equal (jsonb order). Never changes the answer; a page without a fast part is not logged."""
-        import json
-
         try:
             with _read_savepoint(cursor):
-                composed, slow = self._composed_page_row(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode)
+                composed = self._composed_page_row(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode)
         except _PartsUnavailable as error:
-            if error.reason != "FAST_MISSING":
-                logging.getLogger(__name__).warning(
-                    "ticker_page_split_shadow ticker=%s page=%s slow=None equal=false reason=%s",
-                    symbol, snapshot_id, error.reason)
-            return
-        except Exception as error:  # noqa: BLE001
-            logging.getLogger(__name__).warning(
-                "ticker_page_split_shadow ticker=%s page=%s slow=None equal=false reason=ERROR:%s",
-                symbol, snapshot_id, type(error).__name__)
-            return
-        equal = (json.dumps(composed["payload"], separators=(",", ":"))
-                 == json.dumps(row["payload"], separators=(",", ":"))
-                 and composed["payload_sha256"] == row["payload_sha256"]
-                 and composed["source_manifest_sha256"] == row["source_manifest_sha256"])
-        logging.getLogger(__name__).warning(
-            "ticker_page_split_shadow ticker=%s page=%s slow=%s equal=%s reason=%s", symbol, snapshot_id,
-            slow.snapshot_id, "true" if equal else "false", "OK" if equal else "BYTES_DIFFER")
+            if error.reason == "FAST_MISSING":  # a page the writer stored in full only
+                self._split_reads.note("FULL")
+            else:
+                self._split_reads.note("FULL_FALLBACK", ticker=symbol, page=snapshot_id, reason=error.reason)
+        except Exception as error:  # noqa: BLE001 - the stored full page answers
+            self._split_reads.note("FULL_FALLBACK", ticker=symbol, page=snapshot_id,
+                                   reason=f"ERROR:{type(error).__name__}")
+        else:
+            self._split_reads.note("COMPOSED")
+            return composed
+        return self._full_page_row(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode), None
 
     def _slow_evidence_refs(self, cursor, slow, manifest, payload, *, cohort_id, security_id, cutoff):
         """`_release_setup_refs` (+ `_verified_evidence_bodies`) of a composed page: the evidence the slow part pins
@@ -2871,8 +2798,6 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                                                     security_id=reference["security_id"], cutoff=cutoff)
                 if "chart_refs" in payload:
                     _verified_evidence_bodies(cursor, manifest, payload, cohort_id=cohort_id, cutoff=cutoff)
-                if getattr(self, "_page_split_mode", "OFF") == "DUAL":  # r203: the composed page beside this one
-                    self._split_shadow(cursor, symbol, cutoff, cohort_id, snapshot_id, read_mode, row)
             else:  # r203: a composed page; its slow part's evidence is verified once
                 evidence_refs = self._slow_evidence_refs(cursor, slow, manifest, payload, cohort_id=cohort_id,
                                                          security_id=reference["security_id"], cutoff=cutoff)
@@ -3060,16 +2985,16 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
                 except Exception:  # noqa: BLE001 - degrade to the publication's own quote, never fail the read
                     logging.getLogger(__name__).warning("Equity store quote unavailable for %s", payload["ticker"])
                     stored = None
-                if getattr(self, "_live_1m_quotes", False):
-                    # Dec 1 (r202): the newer of that answer and the newest final 1m bar; any failure keeps it.
-                    try:
-                        live = self._live_1m_quote(stored if stored is not None else quote,
-                                                   payload["_chart_source"], cutoff)
-                    except Exception:  # noqa: BLE001
-                        logging.getLogger(__name__).warning("Equity 1m quote unavailable for %s", payload["ticker"])
-                        live = None
-                    if live is not None:
-                        return live
+                # Dec 1 (r202 live 1m quotes): the newer of that answer and the newest final 1m bar; any failure
+                # keeps it.
+                try:
+                    live = self._live_1m_quote(stored if stored is not None else quote,
+                                               payload["_chart_source"], cutoff)
+                except Exception:  # noqa: BLE001
+                    logging.getLogger(__name__).warning("Equity 1m quote unavailable for %s", payload["ticker"])
+                    live = None
+                if live is not None:
+                    return live
                 if stored is not None:
                     return stored
             return quote

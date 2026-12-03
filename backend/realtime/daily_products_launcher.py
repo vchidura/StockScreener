@@ -31,6 +31,12 @@ limit, so the workers stay at 1 (the default) unless that total fits.
 The child applies its own limits (address space, CPU seconds, nice) at start, so the launch is a plain spawn: the
 scheduler holds the bars of its warm windows, and a fork with a `preexec_fn` would copy that address space
 (`start_new_session` needs no `preexec_fn`).
+
+Hourly strategies (Dec 3, REALTIME_V2_HOURLY_STRATEGIES=RECORD|ON): the same launcher and the same single job slot also
+run the mid-session hourly evaluation (``HOURLY_SLOT``, `realtime/hourly_strategies.py`): one job per configured slot
+(default the bar ending 12:30 ET), due 15 minutes after the bar. `discover_due_work` lists the daily work first, so an
+hourly slot starts only when no daily key is waiting; a late start evaluates the newest due slot only. The two
+switches are independent: either one ON keeps the launcher ticking.
 """
 from __future__ import annotations
 
@@ -45,13 +51,17 @@ from pathlib import Path
 from typing import Callable
 
 from .daily_products import MODE_OFF, daily_products_mode
+from .hourly_strategies import HOURLY_SLOTS_SETTING, hourly_strategies_mode
+from .hourly_strategy_input import due_slot_end, parse_slots
 from .fault_journal import emit_fault
 
 AFTER_CLOSE = "AFTER_CLOSE"
 SESSION_COHORT = "SESSION_COHORT"
 PRE_OPEN = "PRE_OPEN"
+HOURLY_SLOT = "HOURLY_SLOT"
 SERVICE = "realtime-v2-advanced-scheduler"
 JOB_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "run_realtime_v2_daily_products.py"
+HOURLY_JOB_SCRIPT = JOB_SCRIPT.with_name("run_realtime_v2_hourly_strategies.py")
 EXIT_NO_RELEASE = 3
 
 
@@ -60,9 +70,12 @@ class DueProducts:
     cohort_id: str
     session: object  # date
     trigger: str
+    slot_end: datetime | None = None  # HOURLY_SLOT only: the hourly bar end to evaluate
 
     @property
     def key(self) -> tuple[str, str, str]:
+        if self.trigger == HOURLY_SLOT:
+            return (self.cohort_id, str(self.session), f"HOURLY:{self.slot_end.isoformat()}")
         # Preparing and publishing are separate keys: a prepared key done must not mark the publication done.
         return (self.cohort_id, str(self.session), "PREPARE" if self.trigger == PRE_OPEN else "PUBLISH")
 
@@ -104,6 +117,14 @@ class DailyProductsLauncher:
     def mode(self) -> str:
         return daily_products_mode(self.environ)
 
+    def hourly_mode(self) -> str:
+        """The hourly switch; an invalid value counts as OFF here (the scheduler must keep running) and is
+        reported once per check by `discover_due_work`."""
+        try:
+            return hourly_strategies_mode(self.environ)
+        except ValueError:
+            return MODE_OFF
+
     def check_soon(self) -> None:
         """Called by the scheduler after every window: the next tick checks for due work at once (the publish-only run
         follows the new cohort's first window without waiting for the periodic check)."""
@@ -114,7 +135,7 @@ class DailyProductsLauncher:
         the due work in priority order. Returns the work started, if any. Never raises: the windows come first."""
         try:
             self._poll(now)
-            if self.running is not None or self.mode() == MODE_OFF:
+            if self.running is not None or (self.mode() == MODE_OFF and self.hourly_mode() == MODE_OFF):
                 return None
             if self.next_check_at is not None and now < self.next_check_at:
                 return None
@@ -132,7 +153,8 @@ class DailyProductsLauncher:
         return None
 
     def _start(self, due: DueProducts, now: datetime) -> None:
-        mode = self.mode()
+        hourly = due.trigger == HOURLY_SLOT
+        mode = self.hourly_mode() if hourly else self.mode()
         stamp = now.strftime("%Y%m%dT%H%M%SZ")
         report = self.report_directory / "daily-products" / f"{due.session}-{due.cohort_id[:8]}-{due.trigger}-{stamp}.json"
         command = [
@@ -145,6 +167,15 @@ class DailyProductsLauncher:
         ]
         if due.trigger == PRE_OPEN:
             command.append("--prepare")
+        if hourly:
+            report = report.parent.parent / "hourly-strategies" / report.name
+            command = [
+                self.python, "-B", str(HOURLY_JOB_SCRIPT), "--cohort-id", due.cohort_id, "--session-date", str(due.session),
+                "--slot-end", due.slot_end.isoformat(), "--mode", mode, "--trigger", due.trigger, "--report-path", str(report),
+                "--memory-limit-mb", str(_int_env(self.environ, "REALTIME_V2_DAILY_PRODUCTS_MEMORY_MB", 3072)),
+                "--cpu-seconds", str(int(self.deadline.total_seconds()) * 2),
+                "--nice", str(_int_env(self.environ, "REALTIME_V2_DAILY_PRODUCTS_NICE", 10)),
+            ]
         environment = dict(self.environ)
         for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
             environment.setdefault(name, "1")
@@ -156,7 +187,8 @@ class DailyProductsLauncher:
             self._timer = self.timer_factory(self.deadline.total_seconds(), self._expire, args=(process,))
             self._timer.daemon = True
             self._timer.start()
-        print(f"Daily products started: {due.trigger} cohort {due.cohort_id} session {due.session} "
+        print(f"{'Hourly strategies' if hourly else 'Daily products'} started: {due.trigger} cohort {due.cohort_id} "
+              f"session {due.session}{f' slot {due.slot_end.isoformat()}' if hourly else ''} "
               f"mode {mode} attempt {self.attempts[due.key]}", file=sys.stderr, flush=True)
 
     def _expire(self, process) -> None:
@@ -208,12 +240,15 @@ class DailyProductsLauncher:
             return
         self.next_attempt_at[due.key] = now + self.retry_spacing
         exhausted = self.attempts.get(due.key, 0) >= self.max_attempts
+        hourly = due.trigger == HOURLY_SLOT
+        prefix, name = ("HOURLY_STRATEGIES", "hourly strategies") if hourly else ("DAILY_PRODUCTS", "daily products")
         emit_fault(
-            kind="DAILY_PRODUCTS_GAVE_UP" if exhausted else "DAILY_PRODUCTS_ATTEMPT_FAILED",
-            severity="ERROR" if exhausted else "DEGRADED",
-            message=f"daily products {due.trigger} exited {code} (attempt {self.attempts.get(due.key)})",
+            kind=f"{prefix}_GAVE_UP" if exhausted else f"{prefix}_ATTEMPT_FAILED",
+            # the hourly view is an extra: without it the pages keep the daily evaluation
+            severity="ERROR" if exhausted and not hourly else "DEGRADED",
+            message=f"{name} {due.trigger} exited {code} (attempt {self.attempts.get(due.key)})",
             recoverable=not exhausted,
-            action="PREVIOUS_PUBLICATIONS_STAY_SERVED" if exhausted else f"RETRY_AFTER_{int(self.retry_spacing.total_seconds())}S",
+            action=("HOURLY_VIEW_STAYS_AS_IT_WAS" if hourly else "PREVIOUS_PUBLICATIONS_STAY_SERVED") if exhausted else f"RETRY_AFTER_{int(self.retry_spacing.total_seconds())}S",
             service=SERVICE, key=f"{due.trigger}:{code}",
             context=dict(cohort_id=due.cohort_id, session=str(due.session), attempts=self.attempts.get(due.key)),
         )
@@ -266,4 +301,43 @@ def discover_due_daily_products(provider, *, lifecycle, calendar, now, load_scop
             if closed is not None and recovery_complete(
                     cursor, cohort_id=closed["cohort_id"], cutoff=calendar.session_close(session), checked_at=now):
                 due.append(DueProducts(str(closed["cohort_id"]), session, AFTER_CLOSE))
+    return due
+
+
+def discover_due_hourly_strategies(provider, *, lifecycle, calendar, now, load_scope, app_role, environ=None):
+    """Hourly strategies (Dec 3): the target session's newest configured slot whose bar is provider-final (bar end + 15
+    minutes), while that session is open and its cohort has a current release of that session to attach to. One key
+    per slot; an earlier slot that was missed is not run once a later one is due."""
+    target = lifecycle.target_session_date
+    # `calendar` is the scheduler's (`OptionExchangeCalendar`: dates in, datetimes out)
+    if calendar.session_on_or_after(target) != target:
+        return []
+    if not calendar.session_open(target) <= now < calendar.session_close(target):
+        return []  # the daily products job owns the close and everything after it
+    slot_end = due_slot_end(target, parse_slots((os.environ if environ is None else environ).get(HOURLY_SLOTS_SETTING)), now)
+    if slot_end is None:
+        return []
+    with provider.transaction(app_role, read_only=True) as unit:
+        cursor = unit.cursor
+        scope = load_scope(cursor, session_date=target)
+        if scope is None:
+            return []
+        cursor.execute("SELECT 1 FROM rt.portal_release_current WHERE cohort_id=%s AND session_date=%s LIMIT 1",
+                       (str(scope["cohort_id"]), target))
+        if cursor.fetchone() is None:
+            return []
+    return [DueProducts(str(scope["cohort_id"]), target, HOURLY_SLOT, slot_end)]
+
+
+def discover_due_work(provider, *, lifecycle, calendar, now, load_scope, recovery_complete, app_role, environ=None):
+    """What the launcher's tick asks for: the daily products work (when its switch is on), then the hourly slot (when
+    its switch is on). Daily first: an hourly slot never starts while a daily key is waiting."""
+    environ = os.environ if environ is None else environ
+    due = []
+    if daily_products_mode(environ) != MODE_OFF:
+        due += discover_due_daily_products(provider, lifecycle=lifecycle, calendar=calendar, now=now,
+                                           load_scope=load_scope, recovery_complete=recovery_complete, app_role=app_role)
+    if hourly_strategies_mode(environ) != MODE_OFF:  # an invalid value raises: the tick records it as a launcher fault
+        due += discover_due_hourly_strategies(provider, lifecycle=lifecycle, calendar=calendar, now=now,
+                                              load_scope=load_scope, app_role=app_role, environ=environ)
     return due
