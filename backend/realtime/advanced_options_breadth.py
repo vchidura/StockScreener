@@ -459,6 +459,13 @@ def breadth_local_greeks(
         except (KeyError, TypeError, ValueError):
             result["greeks_reason"] = "VALUATION_INPUT_UNAVAILABLE"
             continue
+        if chosen[0] != row.expiration_date and dividend == dividend and abs(dividend) != float("inf"):
+            # r205: a borrowed yield keeps the dividend its own expiry priced (see nearest_expiry_dividend_yield).
+            from options.model_inputs import nearest_expiry_dividend_yield
+
+            dividend = nearest_expiry_dividend_yield(
+                dividend, valuation_date=observed_at.date(), source_expiration=chosen[0],
+                target_expiration=row.expiration_date)
         result.update(
             risk_free_rate=rate, dividend_yield=dividend,
             valuation_basis="EXACT_EXPIRY" if chosen[0] == row.expiration_date else "NEAREST_EXPIRY",

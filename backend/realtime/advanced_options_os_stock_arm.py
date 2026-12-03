@@ -301,7 +301,18 @@ class StockArmWindow:
             return exact, "REFERENCE"
         same = sorted((abs((key[1] - expiration).days), key[1]) for key in self.valuations if key[0] == underlying)
         if same:
-            return self.valuations[(underlying, same[0][1])], "NEAREST_EXPIRY"
+            borrowed = self.valuations[(underlying, same[0][1])]
+            # r205: a borrowed yield keeps the dividend its own expiry priced (see nearest_expiry_dividend_yield).
+            from options.model_inputs import nearest_expiry_dividend_yield
+
+            dividend = float(borrowed.dividend_yield)
+            if dividend == dividend and abs(dividend) != float("inf"):
+                adapted = nearest_expiry_dividend_yield(
+                    dividend, valuation_date=self.cutoff.astimezone(EXCHANGE_TIME_ZONE).date(),
+                    source_expiration=same[0][1], target_expiration=expiration)
+                if adapted != dividend:
+                    borrowed = replace(borrowed, dividend_yield=Decimal(repr(adapted)))
+            return borrowed, "NEAREST_EXPIRY"
         from .advanced_options_o3_producer import ValuationInput
 
         return ValuationInput(Decimal(0), Decimal(0), "STOCK_ARM_ZERO_RATE_AND_DIVIDEND"), "ZERO_RATE"

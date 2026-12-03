@@ -515,9 +515,11 @@ class AdvancedOptionsValuationReference:
                 allow_negative=True,
             ),
         )
+        # r205: any finite q >= 0 (`_decimal` rejects NaN, infinities and negatives). The old "at most one" bound
+        # is gone: this is the equivalent continuous yield of the cash dividends before this expiry, and a dividend
+        # just before a near expiry legitimately gives q > 1 (BAC Dec 4 expiry, ex-date Dec 4: 1.19 on Dec 2,
+        # 2.38 on Dec 3), which stopped the Options session on Dec 2. PV >= spot is rejected where q is derived.
         dividend_yield = _decimal(self.dividend_yield, "dividend_yield")
-        if dividend_yield > 1:
-            raise ValueError("dividend_yield must be at most one")
         object.__setattr__(self, "dividend_yield", dividend_yield)
         object.__setattr__(self, "rate_observations", rates)
         object.__setattr__(
@@ -715,8 +717,11 @@ class AdvancedOptionsReferenceState:
                 if row.ticker == underlyer
             } != {20, 30}:
                 raise ValueError("HV20/HV30 reference membership is incomplete")
-            if not any(row.ticker == underlyer for row in valuations):
-                raise ValueError("valuation reference membership is incomplete")
+            # r205 iso: an underlying may have no valuation input (its valuation was set aside for this pass by
+            # `advanced_options_reference_producer._load_valuations`, which reports it; a name it cannot value is
+            # otherwise missing there and no state is built). The state still needs at least one valuation input
+            # overall (above), HV20/HV30 and every metric kind per underlying. Consumers read valuation inputs per
+            # (ticker, expiry) and treat an absent one as unavailable (package unmarked, O3 / Greeks unavailable).
             if {
                 row.metric_kind
                 for row in metrics

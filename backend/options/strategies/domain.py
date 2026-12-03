@@ -127,6 +127,9 @@ class StrategyContextSnapshot:
             _finite_decimal(value, name)
         if self.dividend_yield is not None:
             _finite_float(self.dividend_yield, "dividend_yield")
+            # r205: [0, 1] stays. This is the equity context's annual (fundamentals) dividend yield, display context
+            # only. The per-leg equivalent yield used for valuation (CandidateLeg.dividend_yield) may exceed one
+            # near an ex-date before a near expiry and is checked finite only.
             if not 0 <= self.dividend_yield <= 1:
                 raise ValueError("dividend_yield must be in [0, 1]")
         if self.qualified_direction not in (None, "BULLISH", "BEARISH", "NEUTRAL"):

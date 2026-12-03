@@ -139,7 +139,8 @@ def nearest_valuation(by_ticker, underlying: str, expiration: date) -> tuple[dat
     return min(choices, key=lambda item: (abs((item[0] - expiration).days), item[0]), default=None)
 
 
-def _carry(by_ticker, underlying: str, expiration: date) -> tuple[float, float] | None:
+def _carry(by_ticker, underlying: str, expiration: date, valuation_date: date | None = None
+           ) -> tuple[float, float] | None:
     chosen = nearest_valuation(by_ticker, underlying, expiration)
     if chosen is None:
         return None
@@ -147,7 +148,15 @@ def _carry(by_ticker, underlying: str, expiration: date) -> tuple[float, float] 
         rate, dividend = float(chosen[1]["risk_free_rate"]), float(chosen[1]["dividend_yield"])
     except (KeyError, TypeError, ValueError):
         return None
-    return (rate, dividend) if math.isfinite(rate) and math.isfinite(dividend) else None
+    if not (math.isfinite(rate) and math.isfinite(dividend)):
+        return None
+    if valuation_date is not None and chosen[0] != expiration:
+        # r205: a borrowed yield keeps the dividend its own expiry priced (see nearest_expiry_dividend_yield).
+        from options.model_inputs import nearest_expiry_dividend_yield
+
+        dividend = nearest_expiry_dividend_yield(
+            dividend, valuation_date=valuation_date, source_expiration=chosen[0], target_expiration=expiration)
+    return rate, dividend
 
 
 def _mid(row) -> float | None:
@@ -189,7 +198,7 @@ def parity_spot(rows, *, underlying: str, valuation_inputs: Sequence[Mapping], o
         if years is None:
             continue
         last_minutes = years * 365.0 * 1440.0 < float(policy["parity_last_minutes"])
-        carry = _carry(by_ticker, underlying, expiration)
+        carry = _carry(by_ticker, underlying, expiration, observed_at.date())
         rate, dividend = carry if carry is not None else (0.0, 0.0)
         pairs = []
         for strike, sides in by_expiry[expiration].items():

@@ -105,6 +105,8 @@ from .advanced_options_one_name_block import record_one_name_block  # G102 R106
 from .advanced_options_underlying_alignment import record_underlying_alignment  # Nov 25 NOT_ALIGNED record
 from .advanced_options_underlying_degrade import record_underlying_degrade  # G102 R106 degrade (Nov 22)
 from .advanced_options_member_set_aside import begin_window_attempt, observe_window_block  # P1-1 (Nov 28)
+from .advanced_options_reference_producer import AdvancedOptionsReferencePreflightBlocked  # r205 iso
+from .advanced_options_reference_set_aside import window_reference_blocked  # r205 iso
 from .fault_journal import emit_fault  # G102 R102
 from .advanced_options_hold_record import ResidentHoldRecorder  # G102 R102 follow-up (Nov 19 night)
 from .advanced_options_rolling_state import (
@@ -4369,6 +4371,24 @@ def _run_window(
                                 }), sort_keys=True, default=str), flush=True)
                             except Exception:  # noqa: BLE001 - a log line never fails the window
                                 pass
+                except AdvancedOptionsReferencePreflightBlocked as error:
+                    # r205 iso: a blocked reference (a systemic valuation failure, or an OI / HV / metric / Treasury
+                    # member unavailable) ended the role (P8_ROLE_FAILED, restart loop: Dec 2 14:50-15:09). The attempt
+                    # now defers like a blocked rolling check; the next attempt reads the reference again. One ticker's
+                    # valuation (an expiry or the whole name) is set aside inside the reference and never reaches here.
+                    # REALTIME_V3_REFERENCE_SET_ASIDE=OFF (or a failed report) raises as before.
+                    deferred = window_reference_blocked(window_key, error)
+                    if deferred is None:
+                        raise
+                    results[window_key] = deferred
+                    _log_window_attempt(
+                        attempt_outcomes,
+                        window_key,
+                        results[window_key],
+                        time.monotonic() - attempt_started,
+                    )
+                    blocked = True
+                    continue
                 except AdvancedOptionsWindowRetryDiverged as error:
                     result = fail_v3_window_attempt(
                         provider=provider,

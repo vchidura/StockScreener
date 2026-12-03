@@ -35,7 +35,10 @@ class OptionPackageLegTerms(Contract):
     entry_mark: Money = Field(gt=0)
     time_to_expiration_years: float = Field(strict=True, gt=0)
     risk_free_rate: float = Field(strict=True, ge=-0.10, le=1)
-    dividend_yield: float = Field(strict=True, ge=0, le=1)
+    # r205: finite q >= 0, no upper bound (Contract forbids NaN / infinities). The leg's equivalent dividend
+    # yield exceeds one for a cash dividend just before a near expiry (BAC Dec 4: 1.19 on Dec 2); le=1 would
+    # raise out of assess_option_package for such a leg.
+    dividend_yield: float = Field(strict=True, ge=0)
     entry_iv: float = Field(strict=True, gt=0)
     source_market_time: AwareDatetime
     mark_source: Name

@@ -28,6 +28,7 @@ from realtime.daily_products import (  # noqa: E402
 )
 from realtime.database_access import RealtimeDatabaseRole  # noqa: E402
 from realtime.fault_journal import emit_fault  # noqa: E402
+from realtime.rsi2_dip_record import record_path  # noqa: E402
 
 SERVICE = "realtime-v2-daily-products"
 
@@ -133,7 +134,7 @@ def main(argv=None) -> int:
             V2WorkerDatabase(provider, RealtimeDatabaseRole.PUBLICATION),
             cohort_id=args.cohort_id, session=args.session_date, cutoff=args.cutoff, mode=args.mode,
             dry_run=args.dry_run, source_closure=args.source_closure, force=args.force, workers=args.workers,
-            prepare=args.prepare,
+            prepare=args.prepare, trigger=args.trigger, record_path=record_path(args.report_path),
         )
         report.update(outcome.report())
         code = 3 if outcome.status == NO_RELEASE else 0

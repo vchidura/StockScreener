@@ -1154,6 +1154,9 @@ def _resolve_dividend_yield(
             dividend_yield = float(value)
         except (TypeError, ValueError):
             continue
+        # r205: [0, 1] stays. This is the fundamentals snapshot's annual dividend yield (used only when no dividend
+        # coverage is read); above one it is bad data and falls back to the default with DIVIDEND_YIELD_DEFAULTED.
+        # The equivalent yield of cash dividends (equivalent_continuous_dividend_yield) may exceed one; not read here.
         if 0 <= dividend_yield <= 1:
             return dividend_yield, ()
     return default_yield, (DataQualityFlag.DIVIDEND_YIELD_DEFAULTED,)

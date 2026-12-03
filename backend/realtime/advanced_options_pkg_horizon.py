@@ -299,14 +299,30 @@ def bs_value(call: bool, spot: float, strike: float, years: float, rate: float, 
                             maturity=years, rate=rate, dividend=dividend, volatility=iv)[0]
 
 
-def solve_ivs(legs: Sequence[HorizonLeg], *, spot: Decimal, at: datetime, rates: Sequence[tuple[float, float]]
-              ) -> list[tuple[float | None, str | None]]:
-    """Each leg's IV from its valuation midpoint at `at` (same time convention as the repricing), or the reason."""
+def horizon_dividend(dividend: float, expiration: date, years: float, derived_on: date | None) -> float:
+    """r205: the dividend yield to apply over `years` (calendar seconds to the expiry close). The reference state's
+    equivalent yield is derived over whole days from its session date to the expiry / 365 (the valuation convention);
+    applied unchanged over this model's longer T it overstated the dividend near expiry (one day left at the open:
+    30.5 h against 24 h, +27 %). Rescaled so q*T (the dividends' log discount) is as derived. `derived_on` None
+    (a policy fallback yield) applies the value unchanged."""
+    if derived_on is None:
+        return dividend
+    from options.model_inputs import rescale_equivalent_dividend_yield
+
+    return rescale_equivalent_dividend_yield(
+        dividend, derived_years=(expiration - derived_on).days / 365.0, applied_years=years)
+
+
+def solve_ivs(legs: Sequence[HorizonLeg], *, spot: Decimal, at: datetime, rates: Sequence[tuple[float, float]],
+              derived_on: Sequence[date | None] | None = None) -> list[tuple[float | None, str | None]]:
+    """Each leg's IV from its valuation midpoint at `at` (same time convention as the repricing), or the reason.
+    `derived_on`: per leg, the session date its dividend yield was derived on (see `horizon_dividend`)."""
     from options.analytics.greeks import OptionValuationInput, solve_local_greeks
     from options.domain import ContractType
 
     results: list[tuple[float | None, str | None]] = [(None, None)] * len(legs)
     inputs, positions = [], []
+    derived = list(derived_on) if derived_on is not None else [None] * len(legs)
     for index, (leg, (rate, dividend)) in enumerate(zip(legs, rates)):
         mid = leg.value_mid
         years = years_to_expiry(leg.expiration, at)
@@ -319,7 +335,8 @@ def solve_ivs(legs: Sequence[HorizonLeg], *, spot: Decimal, at: datetime, rates:
         inputs.append(OptionValuationInput(
             contract_type=ContractType.CALL if leg.call else ContractType.PUT, spot=Decimal(spot),
             strike=Decimal(leg.strike), model_mark=Decimal(mid), time_to_expiration_years=float(years),
-            risk_free_rate=float(rate), dividend_yield=float(dividend),
+            risk_free_rate=float(rate),
+            dividend_yield=float(horizon_dividend(float(dividend), leg.expiration, float(years), derived[index])),
         ))
         positions.append(index)
     if inputs:
@@ -448,13 +465,18 @@ def evaluate_package(package: HorizonPackage, policy: PkgHorizonPolicy, *,
     horizon_minutes = (horizon_at - cutoff).total_seconds() / 60.0
     item["h"] = {"at": horizon_at.isoformat(), "min": _r(horizon_minutes, 1), "b": horizon_basis}
     rates = []
+    # r205: a reference dividend yield was derived over whole days from the session date (see `horizon_dividend`).
+    session_date = cutoff.astimezone(EXCHANGE_TIME_ZONE).date()
+    derived_on: list[date | None] = []
     for leg in legs:
         if leg.rate is None or leg.dividend is None:
             rates.append((policy.fallback_rate, policy.fallback_dividend))
+            derived_on.append(None)
             flags.append("RATE_FALLBACK")
         else:
             rates.append((float(leg.rate), float(leg.dividend)))
-    solved = solve_ivs(legs, spot=package.spot, at=cutoff, rates=rates)
+            derived_on.append(session_date)
+    solved = solve_ivs(legs, spot=package.spot, at=cutoff, rates=rates, derived_on=derived_on)
     ivs: list[float | None] = []
     for index, (leg, (iv, _reason)) in enumerate(zip(legs, solved)):
         if iv is None:
@@ -502,11 +524,13 @@ def evaluate_package(package: HorizonPackage, policy: PkgHorizonPolicy, *,
         return done("LEVEL_NOT_POSITIVE")
 
     def position_value(level: float, at: datetime, shift: float) -> float:
-        return sum(
-            leg.side * leg.ratio * bs_value(leg.call, level, float(leg.strike), years_to_expiry(leg.expiration, at),
-                                            rate, dividend, max(iv + shift, policy.minimum_iv))
-            for leg, iv, (rate, dividend) in zip(legs, ivs, rates)
-        )
+        total = 0.0
+        for leg, iv, (rate, dividend), derived in zip(legs, ivs, rates, derived_on):
+            years = years_to_expiry(leg.expiration, at)
+            total += leg.side * leg.ratio * bs_value(
+                leg.call, level, float(leg.strike), years, rate,
+                horizon_dividend(dividend, leg.expiration, years, derived), max(iv + shift, policy.minimum_iv))
+        return total
 
     shifts = (-policy.iv_shift, 0.0, policy.iv_shift)
     pl = {
@@ -1067,7 +1091,8 @@ __all__ = [
     "HorizonLeg", "HorizonPackage", "LINE_BYTE_LIMIT", "PKG_HORIZON_POLICY_PATH", "PKG_HORIZON_RECORD_EVENT",
     "PKG_HORIZON_RECORD_FAILED_EVENT", "PKG_HORIZON_SETTING", "PkgHorizonMode", "PkgHorizonPolicy", "SetupLevels",
     "WindowInputs", "atr_from_bars", "bs_value", "entry_prices", "evaluate_package", "evaluate_window",
-    "expiry_close", "expiry_extremes", "fit_document", "group_packages", "note_pkg_horizon", "note_pkg_horizon_bars",
+    "expiry_close", "expiry_extremes", "fit_document", "group_packages", "horizon_dividend", "note_pkg_horizon",
+    "note_pkg_horizon_bars",
     "note_pkg_horizon_inputs", "packages_from_notes", "pkg_horizon_document", "pkg_horizon_mode",
     "pkg_horizon_policy", "prepare_pkg_horizon", "record_pkg_horizon", "render_line", "solve_ivs", "summarize",
     "years_to_expiry",

@@ -114,6 +114,9 @@ class DefaultedExpirationValuationInput:
     dividend_yield: float
 
     def __post_init__(self) -> None:
+        # r205: [0, 1] stays. This input only ever carries the configured default (OPTION_DEFAULT_DIVIDEND_YIELD,
+        # an annual yield bounded [0, 1] in OptionSettings) when no dividend coverage is read. An equivalent yield
+        # derived from cash dividends (ExpirationValuationCandidate, may legitimately exceed one) never lands here.
         if (not math.isfinite(self.risk_free_rate)
                 or not math.isfinite(self.dividend_yield)
                 or not 0 <= self.dividend_yield <= 1):
@@ -179,9 +182,12 @@ def prepare_expiration_valuation_candidate(
     if any(not flow.cash_amount.is_finite() or flow.cash_amount <= 0 for flow in cash_flows):
         raise ValueError("dividend/distribution amount must be finite and positive")
     rate = interpolate_rate(rates, max((expiration_date - valuation_date).days, 1))
+    # r205 (replaces the r196b cap min(q, 1)): q is not capped. A cash dividend just before a near expiry gives
+    # q > 1 (BAC $0.32 ex Dec 4 at 49.17: 1.19 on Dec 2, 2.38 on Dec 3) and that q is exact: over the whole-day T
+    # it was derived for, S*exp(-q*T) = S - PV(dividends). The cap understated the dividend (about 0.27 of the
+    # 0.32). Still rejected: PV >= spot and a non-finite q (equivalent_continuous_dividend_yield raises).
     yield_value = equivalent_continuous_dividend_yield(spot=spot, valuation_date=valuation_date,
         expiration_date=expiration_date, risk_free_rate=rate, cash_flows=cash_flows)
-    yield_value = min(yield_value, 1.0)  # r196b Dec 2: a discrete dividend just before a 2-day expiry gives q > 1 (BAC)
     return ExpirationValuationCandidate(valuation_date, expiration_date, spot, rate, yield_value,
         expected_rate_date, tuple(row.rate_observation_id for row in rates),
         tuple(row.payload_sha256 for row in rates), cash_flows,
@@ -301,6 +307,13 @@ def equivalent_continuous_dividend_yield(
     timestamp-based `maturity_years` so q is applied over exactly the T it was derived for; with the
     date-based T the dividend effect is mis-scaled by up to a day over T (about 2 volatility points at
     one day to expiry for an index ETF, 0.06 at ten days).
+
+    q has no upper bound (r205). q*T = -ln(1 - PV/S) is the dividend's log discount, so a dividend close to a
+    near expiry gives a large q (BAC $0.32 at 49.17 with one day left: q = 2.38; a 0.6 % dividend with hours
+    left: q near 100) with a small, exact q*T. Black-Scholes reads q only through exp(-q*T) (prices, IV and
+    vega equal the discrete cash-dividend forward model exactly), so any finite q >= 0 is valid. Raised:
+    PV >= spot (no positive forward) and a non-finite q. Apply q over the same T it was derived for, or rescale
+    it with `rescale_equivalent_dividend_yield`.
     """
     if spot <= 0:
         raise ValueError("spot must be positive")
@@ -321,9 +334,59 @@ def equivalent_continuous_dividend_yield(
     if present_value <= 0:
         return 0.0
     ratio = present_value / float(spot)
-    if ratio >= 1:
+    if not ratio < 1:
         raise ValueError("dividend present value must be below spot")
-    return -math.log1p(-ratio) / maturity_years
+    yield_value = -math.log1p(-ratio) / maturity_years
+    if not math.isfinite(yield_value) or yield_value < 0:
+        raise ValueError("equivalent dividend yield must be finite and non-negative")
+    return yield_value
+
+
+def rescale_equivalent_dividend_yield(
+    dividend_yield: float,
+    *,
+    derived_years: float,
+    applied_years: float,
+) -> float:
+    """The equivalent yield to apply over `applied_years` when `dividend_yield` was derived over `derived_years`.
+
+    Keeps q*T (the dividends' log discount) unchanged, so the forward stays S - PV(dividends). A q applied over
+    another T mis-scales the dividend by applied/derived (30 h over a 24 h whole day near expiry: +25 %).
+    Unchanged when q is zero or either T is not positive (an expired or same-day leg carries no dividend)."""
+    if (dividend_yield == 0 or not derived_years > 0 or not applied_years > 0
+            or derived_years == applied_years):
+        return dividend_yield
+    scaled = dividend_yield * derived_years / applied_years
+    if not math.isfinite(scaled):
+        raise ValueError("equivalent dividend yield must be finite")
+    return scaled
+
+
+def nearest_expiry_dividend_yield(
+    dividend_yield: float,
+    *,
+    valuation_date: date,
+    source_expiration: date,
+    target_expiration: date,
+) -> float:
+    """r205: the yield for `target_expiration` when only `source_expiration`'s equivalent yield is stored (a
+    nearest-expiry fallback). Both count whole days from `valuation_date`, as the yield is derived and applied.
+
+    - Same-day target: 0. Only ex-dates after the valuation date count, so no dividend precedes today's expiry.
+    - Later target: the source's log discount q*T is kept (q x source days / target days): every dividend before
+      the source expiry also precedes the target; one in between is unknown and not added. The source's q applied
+      unchanged extrapolates a discrete dividend as a continuous yield: BAC Dec 4 on Dec 3 (q = 2.38 over one day)
+      borrowed by Dec 11 priced the $0.32 dividend eightfold (with the old cap at one, 3.4-fold).
+    - Earlier target: unchanged, the source's q over the shorter T (a share of its dividend; whether the ex-date
+      precedes the target expiry is unknown here)."""
+    target_days = (target_expiration - valuation_date).days
+    source_days = (source_expiration - valuation_date).days
+    if target_days <= 0:
+        return 0.0
+    if source_days <= 0 or target_days <= source_days:
+        return dividend_yield
+    return rescale_equivalent_dividend_yield(
+        dividend_yield, derived_years=source_days / 365.0, applied_years=target_days / 365.0)
 
 
 def _parse_datetime(value: str | None) -> datetime:

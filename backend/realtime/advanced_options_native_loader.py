@@ -93,6 +93,13 @@ from .advanced_options_os_debit_vertical import (  # G106 D7 (Nov 18 night)
     os_debit_vertical_mode,
 )
 from .advanced_options_reference_state import AdvancedOptionsReferenceState
+from .advanced_options_reference_set_aside import (  # r205 iso
+    ITEM_ERRORS,
+    OS_STOCK_SIGNAL_INPUT_INVALID,
+    lane_item_set_aside,
+    reference_set_aside_mode,
+    systemic_limit,
+)
 from .advanced_options_rolling_state import AdvancedOptionsRollingState
 from .advanced_options_native_replay_pin import (  # P0-4 (Nov 28): REALTIME_V3_NATIVE_REPLAY_PIN
     NATIVE_REPLAY_DIVERGED_MESSAGE,
@@ -1649,26 +1656,55 @@ def _load_os(
             AdvancedOptionsLaneInputs(blocked_reason_codes=reasons),
             {"blocked_reason_codes": reasons},
         )
+    # r205 iso: one ticker whose stored bar or stock signal raises is left out of this lane for this window (line,
+    # fault, and the lane evidence names it) instead of ending the role for every name; above the systemic limit, or
+    # with REALTIME_V3_REFERENCE_SET_ASIDE=OFF, the first error raises as before. Nothing changes when none raises.
+    set_aside_on = reference_set_aside_mode() != "OFF"
+    aside: dict[str, BaseException] = {}
     by_ticker = {}
     for row in rows:
+        try:
+            bar = _equity_bar(row)
+        except ITEM_ERRORS as error:
+            if not set_aside_on:
+                raise
+            aside.setdefault(str(row["ticker"]), error)
+            continue
         by_ticker.setdefault(str(row["ticker"]), []).append(
-            (_equity_bar(row), row["created_at"])
+            (bar, row["created_at"])
         )
+    for ticker in aside:
+        by_ticker.pop(ticker, None)
     security_ids = dict(plan.enrollment.equity_plan.security_ids)
     calendar = OptionExchangeCalendar()
     signals = []
     for ticker in plan.control_plane.universe.option_underlyings:
-        signals.extend(detect_canonical_stock_signals(
-            security_id=security_ids[ticker],
-            underlyer=ticker,
-            bars=tuple(by_ticker.get(ticker, ())),
-            market_cutoff=plan.equity_input_receipt.cutoff,
-            decision_at=plan.cutoff,
-            session_close=calendar.session_close(
-                plan.control_plane.session_date
-            ),
-            detector_ids=("OS1", "OS2"),
-        ))
+        if ticker in aside:
+            continue
+        try:
+            found = detect_canonical_stock_signals(
+                security_id=security_ids[ticker],
+                underlyer=ticker,
+                bars=tuple(by_ticker.get(ticker, ())),
+                market_cutoff=plan.equity_input_receipt.cutoff,
+                decision_at=plan.cutoff,
+                session_close=calendar.session_close(
+                    plan.control_plane.session_date
+                ),
+                detector_ids=("OS1", "OS2"),
+            )
+        except ITEM_ERRORS as error:
+            if not set_aside_on:
+                raise
+            aside[ticker] = error
+            continue
+        signals.extend(found)
+    if aside:
+        if len(aside) > systemic_limit(len(plan.control_plane.universe.option_underlyings)):
+            raise next(iter(aside.values()))
+        for ticker, error in sorted(aside.items()):
+            lane_item_set_aside(detector.value, ticker, error, reason_code=OS_STOCK_SIGNAL_INPUT_INVALID,
+                                cutoff=plan.cutoff)
     if bars_out is not None:
         # G106 AL5 (REALTIME_V3_OS_PARTICIPATION RECORD/ON): the context bars (15 daily + the last 5m) and this
         # window's own signals, for the v2 evaluation. Read nothing more here; OFF passes None.
@@ -1715,6 +1751,15 @@ def _load_os(
         (
             context.membership_sha256,
             identity,
+            # r205 iso: only when a ticker was left out (the evidence is as before otherwise).
+            *(
+                (tuple(
+                    (ticker, OS_STOCK_SIGNAL_INPUT_INVALID, type(error).__name__, str(error)[:200])
+                    for ticker, error in sorted(aside.items())
+                ),)
+                if aside
+                else ()
+            ),
         ),
     ))
     return AdvancedOptionsLaneInputs(tuple(invocations)), identity

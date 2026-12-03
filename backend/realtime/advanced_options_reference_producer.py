@@ -52,6 +52,14 @@ from .equity_history import equity_history_coordinates, load_equity_history_curs
 from .reference_repository import load_dividend_reference_cursor
 from .dividend_reference import dividend_coverage_validity
 from .advanced_options_window_snapshot import snapshot_then_write, window_input_snapshot_enabled  # G102 R93
+from .advanced_options_reference_set_aside import (  # r205 iso
+    ITEM_ERRORS,
+    VALUATION_EVIDENCE_KIND,
+    VALUATION_INPUT_INVALID,
+    VALUATION_INPUT_SET_ASIDE,
+    ReferenceSetAsidePass,
+    error_detail,
+)
 
 
 REFERENCE_PRODUCER_VERSION = "advanced-options-reference-producer-v1"
@@ -558,6 +566,14 @@ def _accepted_unavailable_metric(
             "SHORT_INTEREST_PERCENT_UNAVAILABLE"
         ),
     }
+    if (
+        # r205 iso: an expiry or a name whose valuation inputs `_load_valuations` set aside for this pass (it carries
+        # VALUATION_INPUT_SET_ASIDE, only on a non-systemic pass) blocks nothing; every other row is as before.
+        row.member_kind in (VALUATION_EVIDENCE_KIND, "DIVIDEND_COVERAGE")
+        and row.availability is ReferenceAvailability.UNAVAILABLE
+        and VALUATION_INPUT_SET_ASIDE in row.reason_codes
+    ):
+        return True
     metric = row.member_key.rsplit(":", 1)[-1]
     reason = accepted.get(metric)
     return (
@@ -1399,6 +1415,41 @@ def _load_bars_and_metrics(
     return tuple(volatility), tuple(metrics), missing
 
 
+def _name_set_aside_rows(plan, ticker: str, cause: str, error):
+    """r205 iso: the two possible rows of a name that cannot be valued at all (`<ticker>:ALL`): the blocking one
+    (VALUATION_INPUT_INVALID, used when the pass is systemic) and the accepted one (VALUATION_INPUT_SET_ASIDE)."""
+    payload = {
+        "ticker": ticker,
+        "cause": cause,
+        **({} if error is None else error_detail(error)),
+    }
+    return tuple(
+        _evidence(
+            VALUATION_EVIDENCE_KIND,
+            f"{ticker}:ALL",
+            ReferenceAvailability.UNAVAILABLE,
+            {**payload, "reason_code": code},
+            known_at=plan.known_at,
+            valid_until=plan.valid_until,
+            reason_codes=(code,),
+        )
+        for code in (VALUATION_INPUT_INVALID, VALUATION_INPUT_SET_ASIDE)
+    )
+
+
+def _coverage_evidence(plan, ticker: str, window, codes) -> AdvancedOptionsReferenceProducerEvidence:
+    """The DIVIDEND_COVERAGE row of a name whose coverage is not available (as before, with the given codes)."""
+    return _evidence(
+        "DIVIDEND_COVERAGE",
+        ticker,
+        ReferenceAvailability.UNAVAILABLE,
+        window,
+        known_at=plan.known_at,
+        valid_until=plan.valid_until,
+        reason_codes=tuple(codes),
+    )
+
+
 def _load_valuations(
     cursor,
     plan: AdvancedOptionsReferenceProducerPlan,
@@ -1422,22 +1473,51 @@ def _load_valuations(
         by_underlyer.setdefault(entry.underlyer, set()).add(
             entry.expiration_date
         )
+    # r205 iso: one (ticker, expiry) that cannot be valued is set aside for this pass instead of raising for every
+    # name (`advanced_options_reference_set_aside`; REALTIME_V3_REFERENCE_SET_ASIDE=OFF raises as before).
+    set_aside = ReferenceSetAsidePass(
+        stage=getattr(plan, "reference_set_aside_stage", "WINDOW"),
+        session_date=plan.control_plane.session_date,
+        known_at=plan.known_at,
+        underlyings=plan.control_plane.universe.option_underlyings,
+    )
+    valued: list[tuple[str, str]] = []
+    names_aside: list[tuple[AdvancedOptionsReferenceProducerEvidence, AdvancedOptionsReferenceProducerEvidence]] = []
     for ticker in plan.control_plane.universe.option_underlyings:
         spot, security_id = spots[ticker]
         expirations = tuple(sorted(by_underlyer[ticker]))
         maximum_expiration = max(expirations)
-        window = load_dividend_reference_cursor(
-            cursor,
-            security_id=security_id,
-            ticker=ticker,
-            window_start=plan.control_plane.session_date,
-            window_end=maximum_expiration,
-            known_by=plan.known_at,
-        )
+        try:
+            window = load_dividend_reference_cursor(
+                cursor,
+                security_id=security_id,
+                ticker=ticker,
+                window_start=plan.control_plane.session_date,
+                window_end=maximum_expiration,
+                known_by=plan.known_at,
+            )
+        except ITEM_ERRORS as error:
+            if not set_aside.ticker_failed(ticker, error, cause="DIVIDEND_WINDOW"):
+                raise
+            names_aside.append(_name_set_aside_rows(plan, ticker, "DIVIDEND_WINDOW", error))
+            continue
         if window.status not in {
             "AVAILABLE",
             "KNOWN_NO_ANNOUNCED_DIVIDEND",
         }:
+            coverage_codes = (
+                window.reason_codes
+                or ("DIVIDEND_COVERAGE_UNAVAILABLE",)
+            )
+            if set_aside.coverage_unavailable(ticker, coverage_codes):
+                # r205 iso: no name is valued without its dividend coverage; this name's valuation inputs are set
+                # aside for the pass (its row stays, with its codes plus VALUATION_INPUT_SET_ASIDE) instead of every
+                # name waiting, unless the pass is systemic (then the row and `missing` are as before).
+                names_aside.append((
+                    _coverage_evidence(plan, ticker, window, coverage_codes),
+                    _coverage_evidence(plan, ticker, window, (*coverage_codes, VALUATION_INPUT_SET_ASIDE)),
+                ))
+                continue
             missing = True
             evidence.append(_evidence(
                 "DIVIDEND_COVERAGE",
@@ -1452,7 +1532,25 @@ def _load_valuations(
                 ),
             ))
             continue
-        coverage = dividend_coverage_reference_from_window(window)
+        try:
+            coverage = dividend_coverage_reference_from_window(window)
+            flows = tuple(
+                DividendCashFlow(
+                    row.ex_dividend_date,
+                    row.split_adjusted_cash_amount
+                    or row.original_cash_amount,
+                )
+                for row in window.dividends
+                if (
+                    row.split_adjusted_cash_amount
+                    or row.original_cash_amount
+                ) is not None
+            )
+        except ITEM_ERRORS as error:
+            if not set_aside.ticker_failed(ticker, error, cause="DIVIDEND_COVERAGE"):
+                raise
+            names_aside.append(_name_set_aside_rows(plan, ticker, "DIVIDEND_COVERAGE", error))
+            continue
         evidence.append(_evidence(
             "DIVIDEND_COVERAGE",
             ticker,
@@ -1475,61 +1573,71 @@ def _load_valuations(
             known_at=plan.known_at,
             valid_until=plan.valid_until,
         ))
-        flows = tuple(
-            DividendCashFlow(
-                row.ex_dividend_date,
-                row.split_adjusted_cash_amount
-                or row.original_cash_amount,
-            )
-            for row in window.dividends
-            if (
-                row.split_adjusted_cash_amount
-                or row.original_cash_amount
-            ) is not None
-        )
+        ticker_valued = 0
         for expiration in expirations:
-            candidate = prepare_expiration_valuation_candidate(
-                curve=curve,
-                expected_rate_date=rate_date,
-                valuation_date=plan.control_plane.session_date,
-                expiration_date=expiration,
-                spot=spot,
-                selected_at=plan.known_at,
-                # The general receipt age stays one day (it bounds a Treasury receipt under the receipt-age policy);
-                # only the dividend receipt follows the dividend policy below.
-                maximum_age_seconds=min(plan.dividend_maximum_age_seconds, _DIVIDEND_MAXIMUM_AGE_SECONDS),
-                cash_flows=tuple(
-                    row for row in flows if row.ex_date <= expiration
-                ),
-                dividend_coverage_start=window.window_start,
-                dividend_coverage_end=window.window_end,
-                dividend_coverage_complete=True,
-                dividend_received_at=coverage.received_at,
-                dividend_source_key=(
-                    f"{ticker}:DIVIDEND:{coverage.coverage_id}"
-                ),
-                dividend_payload_sha256=coverage.payload_sha256,
-                treasury_freshness_policy=(
-                    plan.treasury_freshness_policy
-                ),
-                dividend_maximum_age_seconds=(
-                    plan.dividend_maximum_age_seconds
-                ),
-            )
-            valuation = valuation_reference_from_candidate(
-                candidate,
-                security_id=security_id,
-                ticker=ticker,
-                curve=curve,
-                dividend_coverage=coverage,
-                model_version=plan.model_version,
-                model_bundle_sha256=(
-                    plan.control_plane.pins.model_bundle_sha256
-                ),
-                valuation_policy_sha256=(
-                    plan.control_plane.pins.valuation_policy_sha256
-                ),
-            )
+            try:
+                candidate = prepare_expiration_valuation_candidate(
+                    curve=curve,
+                    expected_rate_date=rate_date,
+                    valuation_date=plan.control_plane.session_date,
+                    expiration_date=expiration,
+                    spot=spot,
+                    selected_at=plan.known_at,
+                    # The general receipt age stays one day (it bounds a Treasury receipt under the receipt-age policy);
+                    # only the dividend receipt follows the dividend policy below.
+                    maximum_age_seconds=min(plan.dividend_maximum_age_seconds, _DIVIDEND_MAXIMUM_AGE_SECONDS),
+                    cash_flows=tuple(
+                        row for row in flows if row.ex_date <= expiration
+                    ),
+                    dividend_coverage_start=window.window_start,
+                    dividend_coverage_end=window.window_end,
+                    dividend_coverage_complete=True,
+                    dividend_received_at=coverage.received_at,
+                    dividend_source_key=(
+                        f"{ticker}:DIVIDEND:{coverage.coverage_id}"
+                    ),
+                    dividend_payload_sha256=coverage.payload_sha256,
+                    treasury_freshness_policy=(
+                        plan.treasury_freshness_policy
+                    ),
+                    dividend_maximum_age_seconds=(
+                        plan.dividend_maximum_age_seconds
+                    ),
+                )
+                valuation = valuation_reference_from_candidate(
+                    candidate,
+                    security_id=security_id,
+                    ticker=ticker,
+                    curve=curve,
+                    dividend_coverage=coverage,
+                    model_version=plan.model_version,
+                    model_bundle_sha256=(
+                        plan.control_plane.pins.model_bundle_sha256
+                    ),
+                    valuation_policy_sha256=(
+                        plan.control_plane.pins.valuation_policy_sha256
+                    ),
+                )
+            except ITEM_ERRORS as error:
+                if not set_aside.failed(ticker, expiration, error):
+                    raise
+                evidence.append(_evidence(
+                    VALUATION_EVIDENCE_KIND,
+                    f"{ticker}:{expiration.isoformat()}",
+                    ReferenceAvailability.UNAVAILABLE,
+                    {
+                        "ticker": ticker,
+                        "expiration": expiration,
+                        "reason_code": VALUATION_INPUT_SET_ASIDE,
+                        **error_detail(error),
+                    },
+                    known_at=plan.known_at,
+                    valid_until=plan.valid_until,
+                    reason_codes=(VALUATION_INPUT_SET_ASIDE,),
+                ))
+                continue
+            ticker_valued += 1
+            valued.append((ticker, expiration.isoformat()))
             valuations.append(valuation)
             evidence.append(_evidence(
                 "VALUATION_MODEL_INPUT",
@@ -1543,6 +1651,17 @@ def _load_valuations(
                 known_at=plan.known_at,
                 valid_until=plan.valid_until,
             ))
+        if not ticker_valued and set_aside.ticker_failed(ticker, None, cause="EVERY_EXPIRY"):
+            # Every expiry of this name failed (each has its row above): the name has no valuation input this pass.
+            names_aside.append(_name_set_aside_rows(plan, ticker, "EVERY_EXPIRY", None))
+    # Systemic (more names than `systemic_limit`, or every name): the first error raises as before, or, when nothing
+    # raised (dividend coverage unavailable for many names), the names block as before. Otherwise: the line and faults,
+    # and the names left without a valuation input are accepted (`_accepted_unavailable_metric`).
+    accepted = set_aside.finish(valued=valued)
+    for blocking, accepted_row in names_aside:
+        evidence.append(accepted_row if accepted else blocking)
+    if names_aside and not accepted:
+        missing = True
     return tuple(valuations), missing
 
 
@@ -1583,6 +1702,8 @@ def load_opening_reference_inputs_cursor(
         treasury_freshness_policy=_TREASURY_FRESHNESS_POLICY,
         dividend_maximum_age_seconds=_dividend_maximum_age_seconds(),
         model_version=model_version,
+        # r205 iso: names the lifecycle in the set-aside line and fault (the window's plan has no such field).
+        reference_set_aside_stage="SESSION_ACTIVATION",
     )
     evidence: list[AdvancedOptionsReferenceProducerEvidence] = []
     curve, rate_date = _load_treasury_curve(cursor, scope, evidence)

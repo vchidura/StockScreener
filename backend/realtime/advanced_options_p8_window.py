@@ -26,6 +26,7 @@ from .advanced_options_equity_input import (
 from .advanced_options_cycle import AdvancedOptionsDatasetFlowIdentity
 from .advanced_options_alert_context import record_options_alert_context  # G106 alert context (Nov 18)
 from .fault_journal import emit_fault
+from .advanced_options_reference_set_aside import package_set_aside_codes  # r205 iso
 from .advanced_options_loaders import (
     build_canonical_advanced_options_runtime_binding,
 )
@@ -643,7 +644,10 @@ def _evidence_builder(
             # Nov 10: incomplete leg evidence for one selected package records it unmarked instead of failing
             # every evaluation in the window. r146: reported once the unmarked evidence is built (a package that
             # fails unmarked too is reported only as EVALUATION_DROPPED); same lines as before otherwise.
-            unmarked = evidence(evaluation, None, "PACKAGE_EVIDENCE_INCOMPLETE")
+            # r205 iso: a leg on an expiry (or name) this window's reference set aside also names
+            # VALUATION_INPUT_SET_ASIDE (() on every window without a set-aside, so the evidence is as before).
+            unmarked = evidence(evaluation, None, "PACKAGE_EVIDENCE_INCOMPLETE", *package_set_aside_codes(
+                evaluation.underlyer, evaluation.package.legs))
             if f"unmarked:{evaluation.evaluation_id}" not in reported:
                 reported.add(f"unmarked:{evaluation.evaluation_id}")
                 _LOGGER.warning(

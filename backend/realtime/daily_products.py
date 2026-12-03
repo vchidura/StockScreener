@@ -71,6 +71,7 @@ from .portal_projection_repository import (
     RELEASE_CLASS_SESSION_CLOSE, PortalReleaseReceipt, publish_portal_release_cursor, session_close_snapshot,
 )
 from .preflight import ProviderTier
+from .rsi2_dip_record import record_counts, record_rsi2_dip
 from .screening_repository import load_daily_products_input
 from .setup_summary_projection import setup_executor
 from .strategy_projection import (
@@ -489,9 +490,11 @@ def default_cutoff_cursor(cursor, cohort_id, now: datetime) -> datetime:
 def run_daily_products(compute_database, publication_database, *, cohort_id: UUID, session: date,
                        cutoff: datetime | None = None, mode: str, dry_run: bool = False,
                        source_closure: bool = False, force: bool = False, workers: int = 1,
-                       prepare: bool = False, clock=time.perf_counter):
+                       prepare: bool = False, clock=time.perf_counter, trigger: str | None = None,
+                       record_path=None):
     """The whole job for one (cohort, completed session). Raises on failure (nothing released). `prepare`: compute and
-    store, no release (PREPARED); otherwise publish (stored prepared products are released without computing)."""
+    store, no release (PREPARED); otherwise publish (stored prepared products are released without computing).
+    `trigger` and `record_path` only label and place the record-only dip rule's line (`rsi2_dip_record`)."""
     _check_database(publication_database, RealtimeDatabaseRole.PUBLICATION)
     if cutoff is None:
         with compute_database.transaction(read_only=True, dict_cursor=True) as cursor:
@@ -501,6 +504,12 @@ def run_daily_products(compute_database, publication_database, *, cohort_id: UUI
                                               workers=workers, clock=clock)
     if stored is not None:
         return stored
+    if not products.prepared:
+        # Dec 3 (record only): REALTIME_V2_RSI2_DIP=RECORD writes the dip rule's line for this session from the
+        # adjusted daily bars just loaded. OFF (default) returns at once. It never raises and changes no product.
+        recorded = record_rsi2_dip(products.inputs, trigger=trigger, dry_run=dry_run, path=record_path)
+        if recorded is not None:
+            products.counts["rsi2_dip_record"] = record_counts(recorded)
     snapshots = {f"{s.snapshot_type}:{s.snapshot_key}": str(s.snapshot_id) for s in _snapshots(products)}
     if prepare and products.prepared:
         return DailyProductsOutcome(ALREADY_PREPARED, str(cohort_id), str(session), mode,
