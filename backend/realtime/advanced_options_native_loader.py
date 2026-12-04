@@ -1282,6 +1282,21 @@ def _degraded_underlying_instrument_ids(plan) -> frozenset:
         return frozenset()
 
 
+def _block_lane_on_context(
+    lane: AdvancedOptionsLaneInputs, context_reasons: tuple[str, ...],
+) -> AdvancedOptionsLaneInputs:
+    """r208 (Dec 4): a lane blocked by Equity context keeps no invocations.
+
+    AdvancedOptionsLaneInputs refuses a blocked lane with invocations; r206 / r207 kept the O3 lane's invocations here, so
+    a window with O3 context reasons raised ValueError at assembly instead of blocking the lane. The lane's input
+    identity is computed before this step and is unchanged; windows without context reasons never reach it.
+    """
+    return AdvancedOptionsLaneInputs(
+        invocations=(),
+        blocked_reason_codes=tuple(sorted({*lane.blocked_reason_codes, *context_reasons})),
+    )
+
+
 def _load_o3(
     cursor,
     plan: AdvancedOptionsNativeInputPlan,
@@ -2273,13 +2288,7 @@ def assemble_advanced_options_native_inputs_cursor(
     # --- G106 RB5b END
     o3_context_reasons = equity_context.get(DetectorFamily.O3, ())
     if o3_context_reasons:
-        o3 = AdvancedOptionsLaneInputs(
-            invocations=o3.invocations,
-            blocked_reason_codes=tuple(sorted({
-                *o3.blocked_reason_codes,
-                *o3_context_reasons,
-            })),
-        )
+        o3 = _block_lane_on_context(o3, o3_context_reasons)
     input_identity = {
         "contract": NATIVE_INPUT_PLAN_VERSION,
         "scope": {
