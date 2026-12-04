@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
+import random
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -171,6 +173,7 @@ from .reference_facts import (
 )
 from .reference_seed import ReferenceKind
 from .stage_graph import STAGE_CATALOG_VERSION_V5
+from .transient_retry import retry_transient
 from .option_slot_set import (
     MarketChannel,
     SlotSetKind,
@@ -214,6 +217,30 @@ def c8_options_tier_binding(*, cohort_id, profile_id, manifest_sha256, effective
 
 
 _LOGGER = logging.getLogger(__name__)
+
+# r207 small [1] (Dec 3 14:33:02 UTC: the lifecycle exited on a SerializationFailure, "canceled on identification as a
+# pivot", in the activation's SERIALIZABLE prerequisites transaction while it read the Equity bar history; Docker
+# restarted it and the same activation succeeded 4 s later). That transaction is one whole unit (the provider rolls it
+# back on any error, a failed COMMIT included) with no provider work, so a serialization failure (40001) or a deadlock
+# (40P01: the server aborts the whole transaction too) repeats it from the start with the same inputs, at most 3
+# times, with a short jittered backoff, and only while the session's hard stop is ahead. Any other error, and the last
+# conflict, is raised as before (the lifecycle marks the row RETRY and exits). Error path only: a first-attempt success
+# runs the same statements once, as before.
+ACTIVATION_CONFLICT_ATTEMPTS = 3
+ACTIVATION_CONFLICT_BASE_DELAY_SECONDS = 0.25
+ACTIVATION_CONFLICT_MAXIMUM_DELAY_SECONDS = 1.0
+ACTIVATION_CONFLICT_SQLSTATES = frozenset({"40001", "40P01"})
+
+
+def _activation_conflict_sqlstate(error: BaseException) -> str:
+    return str(getattr(error, "pgcode", "") or "")
+
+
+def _activation_conflict_wait(delay_seconds: float) -> None:
+    """The backoff before an activation retry: the delay times a uniform 0.5-1.5 jitter (two lifecycles never retry
+    in step)."""
+    time.sleep(delay_seconds * random.uniform(0.5, 1.5))
+
 
 # V4.1 rehearsal (Nov 13 03:59): the v3-family profiles (v3, v4) drop every 0-5 DTE candidate whose underlying has no
 # supported last-trading convention (SHORT_EXPIRY_PRODUCT_CONVENTION_UNSUPPORTED); only the manual pre-session script
@@ -2119,7 +2146,50 @@ class PostgresAutomaticOptionsPreparationExecutor(
             session_binding_id=session_binding.binding_id,
         )
 
-    def _persist_session_prerequisites(
+    def _persist_session_prerequisites(self, claim, **inputs):
+        """The activation's SERIALIZABLE prerequisites transaction, repeated whole on a serialization failure or a
+        deadlock (r207 small [1], `ACTIVATION_CONFLICT_ATTEMPTS`): one log line per retry naming the SQLSTATE, a
+        RECOVERED fault when a retry succeeded, RETRY_EXHAUSTED and the last error raised when none did."""
+        hard_stop = inputs["hard_stop"]
+
+        def retryable(error):
+            return (
+                _activation_conflict_sqlstate(error)
+                in ACTIVATION_CONFLICT_SQLSTATES
+                and self._clock() < hard_stop
+            )
+
+        def log_retry(attempt, error, delay_seconds):
+            _LOGGER.warning(
+                "advanced_options_activation_retry unit=session-prerequisites session=%s revision=%s "
+                "attempt=%d/%d sqlstate=%s error=%s backoff_base_s=%.2f",
+                claim.session_date.isoformat(),
+                claim.revision_id,
+                attempt,
+                ACTIVATION_CONFLICT_ATTEMPTS,
+                _activation_conflict_sqlstate(error),
+                type(error).__name__,
+                delay_seconds,
+            )
+
+        return retry_transient(
+            lambda: self._persist_session_prerequisites_once(
+                claim,
+                **inputs,
+            ),
+            name="options-session-activation-prerequisites",
+            service="options-lifecycle",
+            attempts=ACTIVATION_CONFLICT_ATTEMPTS,
+            base_delay_seconds=ACTIVATION_CONFLICT_BASE_DELAY_SECONDS,
+            maximum_delay_seconds=(
+                ACTIVATION_CONFLICT_MAXIMUM_DELAY_SECONDS
+            ),
+            wait=_activation_conflict_wait,
+            classify=retryable,
+            on_retry=log_retry,
+        )
+
+    def _persist_session_prerequisites_once(
         self,
         claim,
         *,

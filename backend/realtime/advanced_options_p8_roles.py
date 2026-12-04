@@ -148,6 +148,23 @@ from .database_access_v2 import (
 )
 from .materialization import MaterializerShardMap, initial_materializer_state
 from .options_late_start import options_late_start_point, p8_state_at_activation_mode
+from . import options_session_binding as options_session_binding_module  # r207 bind v2: budget read at call time
+from .options_session_binding import (  # r207 bind (Dec 4)
+    SESSION_BINDING_ON,
+    SESSION_BINDING_RECORD,
+    SessionTemplateRefused,
+    bound_template_statements,
+    build_p8_session_template,
+    compare_session_template,
+    is_session_template,
+    load_session_binding_ledger,
+    options_session_binding_mode,
+    session_binding_ledger_path,
+    session_template_evidence,
+    session_template_fallback_reason,
+    session_template_parts,
+    write_session_binding_ledger,
+)
 from .journal import PersistentRawJournalReader, RawJournalReader
 from .migrations import EXPECTED_V2_DATABASE_NAME
 from .normalizer import InstrumentAdmission, NORMALIZER_VERSION
@@ -3692,6 +3709,15 @@ def _persist_c6_flow_consumers_cursor(
         )
 
 
+def _flow_context_cutoff(binding):
+    """The cutoff of the flow role's in-memory StageContext window record (the flow stage reads only the context's plan
+    and transactions; the record is never persisted): the bound per-E binding's Options input receipt cutoff, as
+    before. r207 bind: a session template has no per-E receipts and gives the session's acquisition start."""
+    if is_session_template(binding):
+        return binding.flow_context_cutoff
+    return binding.enrollment.control_plane.receipts.options_input_ready.spec.cutoff
+
+
 def _run_flow(
     *,
     package,
@@ -3846,6 +3872,7 @@ def _run_flow(
     plan = PostgresOrchestrationRepository(provider).load_plan(
         control.plan_id
     )
+    context_cutoff = _flow_context_cutoff(binding)  # r207 bind: a session template has no per-E receipts
     context = StageContext(
         plan=plan,
         window=WindowRecord(
@@ -3854,8 +3881,8 @@ def _run_flow(
             control.cohort_id,
             "MASSIVE_ADVANCED",
             f"p8-{package['package_nonce']}",
-            control.receipts.options_input_ready.spec.cutoff,
-            control.receipts.options_input_ready.spec.cutoff,
+            context_cutoff,
+            context_cutoff,
             datetime.fromisoformat(package["window"]["stop_utc"]),
             "RUNNING",
         ),
@@ -4529,6 +4556,481 @@ def _run_window(
     }
 
 
+# --- r207 bind (Dec 4 2026): the session-level binding at activation (rollout/r206/SESSION_BINDING_DESIGN.md phase A) ---
+
+_SESSION_BINDING_KINDS = (
+    AdvancedOptionsProcessKind.INGRESS,
+    AdvancedOptionsProcessKind.MARKET_STATE,
+    AdvancedOptionsProcessKind.FLOW,
+)
+_SESSION_TEMPLATE_RESTART_KINDS = (
+    AdvancedOptionsProcessKind.MARKET_STATE,
+    AdvancedOptionsProcessKind.FLOW,
+)
+
+
+def _session_template_derived_parts(binding, selection_plan, acquisition) -> dict[str, object]:
+    """What the roles derive from a binding's session identity, computed with the roles' own functions: the market-state
+    shard layout, the flow contract scope (+ unavailable contracts), the normalizer admissions, the ingress journal
+    registration inputs and the acquisition identity check of the V3 observer. Equal for a template and a per-E binding =
+    every role builds the same keys (checkpoints, leases, registration) either way."""
+    control = binding.enrollment.control_plane
+    layout = _shard_layout(binding, selection_plan)
+    resolution = _contract_scope_resolution(binding, load_advanced_options_flow_policy())
+    admissions = _admissions(binding, selection_plan)
+    contracts = tuple(sorted(row.contract_ticker for row in binding.enrollment.activity_selection.contracts))
+    return {
+        "shard_map_sha256": layout.shard_map.sha256,
+        "shard_count": layout.shard_map.shard_count,
+        "persistent_shard_ids": [str(shard.shard_id) for shard in layout.persistent_shards],
+        "flow_contract_scope_sha256": None if resolution.scope is None else resolution.scope.sha256,
+        "flow_unavailable": [[entry.contract_ticker, entry.reason_code] for entry in resolution.unavailable],
+        "admissions_sha256": canonical_sha256(sorted(
+            (ticker, admission.instrument_id, admission.underlying, admission.shard_id)
+            for ticker, admission in admissions.items()
+        )),
+        "registration": {
+            "journal_generation": str(control.source_flow.journal_generation),
+            "plan_id": str(control.plan_id),
+            "stream_session_id": str(acquisition.stream_session_id),
+            "cohort_id": str(control.cohort_id),
+            "manifest_id": str(control.manifest_id),
+            "session_date": control.session_date.isoformat(),
+            "shard_ids": list(range(layout.shard_map.shard_count)),
+            "shard_map_sha256": layout.shard_map.sha256,
+        },
+        "acquisition_identity": {
+            "cohort": acquisition.authority.cohort_id == control.cohort_id,
+            "journal_generation": (
+                acquisition.authority.journal_generation == control.source_flow.journal_generation
+            ),
+            "contract_tickers": tuple(acquisition.contract_tickers) == contracts,
+        },
+    }
+
+
+def _session_row_age_seconds(provider, session_binding_id) -> float | None:
+    with provider.transaction(APP_ROLE, read_only=True) as unit:
+        bound_template_statements(unit.cursor)
+        unit.cursor.execute(
+            "SELECT created_at FROM rt.advanced_options_continuous_sessions WHERE session_binding_id=%s",
+            (str(session_binding_id),),
+        )
+        row = unit.cursor.fetchone()
+    return None if row is None or row[0] is None else (datetime.now(UTC) - row[0]).total_seconds()
+
+
+class _SessionTemplateCheck:
+    """RECORD / ON: derive the session template at the session row (`derive`) and compare it with a per-E binding
+    (`compare`). Neither raises: a failure is a logged refusal (and a FAULT under ON), and the role takes today's path."""
+
+    def __init__(self, *, kind, mode, state, bundle, environment, session_binding, stop_event=None):
+        self.kind = kind
+        self.mode = mode
+        self._state = state
+        self._bundle = bundle
+        self._environment = environment
+        self._stop_event = stop_event
+        self.session_binding = session_binding
+        self.skipped = None  # v2: ALREADY_ATTACHED / FALLBACK: no derive, no compare (today's path)
+        self.template = None
+        self.expected = None
+        self.refused = None
+        self._selection_plan = None
+        self._acquisition = None
+        self.ledger_path = None
+        self.ledger = {"template_failures": 0, "diverged": False}
+
+    def _refuse(self, reason: str, detail: str = ""):
+        self.refused = reason
+        _LOGGER.warning(
+            "P8_SESSION_TEMPLATE event=REFUSED mode=%s kind=%s reason=%s detail=%s path=TODAYS_PATH",
+            self.mode, self.kind.value, reason, str(detail)[:200],
+        )
+        if self.mode == SESSION_BINDING_ON:
+            emit_fault(
+                kind="P8_SESSION_TEMPLATE_REFUSED", severity="DEGRADED", recoverable=True, action="TODAYS_PATH",
+                message=f"session template refused ({reason}); {self.kind.value} binds at the first attach",
+                key=f"{self.kind.value}:{reason}",
+                context={"kind": self.kind.value, "reason": reason, "detail": str(detail)[:200]},
+            )
+        return None
+
+    def _derive_work(self):
+        """The derive itself (own short-lived pool; the builder's and the age read's statements are bounded)."""
+        try:
+            provider, pool = _provider(self._environment)
+        except Exception as error:  # noqa: BLE001 - a refusal, never a role failure
+            raise SessionTemplateRefused(
+                "DATABASE_UNAVAILABLE", f"{type(error).__name__}: {str(error)[:160]}"
+            ) from error
+        try:
+            template = build_p8_session_template(
+                provider=provider, session_state=self._state, bundle=self._bundle, stop_event=self._stop_event,
+            )
+            selection_plan = _selection_plan(self._state)
+            acquisition = self._state.load_acquisition_binding()
+            expected = {
+                **session_template_parts(template),
+                "derived": _session_template_derived_parts(template, selection_plan, acquisition),
+            }
+            try:
+                row_age = _session_row_age_seconds(provider, template.session_binding_id)
+            except Exception:  # noqa: BLE001 - the age is evidence only
+                row_age = None
+            return template, expected, row_age, selection_plan, acquisition
+        finally:
+            pool.closeall()
+
+    def derive(self):
+        """Never raises. v2 (review Dec 3): bounded - the derive runs in a daemon thread and the role waits for it at
+        most TEMPLATE_DERIVE_BUDGET_SECONDS, stop-aware (a SIGTERM ends the wait at once); its statements are bounded
+        (statement / lock timeout). Over budget or stopped = REFUSED, today's path; a late result is discarded."""
+        import threading
+
+        started = time.monotonic()
+        outcome = {}
+        done = Event()
+
+        def work():
+            try:
+                outcome["value"] = self._derive_work()
+            except BaseException as error:  # noqa: BLE001 - handed to the waiting role thread
+                outcome["error"] = error
+            finally:
+                done.set()
+
+        threading.Thread(
+            target=work, name=f"p8-session-template-derive-{self.kind.value.casefold()}", daemon=True,
+        ).start()
+        budget = float(options_session_binding_module.TEMPLATE_DERIVE_BUDGET_SECONDS)
+        while not done.is_set():
+            if self._stop_event is not None and self._stop_event.is_set():
+                return self._refuse("STOPPED", "the role stopped during the derive")
+            remaining = started + budget - time.monotonic()
+            if remaining <= 0:
+                return self._refuse("TEMPLATE_DERIVE_TIMEOUT", f"no template within {budget:.1f}s")
+            done.wait(min(0.05, remaining))
+        error = outcome.get("error")
+        if isinstance(error, SessionTemplateRefused):
+            return self._refuse(error.reason, error.detail)
+        if error is not None:
+            return self._refuse("TEMPLATE_BUILD_FAILED", f"{type(error).__name__}: {str(error)[:160]}")
+        template, expected, row_age, self._selection_plan, self._acquisition = outcome["value"]
+        self.template = template
+        self.expected = expected
+        _LOGGER.warning(
+            "P8_SESSION_TEMPLATE event=DERIVED mode=%s kind=%s template_sha256=%s session_binding_id=%s contracts=%d "
+            "shard_map_sha256=%s flow_scope_sha256=%s journal_generation=%s seconds=%.3f session_row_age_seconds=%s",
+            self.mode, self.kind.value, template.template_sha256, template.session_binding_id,
+            len(template.enrollment.activity_selection.contracts), expected["derived"]["shard_map_sha256"],
+            expected["derived"]["flow_contract_scope_sha256"],
+            template.enrollment.control_plane.source_flow.journal_generation, time.monotonic() - started,
+            "NA" if row_age is None else f"{row_age:.1f}",
+        )
+        return template
+
+    def compare(self, binding, *, sequence):
+        """The diffs (empty = identical), or None when there is no template or the comparison itself failed."""
+        if self.expected is None:
+            _LOGGER.warning(
+                "P8_SESSION_TEMPLATE event=COMPARED mode=%s kind=%s match=NA reason=NO_TEMPLATE refused=%s "
+                "attach_sequence=%s",
+                self.mode, self.kind.value, self.refused, sequence,
+            )
+            return None
+        try:
+            actual = {
+                **session_template_parts(binding),
+                "derived": _session_template_derived_parts(binding, self._selection_plan, self._acquisition),
+            }
+            diffs = compare_session_template(self.expected, actual)
+        except Exception as error:  # noqa: BLE001 - evidence only
+            _LOGGER.warning(
+                "P8_SESSION_TEMPLATE event=COMPARE_FAILED mode=%s kind=%s attach_sequence=%s error=%s",
+                self.mode, self.kind.value, sequence, f"{type(error).__name__}: {str(error)[:200]}",
+            )
+            return None
+        _LOGGER.warning(
+            "P8_SESSION_TEMPLATE event=COMPARED mode=%s kind=%s match=%s diff_count=%d diffs=%s attach_sequence=%s "
+            "window_id=%s template_sha256=%s",
+            self.mode, self.kind.value, "true" if not diffs else "false", len(diffs),
+            json.dumps(diffs[:12]), sequence, getattr(binding, "window_id", None), self.template.template_sha256,
+        )
+        return diffs
+
+    def on_template_or_none(self):
+        """ON: the template to bind, or None for today's path (already attached: a restart in the session; the ledger
+        says fall back; or the template is refused). Today's path still compares at the attach."""
+        if self.already_attached():
+            return None
+        self.ledger_path = session_binding_ledger_path(self._environment, self.kind.value)
+        self.ledger = load_session_binding_ledger(self.ledger_path, self.session_binding.binding_id)
+        reason = session_template_fallback_reason(self.ledger)
+        if reason is not None:
+            _LOGGER.warning(
+                "P8_SESSION_TEMPLATE event=FALLBACK mode=ON kind=%s reason=%s template_failures=%s path=TODAYS_PATH",
+                self.kind.value, reason, self.ledger.get("template_failures"),
+            )
+            self.skipped = "FALLBACK"
+            return None
+        return self.derive()
+
+    def already_attached(self) -> bool:
+        """v2 (review Dec 3): a (re)start after the session's first attach takes today's path at once - no derive, no
+        compare (the first start's compare is the evidence; a restart must not wait on a derive to rebind)."""
+        attached = self._state.load_latest_downstream_binding(self.session_binding)
+        if attached is None:
+            return False
+        self.skipped = "ALREADY_ATTACHED"
+        _LOGGER.warning(
+            "P8_SESSION_TEMPLATE event=SKIPPED mode=%s kind=%s reason=ALREADY_ATTACHED attach_sequence=%s "
+            "path=TODAYS_PATH",
+            self.mode, self.kind.value, attached.sequence,
+        )
+        return True
+
+    def record_failure(self, error: BaseException) -> None:
+        if self.ledger_path is None:
+            return
+        self.ledger["template_failures"] = int(self.ledger.get("template_failures") or 0) + 1
+        write_session_binding_ledger(self.ledger_path, self.ledger)
+        emit_fault(
+            kind="P8_SESSION_TEMPLATE_ROLE_FAILED", severity="ERROR", recoverable=True, action="RESTART",
+            message=f"{self.kind.value} failed while bound to the session template: {type(error).__name__}",
+            key=f"{self.kind.value}:{type(error).__name__}",
+            context={
+                "kind": self.kind.value, "template_failures": self.ledger["template_failures"],
+                "error": f"{type(error).__name__}: {str(error)[:200]}",
+            },
+        )
+
+    def record_divergence(self, reason: str, diffs) -> None:
+        self.ledger["diverged"] = True
+        if self.ledger_path is not None:
+            write_session_binding_ledger(self.ledger_path, self.ledger)
+        restart = self.kind in _SESSION_TEMPLATE_RESTART_KINDS
+        emit_fault(
+            kind="P8_SESSION_TEMPLATE_DIVERGED", severity="ERROR", recoverable=True,
+            action="RESTART_ON_PER_E_BINDING" if restart else "KEEP_RUNNING",
+            message=f"session template differs from the first per-E binding ({reason}) on {self.kind.value}",
+            key=f"{self.kind.value}:{reason}",
+            context={"kind": self.kind.value, "reason": reason, "diffs": list(diffs or ())[:12]},
+        )
+
+
+def _first_attached_production_binding(provider, session_binding_id):
+    from .advanced_options_p8_runtime import p8_downstream_binding_from_payload
+
+    with provider.transaction(APP_ROLE, read_only=True) as unit:
+        bound_template_statements(unit.cursor)
+        unit.cursor.execute(
+            "SELECT binding_document FROM rt.advanced_options_downstream_bindings "
+            "WHERE session_binding_id=%s AND sequence=1",
+            (str(session_binding_id),),
+        )
+        row = unit.cursor.fetchone()
+    if row is None:
+        return None
+    attached = p8_downstream_binding_from_payload(row[0])
+    return p8_production_binding_from_payload(dict(attached.production_binding))
+
+
+class _SessionTemplateAttachWatcher:
+    """ON: a role bound to the template compares it with the session's first per-E binding once that is attached (own
+    connection; never touches the role's pool). A mismatch is a FAULT; market-state and flow then stop (the service
+    restarts them in process and they bind the per-E binding: today's path); ingress keeps running. A comparison that
+    cannot be made 3 times in a row is treated as a mismatch."""
+
+    POLL_SECONDS = 1.0
+    COMPARE_ATTEMPTS = 3
+
+    def __init__(self, *, check, environment, stop_event):
+        import threading
+
+        self._check = check
+        self._environment = environment
+        self._stop_event = stop_event
+        self._closed = Event()
+        self.restart_requested = False
+        self.result = None
+        self._thread = threading.Thread(
+            target=self._run, name=f"p8-session-template-{check.kind.value.casefold()}", daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def close(self) -> None:
+        self._closed.set()
+        self._thread.join(timeout=5.0)
+
+    def _diverged(self, reason: str, diffs) -> None:
+        self.result = reason
+        self._check.record_divergence(reason, diffs)
+        if self._check.kind in _SESSION_TEMPLATE_RESTART_KINDS:
+            self.restart_requested = True
+            _LOGGER.warning(
+                "P8_SESSION_TEMPLATE event=RESTART kind=%s reason=%s next=PER_E_BINDING", self._check.kind.value, reason,
+            )
+            self._stop_event.set()
+
+    def _run(self) -> None:
+        try:
+            provider, pool = _provider(self._environment)
+        except Exception as error:  # noqa: BLE001 - the comparison is unavailable: treated as a mismatch
+            _LOGGER.warning("P8_SESSION_TEMPLATE event=COMPARE_FAILED kind=%s error=%s", self._check.kind.value,
+                            f"{type(error).__name__}: {str(error)[:200]}")
+            self._diverged("COMPARE_UNAVAILABLE", ())
+            return
+        failures = 0
+        try:
+            while not self._closed.is_set() and not self._stop_event.is_set():
+                diffs = None
+                try:
+                    production = _first_attached_production_binding(provider, self._check.template.session_binding_id)
+                except Exception as error:  # noqa: BLE001 - counted below
+                    _LOGGER.warning("P8_SESSION_TEMPLATE event=COMPARE_FAILED kind=%s error=%s",
+                                    self._check.kind.value, f"{type(error).__name__}: {str(error)[:200]}")
+                    production = None
+                    failures += 1
+                else:
+                    if production is not None:
+                        diffs = self._check.compare(production, sequence=1)
+                        if diffs is None:
+                            failures += 1
+                        elif diffs:
+                            self._diverged("TEMPLATE_DIVERGED", diffs)
+                            return
+                        else:
+                            self.result = "MATCH"
+                            return
+                if failures >= self.COMPARE_ATTEMPTS:
+                    self._diverged("COMPARE_UNAVAILABLE", ())
+                    return
+                self._closed.wait(self.POLL_SECONDS)
+        finally:
+            pool.closeall()
+
+
+def _record_session_template_failure(provider, template, *, bundle, kind, error) -> None:
+    """A role bound to the template failed: the FAILED member row targets the session's earliest open window (the
+    window the hold controller holds the consumers at; today the role's bound window is that same first window); with
+    no open window yet there is no row to write (the FAULT is the record)."""
+    try:
+        session = session_acquisition_authorization_from_payload(
+            bundle["v3_authorities"]["session_acquisition"]
+        )
+        with provider.transaction(APP_ROLE, read_only=True) as unit:
+            unit.cursor.execute(
+                "SELECT cycle.target_window_id::text "
+                "FROM rt.advanced_options_window_cycle_authorizations AS cycle "
+                "JOIN rt.window_runs AS window_run ON window_run.window_id=cycle.target_window_id "
+                "WHERE cycle.session_authorization_id=%s AND window_run.state IN ('PENDING','RUNNING') "
+                "AND window_run.deadline>%s ORDER BY cycle.options_cutoff,cycle.target_window_id LIMIT 1",
+                (str(session.authorization_id), datetime.now(UTC)),
+            )
+            row = unit.cursor.fetchone()
+    except Exception as lookup_error:  # noqa: BLE001 - the role's own error is what propagates
+        _LOGGER.error("P8_SESSION_TEMPLATE event=FAILURE_ROW_NOT_RECORDED kind=%s error=%s", kind.value,
+                      f"{type(lookup_error).__name__}: {str(lookup_error)[:200]}")
+        return
+    if row is None:
+        _LOGGER.error("P8_SESSION_TEMPLATE event=FAILURE_ROW_NOT_RECORDED kind=%s reason=NO_OPEN_WINDOW", kind.value)
+        return
+    _record_v3_resident_failure(
+        provider,
+        dataclass_replace(template, window_id=UUID(str(row[0]))),
+        bundle=bundle,
+        kind=kind,
+        error=error,
+    )
+
+
+SESSION_TEMPLATE_FIRST_FRAME_WAIT_SECONDS = 60.0
+
+
+def _wait_first_acquisition_frame(environment, template, stop_event, *, timeout=SESSION_TEMPLATE_FIRST_FRAME_WAIT_SECONDS):
+    """ON, ingress: wait (stop-aware, bounded) until the acquisition journal holds its first frame. At the first attach
+    (today) the journal always has frames, so the observer's stream session row starts at the first frame's receipt;
+    bound at the session row the file can exist ~1 s before that frame. Past the bound the observer runs as it is."""
+    path = (
+        _journal_root(environment)
+        / "options-acquisition"
+        / str(template.enrollment.control_plane.source_flow.journal_generation)
+        / "options.sqlite"
+    )
+    deadline = time.monotonic() + timeout
+    while not stop_event.is_set() and time.monotonic() < deadline:
+        if path.is_file():
+            try:
+                if RawJournalReader(path).read_after(0, limit=1):
+                    return True
+            except Exception:  # noqa: BLE001 - a journal still being created: look again
+                pass
+        stop_event.wait(0.2)
+    _LOGGER.warning("P8_SESSION_TEMPLATE event=FIRST_FRAME_NOT_SEEN kind=INGRESS waited_seconds=%.0f", timeout)
+    return False
+
+
+def _run_p8_role_on_session_template(
+    *,
+    kind,
+    package,
+    bundle,
+    environment,
+    stop_event,
+    state_observer,
+    session_state,
+    check,
+):
+    """ON: the resident role runs bound to the session template from the session row (design 2.2 / 3.3)."""
+    template = check.template
+    provider, pool = _provider(environment)
+    watcher = None
+    try:
+        validate_advanced_options_v3_runtime_identity(package, bundle)
+        if kind is AdvancedOptionsProcessKind.INGRESS:
+            _wait_first_acquisition_frame(environment, template, stop_event)
+        if state_observer is not None:
+            state_observer(
+                "BOUND_TO_SESSION",
+                session_template_evidence(template, template_failures=check.ledger.get("template_failures", 0)),
+            )
+        _LOGGER.warning(
+            "P8_SESSION_TEMPLATE event=BOUND mode=ON kind=%s template_sha256=%s template_window_id=%s contracts=%d",
+            kind.value, template.template_sha256, template.window_id,
+            len(template.enrollment.activity_selection.contracts),
+        )
+        watcher = _SessionTemplateAttachWatcher(check=check, environment=environment, stop_event=stop_event)
+        watcher.start()
+        arguments = {
+            "package": package,
+            "bundle": bundle,
+            "binding": template,
+            "provider": provider,
+            "environment": environment,
+            "stop_event": stop_event,
+            "session_state": session_state,
+        }
+        if kind is AdvancedOptionsProcessKind.INGRESS:
+            return _run_ingress(**arguments)
+        if kind is AdvancedOptionsProcessKind.MARKET_STATE:
+            return _run_market_state(**arguments)
+        if kind is AdvancedOptionsProcessKind.FLOW:
+            return _run_flow(**arguments)
+        raise RuntimeError("P8 Docker role kind is invalid")
+    except BaseException as error:
+        if not (watcher is not None and watcher.restart_requested):
+            check.record_failure(error)
+            _record_session_template_failure(provider, template, bundle=bundle, kind=kind, error=error)
+        raise
+    finally:
+        if watcher is not None:
+            watcher.close()
+        pool.closeall()
+
+
 def run_p8_role(
     *,
     kind,
@@ -4548,6 +5050,14 @@ def run_p8_role(
         if kind in _STATE_AT_ACTIVATION_KINDS
         else None
     )
+    # r207 bind: REALTIME_V3_OPTIONS_SESSION_BINDING (OFF / RECORD / ON) on the three resident roles, read before any
+    # wait or database work as well (an invalid value refuses the role at its start). OFF (unset) runs nothing new.
+    session_binding_mode = (
+        options_session_binding_mode(environment, service=kind.value)
+        if kind in _SESSION_BINDING_KINDS
+        else None
+    )
+    session_check = None
     v3 = (
         bundle.get("orchestration", {}).get("catalog_version")
         == STAGE_CATALOG_VERSION_V5
@@ -4579,6 +5089,24 @@ def run_p8_role(
             raise TypeError(
                 "P8 pre-open session binding must be an object"
             )
+        if session_binding_mode in (SESSION_BINDING_RECORD, SESSION_BINDING_ON):
+            # r207 bind: RECORD derives the template here and compares it at the attach below (no other change); ON
+            # runs the role on the template unless it is refused, already attached or past its failure limit.
+            session_check = _SessionTemplateCheck(
+                kind=kind, mode=session_binding_mode, state=state, bundle=bundle,
+                environment=environment, session_binding=session_binding, stop_event=stop_event,
+            )
+            if session_binding_mode == SESSION_BINDING_ON:
+                if session_check.on_template_or_none() is not None:
+                    return _run_p8_role_on_session_template(
+                        kind=kind, package=package, bundle=bundle, environment=environment,
+                        stop_event=stop_event, state_observer=state_observer, session_state=state,
+                        check=session_check,
+                    )
+            elif not session_check.already_attached():
+                session_check.derive()
+            if session_check.skipped is not None:
+                session_check = None  # v2: a restart after the first attach / the fallback: no compare either
         while not stop_event.is_set():
             attached_binding = state.load_latest_downstream_binding(
                 session_binding
@@ -4614,6 +5142,8 @@ def run_p8_role(
         )
     ):
         raise RuntimeError("P8 role binding changed")
+    if session_check is not None and attached_binding is not None:
+        session_check.compare(template_binding, sequence=attached_binding.sequence)  # r207 bind: logs only
     provider, pool = _provider(environment)
     bound_binding = None
     try:

@@ -26,9 +26,11 @@ from realtime.reference_repository import persist_reference_result  # noqa: E402
 from realtime.reference_seed import SeedStatus  # noqa: E402
 from realtime.reference_service import ReferenceSeedRequest  # noqa: E402
 from realtime.reference_transports import (  # noqa: E402
+    TREASURY_SEED_FALLBACK_REQUESTS,
     ReferenceTransportLimits,
     RequestsReferenceHttpTransport,
     build_live_reference_service,
+    treasury_seed_fallback_indexes,
 )
 from scripts.realtime_script_support import write_report  # noqa: E402
 from scripts.realtime_v2_audit_support import admin_settings, connect  # noqa: E402
@@ -97,6 +99,25 @@ class PacedAccountingReferenceTransport:
                 "completed_at": completed.isoformat(),
             })
             return response
+
+
+def request_contract_holds(result, requests) -> bool:
+    """The refresh's exact contract: EXPECTED_REQUESTS requests, all HTTP 200, READY with 29 members. r207 small [2]:
+    when the Treasury Atom feed answer was unusable and the seed read yield.xml instead, that one Atom request (any
+    status) and the extra yield.xml request (HTTP 200) are the only differences accepted; nothing else changes."""
+    fallback = treasury_seed_fallback_indexes(requests)
+    return not (
+        result.provider_requests != len(requests)
+        or len(fallback) > TREASURY_SEED_FALLBACK_REQUESTS
+        or result.provider_requests != EXPECTED_REQUESTS + len(fallback)
+        or result.manifest.status is not SeedStatus.READY
+        or len(result.manifest.members) != 29
+        or any(
+            request["status_code"] != 200
+            for index, request in enumerate(requests)
+            if index not in fallback
+        )
+    )
 
 
 def parse_args(argv=None):
@@ -194,7 +215,9 @@ def main(argv=None):
     started_at = datetime.now(timezone.utc)
     transport = PacedAccountingReferenceTransport(
         RequestsReferenceHttpTransport(),
-        maximum_requests=args.maximum_requests,
+        # r207 small [2]: room for the Treasury yield.xml fallback request; request_contract_holds accepts it only
+        # after an unusable Treasury Atom answer.
+        maximum_requests=args.maximum_requests + TREASURY_SEED_FALLBACK_REQUESTS,
         authorized_until=args.authorized_until,
     )
     service = build_live_reference_service(
@@ -219,13 +242,7 @@ def main(argv=None):
         started_at + timedelta(minutes=1),
         started_at + timedelta(hours=6),
     ))
-    if (
-        result.provider_requests != len(transport.requests)
-        or result.provider_requests != EXPECTED_REQUESTS
-        or result.manifest.status is not SeedStatus.READY
-        or len(result.manifest.members) != 29
-        or any(request["status_code"] != 200 for request in transport.requests)
-    ):
+    if not request_contract_holds(result, transport.requests):
         raise RuntimeError("V2 reference refresh failed its request, member or READY contract")
     with closing(connect(args.database, settings, application_name="refresh_v2_references")) as connection:
         with connection.cursor() as cursor:

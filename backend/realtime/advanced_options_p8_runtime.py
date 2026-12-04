@@ -103,6 +103,9 @@ P8_STATUS_SCHEMA = "advanced-options-p8-docker-service-status-v1"
 P8_STATUS_MAXIMUM_AGE_SECONDS = 20
 P8_READY_WAITING_FOR_E = "READY_WAITING_FOR_E"
 P8_BOUND_TO_E = "BOUND_TO_E"
+# r207 bind (REALTIME_V3_OPTIONS_SESSION_BINDING=ON only): a resident role bound to the session template before the
+# session's first per-E downstream binding is attached; the service loop moves it to BOUND_TO_E at that attach.
+P8_BOUND_TO_SESSION = "BOUND_TO_SESSION"
 P8_PREOPEN_SESSION_BINDING_SCHEMA = (
     "advanced-options-p8-preopen-session-binding-v1"
 )
@@ -2155,7 +2158,7 @@ def run_p8_docker_service(
         state: str,
         evidence: Mapping[str, object] | None = None,
     ) -> None:
-        if state not in {P8_READY_WAITING_FOR_E, P8_BOUND_TO_E}:
+        if state not in {P8_READY_WAITING_FOR_E, P8_BOUND_TO_E, P8_BOUND_TO_SESSION}:
             raise ValueError("P8 downstream binding state is invalid")
         with role_state_lock:
             role_state["state"] = state
@@ -2374,6 +2377,10 @@ def check_p8_docker_service_health(
         raise RuntimeError("P8 waiting service has an E binding")
     if state == P8_BOUND_TO_E:
         _validate_downstream_binding_evidence(downstream_binding)
+    if state == P8_BOUND_TO_SESSION:
+        from .options_session_binding import validate_session_template_evidence
+
+        validate_session_template_evidence(downstream_binding)
     if (
         status.get("schema") != P8_STATUS_SCHEMA
         or status.get("kind") != kind.value
@@ -2386,6 +2393,7 @@ def check_p8_docker_service_health(
         not in {
             P8_READY_WAITING_FOR_E,
             P8_BOUND_TO_E,
+            P8_BOUND_TO_SESSION,
             "ROLE_RUNNING",
             "ROLE_COMPLETE",
         }

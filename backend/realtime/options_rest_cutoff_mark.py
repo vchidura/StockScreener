@@ -53,6 +53,25 @@ r206 (D7, Dec 3 2026): while D7's v2 legs run (REALTIME_V3_OS_DEBIT_VERTICAL=REC
 REALTIME_V3_OS_DEBIT_VERTICAL_V2=RECORD) the window runs this module's v2 policy (`options_rest_cutoff_mark_v2.json`,
 `active_policy`): v1 plus feed.os_vertical, under which the OSDV requests of the OS_PACKAGE_LEG source are D7 v2's own
 `needs` (bounded per window) instead of v1's. Everything else is v1's; otherwise this module runs v1 exactly as before.
+
+r207 route (Dec 4 2026) - the feed under crowding. Dec 3 14:44-14:59 (a gap open: 11 of 25 names held a gap, the
+window kept 13-14 OS1 signals) the route asked for 39-42 contracts (one strike for each of 3 expiries per kept
+expression) inside the 25-contract cap, so route coverage over all of them could not pass 0.48-0.72; and the O1 legs
+were taken by event count, so at 15:23 the two DETECTED MSTR events whose long leg was unmarked lost their request to
+contracts with more (undetected) events. `REALTIME_V3_REST_CUTOFF_MARK_FEED` (Options window role; needs this module
+at RECORD):
+| OFF (default, unset, blank) | the feed exactly as above |
+| RECORD | the same requests, admitted by tier before X5's source order (`PromotionRequest.tier`): 0 = X5's own and the
+           OS legs (as before, first), 1 = every kept expression's first route contract (its nearest expiry's best
+           strike) and the O1 legs of the events the O1 rule DETECTS (`detect_option_participation` on the event's own
+           source, as the lane will; newest event first per contract, within FEED_DETECTION_BUDGET_SECONDS; a contract
+           not judged in time stays tier 3), 2 = the other route contracts, 3 = the other O1 legs by event count. Same
+           cap (25), same request caps. The line adds `feed.feed_v2` (tiers offered, the detection) and
+           `unlocked.feed_v2` (rank-0 route coverage and the detected O1 legs quoted / marked / unlocked) |
+| ON | refused at start: the feed has no decision to apply (W1 is RECORD) |
+What changes under RECORD: which contracts X5 quotes (its rows, pin and ledger rows, and the RECORD consumers that read
+the pin: this line, D7 v2's and O3's REST marks, the trade-side and alert-outcome evidence); no lane input, package,
+alert or identity.
 """
 from __future__ import annotations
 
@@ -123,6 +142,40 @@ def parse_rest_cutoff_mark_mode(raw: object) -> RestCutoffMarkMode:
 def rest_cutoff_mark_mode(environ: Mapping[str, str] | None = None) -> RestCutoffMarkMode:
     """`REALTIME_V3_REST_CUTOFF_MARK`; unset or blank is OFF. Anything but OFF, RECORD or ON raises."""
     return parse_rest_cutoff_mark_mode((os.environ if environ is None else environ).get(SETTING))
+
+
+# ---- r207 route: the feed v2 switch ----------------------------------------------------------------------------------
+
+FEED_SETTING = "REALTIME_V3_REST_CUTOFF_MARK_FEED"
+FEED_VERSION = "rest-cutoff-mark-feed-v2"
+FEED_DETECTION_BUDGET_SECONDS = 0.25
+FEED_EVENTS_PER_CONTRACT = 3      # r207 v2: at most this many events judged per contract (newest first)
+TIER_FIRST, TIER_DETECTED_OR_ROUTED, TIER_ROUTE_REST, TIER_O1_REST = 0, 1, 2, 3
+
+
+class FeedMode(str, Enum):
+    OFF = "OFF"
+    RECORD = "RECORD"
+    ON = "ON"
+
+
+def feed_mode(environ: Mapping[str, str] | None = None) -> FeedMode:
+    """`REALTIME_V3_REST_CUTOFF_MARK_FEED`; unset or blank is OFF. Anything but OFF, RECORD or ON raises."""
+    raw = (os.environ if environ is None else environ).get(FEED_SETTING)
+    value = (raw or "").strip().upper() or FeedMode.OFF.value
+    try:
+        return FeedMode(value)
+    except ValueError:
+        raise ValueError(f"{FEED_SETTING} must be OFF or RECORD, not {raw!r}") from None
+
+
+def feed_mode_or_off(environ: Mapping[str, str] | None = None) -> FeedMode:
+    """The window's feed mode; an invalid value (refused at start) or ON (refused at start) is OFF here."""
+    try:
+        mode = feed_mode(environ)
+    except ValueError:
+        return FeedMode.OFF
+    return mode if mode is FeedMode.RECORD else FeedMode.OFF
 
 
 # ---- the policy -------------------------------------------------------------------------------------------------------
@@ -219,6 +272,12 @@ def prepare_rest_cutoff_mark(environ: Mapping[str, str] | None = None) -> RestCu
     built). RECORD: the policy file must load and X5 must be RECORD (it holds the quotes)."""
     environment = os.environ if environ is None else environ
     mode = rest_cutoff_mark_mode(environment)
+    # r207 route: the feed v2 switch (unset: OFF, nothing to check); ON is refused, RECORD needs this module at RECORD.
+    feed = feed_mode(environment)
+    if feed is FeedMode.ON:
+        raise ValueError(f"{FEED_SETTING}=ON is refused: the W1 feed is evidence only (W1 is RECORD); use RECORD")
+    if feed is FeedMode.RECORD and mode is not RestCutoffMarkMode.RECORD:
+        raise ValueError(f"{FEED_SETTING}=RECORD needs {SETTING}=RECORD (it orders that feed)")
     if mode is RestCutoffMarkMode.OFF:
         return mode
     if mode is RestCutoffMarkMode.ON:
@@ -241,8 +300,13 @@ def log_rest_cutoff_mark_setting(mode: RestCutoffMarkMode, emit: Callable = _emi
         return
     try:
         policy = active_policy()
+        feed = feed_mode_or_off()
         emit(SETTING_EVENT, {"mode": mode.value, "setting": SETTING, "version": VERSION, "applied": False,
-                             "policy": policy.document, "policy_sha256": policy.sha256, "mark_source": MARK_SOURCE})
+                             "policy": policy.document, "policy_sha256": policy.sha256, "mark_source": MARK_SOURCE,
+                             # r207 route: only when the feed v2 switch is RECORD (OFF: the line as before)
+                             **({} if feed is FeedMode.OFF else {"feed": {
+                                 "mode": feed.value, "setting": FEED_SETTING, "version": FEED_VERSION,
+                                 "detection_budget_s": FEED_DETECTION_BUDGET_SECONDS}})})
     except Exception:  # noqa: BLE001 - a setting line never stops the service (the start check already ran)
         pass
 
@@ -649,6 +713,115 @@ def o1_outcomes(bundle) -> list[tuple[str, str, str]]:
     return out
 
 
+def _o1_detection(source, calendar) -> str:
+    """The O1 lane's own judgement of one event (`run_o1_adapter`: the participation rule with the event's market time
+    as the cutoff and its receipt as the decision time) and the permanent liquidity floor (r189; below it a detection
+    is NOT_DETECTED, a missing input UNAVAILABLE): DETECTED / NOT_DETECTED / UNAVAILABLE. The lane's 0DTE gate
+    (permanent ON since r189, AL6) is applied first (r207 cert finding, Dec 4: on Dec 2 every tier-1 pick was a 0DTE SPY
+    contract the lane drops with O1ZD_EXPIRES_TODAY): a contract under the minimum DTE is NOT_DETECTED. The print-quality
+    gate is not applied: this only orders the feed."""
+    from options.dual_origin import activity_liquidity_floor_reasons, detect_option_participation
+
+    from .advanced_options_o1_gates import days_to_expiration, minimum_dte_reasons, o1_min_dte_policy
+    from .advanced_options_o1_liquidity_floor import o1_liquidity_floor_policy
+
+    try:
+        under_minimum_dte = bool(minimum_dte_reasons(days_to_expiration(source), o1_min_dte_policy()))
+    except Exception:  # noqa: BLE001 - no expiry / session: the lane's own rule below decides
+        under_minimum_dte = False
+    if under_minimum_dte:
+        return "NOT_DETECTED"
+    finding = detect_option_participation(source, market_cutoff=source.market_time, decision_at=source.received_at,
+                                          calendar=calendar)
+    if finding.disposition != "DETECTED":
+        return finding.disposition
+    reasons = activity_liquidity_floor_reasons(source.open_interest, source.day_volume, o1_liquidity_floor_policy())
+    if not reasons:
+        return "DETECTED"
+    return "UNAVAILABLE" if any(reason.endswith("_UNAVAILABLE") for reason in reasons) else "NOT_DETECTED"
+
+
+def o1_detected_longs(bundle, *, budget_seconds: float = FEED_DETECTION_BUDGET_SECONDS,
+                      clock: Callable[[], float] = time.perf_counter, detect: Callable | None = None,
+                      ) -> tuple[dict[str, bool], dict]:
+    """r207 route: {long contract: whether one of its unlockable O1 events is a detection} for the feed's order, and a
+    summary. Per contract the newest event first (day volume only grows and the prior open interest is fixed, so the
+    newest event has the contract's highest volume / OI ratio: below the baseline or the floor there means below it
+    at every earlier event); an event the rule cannot judge (UNAVAILABLE) sends it to the next one, at most
+    FEED_EVENTS_PER_CONTRACT events a contract. Contracts with the most events first, within `budget_seconds`, checked
+    before the calendar is built and before every event (r207 v2): at the budget the judging stops, the contract in
+    progress and every later one are `not_judged` (never a detection). The overrun is at most one event's judgement
+    (~0.2-0.5 ms). Never raises."""
+    started = clock()
+    sources: dict[str, list] = {}
+    lane = _lane(bundle, "o1")
+    for invocation in getattr(lane, "invocations", ()) or ():
+        outcome = getattr(invocation, "debit_vertical", None)
+        if getattr(outcome, "reason", None) in UNLOCKABLE:
+            sources.setdefault(_ticker(outcome.contract_ticker), []).append(getattr(invocation, "source", None))
+    state: Counter = Counter()
+    found: dict[str, bool] = {}
+    order = sorted(sources, key=lambda name: (-len(sources[name]), name))
+
+    def summary(status: str) -> dict:
+        return {"status": status, "contracts": len(sources), "judged": len(found),
+                "detected": sum(1 for value in found.values() if value), **dict(sorted(state.items())),
+                "seconds": round(clock() - started, 4)}
+
+    if clock() - started > budget_seconds:   # before the calendar is built
+        state["not_judged"] = len(order)
+        return found, summary("BUDGET")
+    try:
+        if detect is None:
+            from options.calendar import OptionExchangeCalendar
+
+            calendar = OptionExchangeCalendar()
+
+            def detect(source):
+                return _o1_detection(source, calendar)
+    except Exception as error:  # noqa: BLE001 - no detection: the feed keeps the event-count order
+        return {}, {"status": f"FAILED:{type(error).__name__}", "contracts": len(sources)}
+    def newest_first(source):
+        moment = getattr(source, "market_time", None)
+        return (moment is not None, moment or 0)
+
+    stopped = False
+    for ticker in order:
+        if stopped:
+            state["not_judged"] += 1
+            continue
+        try:
+            events = sorted((source for source in sources[ticker] if source is not None), key=newest_first,
+                            reverse=True)
+        except Exception:  # noqa: BLE001 - unorderable times: this contract is not judged
+            state["errors"] += 1
+            continue
+        detected, judged = False, True
+        for index, source in enumerate(events):
+            if index >= FEED_EVENTS_PER_CONTRACT:
+                state["events_capped"] += 1
+                break
+            if clock() - started > budget_seconds:
+                stopped, judged = True, False
+                break
+            try:
+                state["evaluated"] += 1
+                verdict = detect(source)
+            except Exception:  # noqa: BLE001 - this event cannot be judged here; the next one can
+                state["errors"] += 1
+                continue
+            if verdict == "DETECTED":
+                detected = True
+                break
+            if verdict == "NOT_DETECTED":
+                break   # below the baseline or the floor at the contract's newest judgeable event: every earlier too
+        if not judged:
+            state["not_judged"] += 1
+            continue
+        found[ticker] = detected
+    return found, summary("BUDGET" if stopped else "OK")
+
+
 def os_vertical_outcomes(bundle) -> list:
     """The OS lanes' debit-vertical outcomes (`OSDebitVerticalOutcome`), detector-tagged."""
     out = []
@@ -697,8 +870,14 @@ class WindowMarkContext:
 
     def __init__(self, plan, preflight, *, policy: RestMarkPolicy, mode: RestCutoffMarkMode, inputs=None,
                  inputs_reason: str | None = None, entries: Mapping | None = None, rows: Mapping | None = None,
-                 vertical_policy=None, route_policy=None, dte_of=None) -> None:
+                 vertical_policy=None, route_policy=None, dte_of=None, feed: "FeedMode" = None,
+                 detect: Callable | None = None) -> None:
         self.plan, self.policy, self.mode = plan, policy, mode
+        # r207 route: REALTIME_V3_REST_CUTOFF_MARK_FEED (OFF: the feed and the record exactly as before).
+        self.feed = FeedMode.OFF if feed is None else FeedMode(feed)
+        self.detect = detect
+        self.o1_detected: dict = {}        # feed v2: {long contract: the legs its detected events need}
+        self.feed_v2: dict = {}
         self.bundle = getattr(preflight, "bundle", None)
         self.cutoff = plan.cutoff
         self.session_date = plan.control_plane.session_date
@@ -806,36 +985,57 @@ class WindowMarkContext:
                                                          tuple(legs), 1))
                         counts["osdv_requests"] += 1
             # W3: the RB9 route's expression contracts of the kept OS1 signals.
+            v2 = self.feed is FeedMode.RECORD   # r207 route: tiers (OFF: every request tier 0, the order as before)
             picks = route_picks(self.kept_signals(), self.rows, session_date=self.session_date, cutoff=self.cutoff,
                                 route_policy=self.route_policy, dte_of=self.dte_of)
-            route_contracts = []
+            route_contracts, rank0 = [], []
             for (underlyer, direction), chosen in picks.items():
                 # Round-robin in X5's order: every expression's rank-0 contract weighs the most, then rank 1, ...
                 for rank, pick in route_feed(chosen, self.policy.route_strikes_per_expiry):
                     ticker = _ticker(pick.contract_ticker)
                     route_contracts.append(ticker)
+                    if rank == 0:
+                        rank0.append(ticker)
                     if ticker not in self.marked:
                         requests.append(PromotionRequest(
                             SOURCE_ROUTE, f"ROUTE:{underlyer}:{'C' if direction == 1 else 'P'}:{rank}", (ticker,),
-                            max(1, 100 - rank)))
+                            max(1, 100 - rank),
+                            **({} if not v2 else {"tier": TIER_DETECTED_OR_ROUTED if rank == 0 else TIER_ROUTE_REST})))
             self.route = {"expressions": len(picks), "contracts": list(dict.fromkeys(route_contracts)),
                           "stream_marked": sorted({ticker for ticker in route_contracts if ticker in self.marked})}
+            if v2:
+                self.route["rank0"] = list(dict.fromkeys(rank0))
             counts["route_requests"] = sum(1 for request in requests if request.source == SOURCE_ROUTE)
-            # O1: the unmarked legs of the O1 debit verticals, most events first, bounded.
+            # O1: the unmarked legs of the O1 debit verticals, most events first, bounded. Feed v2: the contracts with
+            # a DETECTED event first (tier 1, never left unoffered by the bound), then the rest by events (tier 3).
             by_long: Counter = Counter()
             for _event, ticker, _reason in o1_outcomes(self.bundle):
                 by_long[ticker] += 1
+            detected: dict[str, bool] = {}
+            if v2:
+                detected, detection = o1_detected_longs(self.bundle, detect=self.detect)
+                self.feed_v2 = {"mode": self.feed.value, "version": FEED_VERSION, "detection": detection}
             o1 = 0
-            for ticker, events in sorted(by_long.items(), key=lambda item: (-item[1], item[0])):
+            for ticker, events in sorted(by_long.items(), key=lambda item: (not detected.get(item[0], False),
+                                                                           -item[1], item[0])):
                 if o1 >= self.policy.o1_requests_maximum:
                     counts["o1_requests_not_offered"] += 1
                     continue
                 legs = self._needs(view, ticker)
                 if legs:
-                    requests.append(PromotionRequest(SOURCE_O1_LEG, f"O1DV:{ticker}", tuple(legs), events))
+                    tier = {} if not v2 else {
+                        "tier": TIER_DETECTED_OR_ROUTED if detected.get(ticker) else TIER_O1_REST}
+                    requests.append(PromotionRequest(SOURCE_O1_LEG, f"O1DV:{ticker}", tuple(legs), events, **tier))
                     o1 += 1
+                    if detected.get(ticker):
+                        self.o1_detected[ticker] = tuple(legs)
             counts["o1_requests"] = o1
             counts["o1_events_unlockable"] = sum(by_long.values())
+            if v2:
+                offered = Counter(int(getattr(request, "tier", 0)) for request in requests)
+                self.feed_v2["tiers_offered"] = {str(tier): offered[tier] for tier in sorted(offered)}
+                self.feed_v2["o1_detected_requests"] = len(self.o1_detected)
+                state["feed_v2"] = self.feed_v2
             state.update(counts=dict(sorted(counts.items())), requests=len(requests))
         except Exception as error:  # noqa: BLE001 - the feed is extra; X5's own sources still run
             state.update(status=f"FEED_FAILED:{type(error).__name__}", error=str(error)[:160])
@@ -912,12 +1112,14 @@ class WindowMarkContext:
         by_long: dict[str, list] = {}
         for _event, ticker, reason in o1_outcomes(self.bundle):
             by_long.setdefault(ticker, []).append(reason)
+        unlocked_longs: set = set()
         for ticker, base in sorted(by_long.items()):
             counts["o1dv_unlockable_events"] += len(base)
             vertical = vertical_with_rest(ticker, view, session_date=session_date, cutoff=cutoff, policy=policy)
             if isinstance(vertical, str):
                 reasons[f"O1DV_{vertical}"] += len(base)
                 continue
+            unlocked_longs.add(ticker)
             counts["o1dv_unlocked_events"] += len(base)
             counts["o1dv_unlocked_contracts"] += 1
             if len([item for item in items if item["kind"] == "O1DV"]) < LIST_LIMIT // 2:
@@ -934,12 +1136,41 @@ class WindowMarkContext:
                               round((len(stream_marked) + len(rest_marked)) / len(route_contracts), 4)),
                  "quoted_or_streamed": (None if not route_contracts else round(
                      len(set(quoted) | stream_marked) / len(route_contracts), 4))}
-        return {"counts": dict(sorted(counts.items())), "not_unlocked": dict(sorted(reasons.items())),
-                "route": route, "items": items[:LIST_LIMIT], "items_total": len(items)}
+        document = {"counts": dict(sorted(counts.items())), "not_unlocked": dict(sorted(reasons.items())),
+                    "route": route, "items": items[:LIST_LIMIT], "items_total": len(items)}
+        if self.feed is FeedMode.RECORD:  # r207 route: the feed v2's own measures (OFF: no key)
+            document["feed_v2"] = self._feed_v2_document(rest, stream_marked, unlocked_longs)
+        return document
+
+    def _feed_v2_document(self, rest: RestMarks, stream_marked: set, unlocked_longs: set) -> dict:
+        """What the tiers bought: each kept expression's first route contract (target: quoted or streamed >= 0.9 in a
+        window with kept signals) and the detected O1 events' legs (quoted, marked, the vertical unlocked)."""
+        def share(part: int, whole: int):
+            return None if not whole else round(part / whole, 4)
+
+        rank0 = list(self.route.get("rank0") or ())
+        streamed = [ticker for ticker in rank0 if ticker in stream_marked]
+        quoted = [ticker for ticker in rank0 if ticker in rest.rows and ticker not in stream_marked]
+        marked = [ticker for ticker in rank0 if ticker in rest.marks and ticker not in stream_marked]
+        legs = sorted({leg for needed in self.o1_detected.values() for leg in needed})
+        return {
+            "mode": self.feed.value, "version": FEED_VERSION,   # the tiers offered and the detection: feed.feed_v2
+            "route_rank0": {"expressions": len(rank0), "stream_marked": len(streamed), "rest_quoted": len(quoted),
+                            "rest_marked": len(marked), "quoted_or_streamed": share(len(streamed) + len(quoted),
+                                                                                    len(rank0)),
+                            "coverage": share(len(streamed) + len(marked), len(rank0)),
+                            "not_quoted": [ticker for ticker in rank0
+                                           if ticker not in stream_marked and ticker not in rest.rows][:LIST_LIMIT]},
+            "o1_detected": {"longs": len(self.o1_detected), "legs": len(legs),
+                            "legs_quoted": sum(1 for leg in legs if leg in rest.rows),
+                            "legs_marked": sum(1 for leg in legs if leg in rest.marks),
+                            "verticals_unlocked": sum(1 for ticker in self.o1_detected if ticker in unlocked_longs),
+                            "contracts": sorted(self.o1_detected)[:LIST_LIMIT]},
+        }
 
 
 def window_context(provider, plan, preflight, *, mode: RestCutoffMarkMode, policy: RestMarkPolicy | None = None,
-                   ) -> WindowMarkContext:
+                   feed: "FeedMode | None" = None) -> WindowMarkContext:
     """The window's context: the O1 vertical inputs (watched contracts, streamed marks, leg activity, spots) are read
     once, read-only, behind a savepoint (the same reads the O1 lane makes)."""
     from .advanced_options_o1_debit_vertical import load_o1_vertical_inputs_guarded
@@ -954,7 +1185,7 @@ def window_context(provider, plan, preflight, *, mode: RestCutoffMarkMode, polic
     except Exception as error:  # noqa: BLE001
         reason = f"INPUTS_READ_FAILED:{type(error).__name__}"
     return WindowMarkContext(plan, preflight, policy=policy or active_policy(), mode=mode, inputs=inputs,
-                             inputs_reason=reason)
+                             inputs_reason=reason, **({} if feed is None else {"feed": feed}))
 
 
 def _bounded(document: dict) -> dict:
@@ -1017,4 +1248,5 @@ __all__ = [
     "route_feed",
     "rest_cutoff_mark_mode", "rest_marks_from_pin", "rest_marks_from_rows", "route_picks", "short_candidate",
     "vertical_with_rest", "window_context",
+    "FEED_SETTING", "FeedMode", "feed_mode", "feed_mode_or_off", "o1_detected_longs",
 ]

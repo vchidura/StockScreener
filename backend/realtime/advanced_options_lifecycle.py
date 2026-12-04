@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
+import logging
 import threading
 from typing import Mapping, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -53,6 +54,17 @@ from .provider_budget import (
 
 
 UTC = timezone.utc
+_LOGGER = logging.getLogger(__name__)
+# r207 small [1]: the preparation completion transaction is repeated on these SQLSTATEs (serialization failure,
+# deadlock), at most this many attempts.
+PREPARATION_COMPLETION_CONFLICT_ATTEMPTS = 3
+_PREPARATION_CONFLICT_SQLSTATES = frozenset({"40001", "40P01"})
+
+
+def _preparation_conflict(error: BaseException) -> bool:
+    return str(getattr(error, "pgcode", "") or "") in _PREPARATION_CONFLICT_SQLSTATES
+
+
 OPTIONS_PREPARATION_STAGES = (
     ("CATALOG_QUOTE", 10),
     ("REFERENCE_OI", 20),
@@ -1923,17 +1935,43 @@ def _finish_claimed_preparation(
         clock(),
         "Options preparation completion clock",
     )
-    with provider.transaction(
-        APP_ROLE,
-        isolation_level="SERIALIZABLE",
-    ) as unit:
-        complete_advanced_options_preparation_cursor(
-            unit.cursor,
-            claim,
-            result,
-            provider_request_ids=provider_request_ids,
-            completed_at=completed_at,
-        )
+
+    def _complete():
+        with provider.transaction(
+            APP_ROLE,
+            isolation_level="SERIALIZABLE",
+        ) as unit:
+            complete_advanced_options_preparation_cursor(
+                unit.cursor,
+                claim,
+                result,
+                provider_request_ids=provider_request_ids,
+                completed_at=completed_at,
+            )
+
+    # r207 small [1]: the completion is one whole SERIALIZABLE unit (evidence rows ON CONFLICT DO NOTHING + replay
+    # check, the fenced work-row update; rolled back on any error), written after the stage's work is done. A
+    # serialization failure or deadlock repeats it (at most 3 attempts, one log line per retry) instead of ending the
+    # process, which re-ran the whole stage after the restart (provider requests again for CATALOG_QUOTE). Other
+    # errors (a lost fence included) and the last conflict are raised as before.
+    retry_transient(
+        _complete,
+        name="preparation-complete",
+        service="options-lifecycle",
+        attempts=PREPARATION_COMPLETION_CONFLICT_ATTEMPTS,
+        classify=_preparation_conflict,
+        on_retry=lambda attempt, error, delay: _LOGGER.warning(
+            "advanced_options_preparation_retry unit=completion stage=%s ticker=%s attempt=%d/%d sqlstate=%s "
+            "error=%s backoff_s=%.2f",
+            claim.stage,
+            claim.ticker,
+            attempt,
+            PREPARATION_COMPLETION_CONFLICT_ATTEMPTS,
+            str(getattr(error, "pgcode", "") or ""),
+            type(error).__name__,
+            delay,
+        ),
+    )
     # P1-1 (REALTIME_V3_OPEN_SET_ASIDE; OFF: nothing, no transaction): after the completion committed, the rows waiting
     # on this stage's evidence are due now (ON) or counted (RECORD), in their own transaction; never raises.
     wake_dependents_after_completion(

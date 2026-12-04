@@ -50,6 +50,25 @@ Dec 1 the window cap cut 2,907 of 5,031 chosen contracts (37 %) for signals the 
 Any other value stops the scheduler at start. A failed setup read leaves the kept route without signals (ON: nothing
 requested) and says why. The window role sends the same kept-signal contracts to X5 (G106 W1,
 `options_rest_cutoff_mark`, source SIGNAL_ROUTE), from its own chain rows.
+
+r207 route (Dec 4 2026) - the kept route under crowding. Dec 3 14:35-14:55 the kept route cut 35-52 contracts where the
+route cut 0-35: the window keeps a one-bar OS1 signal for every held gap of the first 5m bar (11 of 25 names on Dec 3,
+valid 30 min), the route's own detector cannot form one (it needs two bars), so the kept route had 11-14 expressions
+where the route had 0-13. The cut is order-free: sum of the expressions' unstreamed chosen contracts minus the window
+cap, so a kept route can exceed the route's cut by exactly the contracts of the expressions only held gaps make; with
+no such expression it never cuts more (the kept signals are a subset). What the order decided: round-robin over each
+expression's chosen list (nearest expiry's two strikes first) gave each of 12+ expressions its nearest expiry's two
+strikes and no preferred-band (7-21 session) expiry, while the window's X5 feed asks one strike per expiry.
+`REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT_FIT` (Options scheduler; read only while the kept route runs):
+| OFF (default, unset, blank) | the kept route exactly as above |
+| RECORD | the kept block adds `fit`: the same kept expressions requested EXPIRY FIRST (each expression's best strike of
+           each chosen expiry before any second strike, round-robin across expressions as before), its coverage
+           (expressions and expiries with a request, expressions with a preferred-band request) beside the chosen
+           order's, and the bound check: kept cut <= route cut + the unstreamed chosen contracts of the held-gap-only
+           expressions (and <= the route's cut when there is none) |
+| ON | the fitted plan IS the kept route's plan (what the kept route requests; the trade pass fetches it only when the
+       kept route and the route are ON) |
+Anything else, or RECORD / ON with the kept route OFF, stops the scheduler at start.
 """
 from __future__ import annotations
 
@@ -72,6 +91,8 @@ UTC = timezone.utc
 SIGNAL_ROUTE_SETTING = "REALTIME_V3_OPTIONS_SIGNAL_ROUTE"
 SIGNAL_ROUTE_KEPT_SETTING = "REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT"
 KEPT_VERSION = "options-signal-route-kept-v1"
+SIGNAL_ROUTE_KEPT_FIT_SETTING = "REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT_FIT"
+KEPT_FIT_VERSION = "options-signal-route-kept-fit-v1"
 KEPT_LISTED = 40
 SIGNAL_ROUTE_SETTING_EVENT = "OPTIONS_SIGNAL_ROUTE_SETTING"
 SIGNAL_ROUTE_RECORD_EVENT = "OPTIONS_SIGNAL_ROUTE_RECORD"
@@ -133,6 +154,17 @@ def signal_route_kept_mode(environ: Mapping[str, str] | None = None) -> SignalRo
         return SignalRouteMode(value)
     except ValueError:
         raise ValueError(f"{SIGNAL_ROUTE_KEPT_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+
+
+def signal_route_kept_fit_mode(environ: Mapping[str, str] | None = None) -> SignalRouteMode:
+    """`REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT_FIT` (r207 route); unset or blank is OFF; anything but OFF, RECORD or ON
+    raises."""
+    raw = (os.environ if environ is None else environ).get(SIGNAL_ROUTE_KEPT_FIT_SETTING)
+    value = (raw or "").strip().upper() or SignalRouteMode.OFF.value
+    try:
+        return SignalRouteMode(value)
+    except ValueError:
+        raise ValueError(f"{SIGNAL_ROUTE_KEPT_FIT_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
 
 
 def signal_route_mode(environ: Mapping[str, str] | None = None) -> SignalRouteMode:
@@ -254,7 +286,11 @@ def prepare_signal_route(environ: Mapping[str, str] | None = None) -> SignalRout
     mode = signal_route_mode(environ)
     if mode is not SignalRouteMode.OFF:
         signal_route_policy()
-        signal_route_kept_mode(environ)  # G106 W3: an invalid value stops the scheduler here
+        kept = signal_route_kept_mode(environ)  # G106 W3: an invalid value stops the scheduler here
+        fit = signal_route_kept_fit_mode(environ)  # r207 route: so does an invalid fit value, or a fit without the kept
+        if fit is not SignalRouteMode.OFF and kept is SignalRouteMode.OFF:
+            raise ValueError(f"{SIGNAL_ROUTE_KEPT_FIT_SETTING}={fit.value} needs {SIGNAL_ROUTE_KEPT_SETTING} at "
+                             "RECORD or ON (it orders the kept route)")
     return mode
 
 
@@ -474,12 +510,27 @@ class WindowPlan:
     capability: dict[str, str]
 
 
+def expiry_first(picks: Sequence[ContractPick]) -> list[ContractPick]:
+    """r207 route: an expression's chosen contracts with every chosen expiry's best strike first (in the expression's
+    expiry order: nearest, preferred, fill), then every expiry's second strike, and so on."""
+    expiry_rank: dict[date, int] = {}
+    depth: dict[date, int] = {}
+    keyed = []
+    for index, pick in enumerate(picks):
+        expiry_rank.setdefault(pick.expiration_date, len(expiry_rank))
+        depth[pick.expiration_date] = depth.get(pick.expiration_date, -1) + 1
+        keyed.append((depth[pick.expiration_date], expiry_rank[pick.expiration_date], index, pick))
+    return [pick for *_key, pick in sorted(keyed, key=lambda item: item[:3])]
+
+
 def plan_window(signals: Sequence[RouteSignal], observations: Sequence, *, session_date: date,
                 policy: SignalRoutePolicy, dte_of: Callable[[date, date], int | None],
-                bound_quote: Collection[str] = (), bound_trade: Collection[str] = ()) -> WindowPlan:
+                bound_quote: Collection[str] = (), bound_trade: Collection[str] = (),
+                fit: bool = False) -> WindowPlan:
     """One expression per underlyer and side for the window's live signals, and the contracts the window requests:
     expressions with a signal found as of this cutoff first, then the newest signal, then underlyer and side; slots taken
-    round-robin up to the window cap. A contract whose trades are streamed needs no request and takes no slot."""
+    round-robin up to the window cap. A contract whose trades are streamed needs no request and takes no slot.
+    `fit` (r207 route, the kept route's fit only): each expression's queue is expiry first (`expiry_first`)."""
     bound_quote, bound_trade = frozenset(bound_quote), frozenset(bound_trade)
     by_underlyer: dict[str, list] = {}
     for observation in observations:
@@ -501,7 +552,7 @@ def plan_window(signals: Sequence[RouteSignal], observations: Sequence, *, sessi
     streamed: list[str] = []
     for request in requests:
         queue = []
-        for pick in request.expression.chosen:
+        for pick in (expiry_first(request.expression.chosen) if fit else request.expression.chosen):
             ticker = pick.contract_ticker
             capability[ticker] = (CAPABILITY_STREAM_TRADES if ticker in bound_trade else
                                   CAPABILITY_STREAM_QUOTES if ticker in bound_quote else CAPABILITY_CHAIN)
@@ -531,6 +582,52 @@ class KeptRoute:
     plan: WindowPlan | None
     status: str = STATUS_OK
     reason: str | None = None
+    # r207 route (REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT_FIT RECORD / ON only): the expiry-first plan, the chosen-order
+    # plan (RECORD: `plan` is it; ON: `plan` is the fitted one) and the bound check against the route. None when OFF.
+    fit: WindowPlan | None = None
+    chosen_order: WindowPlan | None = None
+    bound: dict | None = None
+    fit_error: str | None = None       # r207 v2: a failed fit is this (the kept plan is then the chosen-order plan)
+
+
+def plan_coverage(plan: WindowPlan | None) -> dict:
+    """r207 route: how a plan's requests spread over its expressions: expressions with any request, (expression,
+    expiry) pairs chosen and requested, expressions with a requested PREFERRED-band contract."""
+    if plan is None:
+        return {"expressions": 0, "expressions_with_request": 0, "expiries_chosen": 0, "expiries_with_request": 0,
+                "expressions_with_preferred": 0}
+    requested = frozenset(plan.requested)
+    with_request = chosen_pairs = requested_pairs = preferred = 0
+    for request in plan.expressions:
+        chosen = request.expression.chosen
+        asked = [pick for pick in chosen if pick.contract_ticker in requested]
+        with_request += int(bool(asked))
+        chosen_pairs += len({pick.expiration_date for pick in chosen})
+        requested_pairs += len({pick.expiration_date for pick in asked})
+        preferred += int(any(pick.pick == PICK_PREFERRED for pick in asked))
+    return {"expressions": len(plan.expressions), "expressions_with_request": with_request,
+            "expiries_chosen": chosen_pairs, "expiries_with_request": requested_pairs,
+            "expressions_with_preferred": preferred}
+
+
+def kept_cut_bound(route_plan: WindowPlan | None, kept_plan: WindowPlan | None, *,
+                   bound_trade: Collection[str] = ()) -> dict:
+    """r207 route: the kept route's cut against the route's. The cut of a plan is order-free (its expressions'
+    unstreamed chosen contracts minus the window cap), every kept OS1 signal is one of the route's signals and an
+    expression's contracts depend only on its underlyer and side, so the kept cut can exceed the route's only by the
+    unstreamed chosen contracts of the expressions no route signal shares (the held gaps')."""
+    streamed = frozenset(bound_trade)
+    route_cut = 0 if route_plan is None else route_plan.cut_by_window_cap
+    kept_cut = 0 if kept_plan is None else kept_plan.cut_by_window_cap
+    shared = set() if route_plan is None else {(item.underlyer, item.direction) for item in route_plan.expressions}
+    held_only = [] if kept_plan is None else [
+        item for item in kept_plan.expressions if (item.underlyer, item.direction) not in shared]
+    held_contracts = sum(1 for item in held_only for pick in item.expression.chosen
+                         if pick.contract_ticker not in streamed)
+    return {"route_cut": route_cut, "kept_cut": kept_cut, "held_gap_only_expressions": len(held_only),
+            "held_gap_only_contracts": held_contracts, "bound": route_cut + held_contracts,
+            "holds": kept_cut <= route_cut + held_contracts,
+            "kept_cut_within_route_cut": kept_cut <= route_cut}
 
 
 def _route_signal(signal, first_window: bool) -> RouteSignal:
@@ -782,10 +879,15 @@ class SignalRouteRecorder:
     def __init__(self, mode: SignalRouteMode | str, *, policy: SignalRoutePolicy | None = None, reader=None,
                  emit: Callable[[str, Mapping[str, object]], None] = _print_line,
                  fault: Callable[..., object] = emit_fault, dte_of: Callable[[date, date], int | None] | None = None,
-                 calendar=None, kept: SignalRouteMode | str | None = None) -> None:
+                 calendar=None, kept: SignalRouteMode | str | None = None,
+                 fit: SignalRouteMode | str | None = None) -> None:
         self.mode = parse_signal_route_mode(mode)
         # G106 W3: REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT (None / OFF = the route as before).
         self.kept_mode = SignalRouteMode.OFF if kept is None else parse_signal_route_mode(kept)
+        # r207 route: REALTIME_V3_OPTIONS_SIGNAL_ROUTE_KEPT_FIT (None / OFF = the kept route as before; read only while
+        # the kept route runs).
+        self.fit_mode = (SignalRouteMode.OFF if fit is None or self.kept_mode is SignalRouteMode.OFF
+                         else parse_signal_route_mode(fit))
         self.policy = policy if policy is not None or self.mode is SignalRouteMode.OFF else signal_route_policy()
         self._reader = read_signal_bars if reader is None else reader
         self._emit, self._fault = emit, fault
@@ -803,6 +905,9 @@ class SignalRouteRecorder:
             **({} if self.kept_mode is SignalRouteMode.OFF else {
                 "kept_mode": self.kept_mode.value, "kept_setting": SIGNAL_ROUTE_KEPT_SETTING,
                 "kept_version": KEPT_VERSION}),
+            **({} if self.fit_mode is SignalRouteMode.OFF else {
+                "kept_fit_mode": self.fit_mode.value, "kept_fit_setting": SIGNAL_ROUTE_KEPT_FIT_SETTING,
+                "kept_fit_version": KEPT_FIT_VERSION}),
         })
 
     def _session_close(self, session_date: date) -> datetime:
@@ -847,6 +952,14 @@ class SignalRouteRecorder:
                 route.kept = self._kept_route(signals, bars, changes=changes, session_date=session_date,
                                               equity_cutoff=equity_cutoff, decision_at=decision_at, context=context,
                                               bound_quote=bound_quote, bound_trade=bound_trade)
+                if self.fit_mode is not SignalRouteMode.OFF and route.kept.plan is not None:
+                    # r207 route: the kept cut against the route's (before the kept route may replace it below). Its
+                    # own try (v2): a failure is the fit block's error, never the route's or the kept plan's.
+                    try:
+                        route.kept.bound = kept_cut_bound(route.plan, route.kept.chosen_order or route.kept.plan,
+                                                          bound_trade=bound_trade)
+                    except Exception as error:  # noqa: BLE001
+                        route.kept.bound = {"error": f"{type(error).__name__}: {error}"[:200]}
                 if self.kept_mode is SignalRouteMode.ON:
                     route.plan = route.kept.plan
             route.compute_seconds = round(time.monotonic() - compute_started, 3)
@@ -866,9 +979,22 @@ class SignalRouteRecorder:
         setup_plan = _setup_plan(equity_cutoff=equity_cutoff, decision_at=decision_at,
                                  security_ids=dict(context["security_ids"]), underlyings=tuple(names))
         kept, dropped, held = kept_signals(signals, names, setup_plan=setup_plan)
-        plan = plan_window(kept, [change.observation for change in changes], session_date=session_date,
+        observations = [change.observation for change in changes]
+        plan = plan_window(kept, observations, session_date=session_date,
                            policy=self.policy, dte_of=self._dte, bound_quote=bound_quote, bound_trade=bound_trade)
-        return KeptRoute(detected, dropped, held, kept, plan)
+        if self.fit_mode is SignalRouteMode.OFF:
+            return KeptRoute(detected, dropped, held, kept, plan)
+        # r207 route: the same kept expressions, requested expiry first; ON: that is the kept route's plan. Its own try
+        # (v2): a failed fit leaves the kept route exactly as without the fit (its chosen-order plan, in every mode)
+        # and says why in the fit block.
+        try:
+            fitted = plan_window(kept, observations, session_date=session_date, policy=self.policy, dte_of=self._dte,
+                                 bound_quote=bound_quote, bound_trade=bound_trade, fit=True)
+        except Exception as error:  # noqa: BLE001
+            return KeptRoute(detected, dropped, held, kept, plan, chosen_order=plan,
+                             fit_error=f"{type(error).__name__}: {error}"[:200])
+        decides = self.fit_mode is SignalRouteMode.ON
+        return KeptRoute(detected, dropped, held, kept, fitted if decides else plan, fit=fitted, chosen_order=plan)
 
     def finish(self, route: WindowRoute, *, selection, window_id: str | None, changes: Sequence = (),
                coverage: Mapping | None = None) -> dict[str, object]:
@@ -1005,6 +1131,36 @@ class SignalRouteRecorder:
             "requested": len(requested), "cut_by_window_cap": 0 if plan is None else plan.cut_by_window_cap,
             "stream_trades": 0 if plan is None else len(plan.stream_trades),
             "requested_contracts": requested,
+            **({} if self.fit_mode is SignalRouteMode.OFF else {"fit": self._fit_document(kept)}),
+        }
+
+    def _fit_document(self, kept: KeptRoute) -> dict:
+        """r207 route: the kept block's `fit` (RECORD: beside the chosen-order kept plan; ON: the kept plan is it).
+        Never raises (v2): a failure is the block's `error`, the rest of the line as without the fit."""
+        head = {"mode": self.fit_mode.value, "version": KEPT_FIT_VERSION}
+        if kept.fit_error is not None:
+            return {**head, "decides": False, "error": kept.fit_error, "bound": kept.bound}
+        try:
+            return self._fit_block(kept)
+        except Exception as error:  # noqa: BLE001
+            return {**head, "decides": self.fit_mode is SignalRouteMode.ON,
+                    "error": f"{type(error).__name__}: {error}"[:200]}
+
+    def _fit_block(self, kept: KeptRoute) -> dict:
+        fitted, chosen_order = kept.fit, kept.chosen_order
+        fit_requested = () if fitted is None else fitted.requested
+        order_requested = () if chosen_order is None else chosen_order.requested
+        fit_set, order_set = frozenset(fit_requested), frozenset(order_requested)
+        # What the fit asks for that the chosen order does not, and the reverse (the kept block lists the plan that
+        # decides: the chosen order's under RECORD, the fit's under ON), so the line stays small.
+        return {
+            "mode": self.fit_mode.value, "version": KEPT_FIT_VERSION, "decides": self.fit_mode is SignalRouteMode.ON,
+            "order": "EXPIRY_FIRST", "requested": len(fit_requested),
+            "cut_by_window_cap": 0 if fitted is None else fitted.cut_by_window_cap,
+            "added": [ticker for ticker in fit_requested if ticker not in order_set],
+            "removed": [ticker for ticker in order_requested if ticker not in fit_set],
+            "coverage": plan_coverage(fitted), "chosen_order_coverage": plan_coverage(chosen_order),
+            "bound": kept.bound,
         }
 
     def _safe_emit(self, event, document) -> None:
@@ -1028,6 +1184,8 @@ def start_signal_route(mode: SignalRouteMode | str | None = None, **kwargs) -> S
         return None
     if "kept" not in kwargs:  # G106 W3: the kept route's switch, read with the route's
         kwargs["kept"] = signal_route_kept_mode()
+    if "fit" not in kwargs:  # r207 route: the kept route's fit, read with it
+        kwargs["fit"] = signal_route_kept_fit_mode()
     route = SignalRouteRecorder(mode, **kwargs)
     route.start()
     return route
@@ -1037,6 +1195,7 @@ __all__ = [
     "ContractPick", "DailyCache", "Expression", "KeptRoute", "POLICY_PATH", "POLICY_SHA256", "RouteSignal",
     "SIGNAL_ROUTE_KEPT_SETTING", "SIGNAL_ROUTE_RECORD_EVENT", "SIGNAL_ROUTE_SETTING", "SignalBars", "SignalRouteMode", "SignalRoutePolicy", "SignalRouteRecorder", "TradingDte",
     "WindowPlan", "WindowRoute", "check_contract", "choose_expression", "load_policy", "parse_signal_route_mode",
+    "SIGNAL_ROUTE_KEPT_FIT_SETTING", "expiry_first", "kept_cut_bound", "plan_coverage", "signal_route_kept_fit_mode",
     "kept_signals", "plan_window", "prepare_signal_route", "read_setup_names_cursor", "read_signal_bars",
     "read_signal_bars_cursor", "route_signals", "signal_route_kept_mode", "signal_route_mode", "signal_route_policy",
     "start_signal_route",

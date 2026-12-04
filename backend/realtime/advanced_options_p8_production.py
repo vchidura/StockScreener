@@ -1837,6 +1837,10 @@ class _P8ProductionCapture:
                 equity_input.equity_cutoff
                 + timedelta(seconds=equity_input.maximum_age_seconds),
             )
+            # r207 bind ON, the session's first window only: the scheduler's early O1 (absent otherwise: unchanged).
+            ceiling = getattr(continuous, "options_cutoff_ceiling", None)
+            if ceiling is not None:
+                cycle_cutoff = min(cycle_cutoff, ceiling)
             if cycle_cutoff <= checked_at:
                 raise ValueError("continuous Options E/O deadline expired")
         policy = (
@@ -2067,7 +2071,7 @@ class _P8ProductionCapture:
         return binding
 
     def bind_continuous_selection(
-        self, *, session_state, capture, equity_input, budget, checked_at
+        self, *, session_state, capture, equity_input, budget, checked_at, options_cutoff_ceiling=None
     ):
         acquisition = session_state.load_acquisition_binding()
         selection = session_state.load_c6_selection_plan()
@@ -2191,6 +2195,9 @@ class _P8ProductionCapture:
                 "decoded_bytes": acquisition.decoded_byte_ceiling,
             },
         )
+        if options_cutoff_ceiling is not None:
+            # r207 bind ON (the session's first window only); never set otherwise, so the binding is unchanged.
+            continuous.options_cutoff_ceiling = options_cutoff_ceiling
         binding = self._binding(
             capture, checked_at,
             self._package["history_binding"]["source_manifest_sha256"],

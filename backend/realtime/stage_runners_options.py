@@ -103,6 +103,7 @@ from .options_late_start import (
     options_journal_start_point,
     options_late_start_point,
 )
+from .options_session_binding import options_session_journal_start_point  # r207 bind
 from .stage_orchestrator import StageCancelled, StageContext, StageOutcome, StageRunner
 from .stage_runners_equity import STAGE_CANCELLED
 from .stage_graph import STAGE_CATALOG_VERSION_V4, STAGE_CATALOG_VERSION_V5
@@ -913,7 +914,13 @@ def _start_session(environment: RunnerEnvironment, settings: OptionsFlowSettings
         if late_start:
             # r202 optact: REALTIME_V3_P8_STATE_AT_ACTIVATION=ON and a journal at most 10 minutes old give (journal
             # start, 0, 0), the normal start at the first frame; None otherwise, and the late start runs as before.
-            point = options_journal_start_point(source_path) or options_late_start_point(source_path)
+            # r207 bind: REALTIME_V3_OPTIONS_SESSION_BINDING=ON gives the same first-frame start (own rule, design 2.3);
+            # OFF / RECORD return None without reading the journal.
+            point = (
+                options_session_journal_start_point(source_path)
+                or options_journal_start_point(source_path)
+                or options_late_start_point(source_path)
+            )
             if point[1] > 0:
                 start_offset = point[1]
                 late_cutoff = point[0]

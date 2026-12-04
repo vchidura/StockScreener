@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Protocol
 from urllib.parse import quote, urlsplit
 from xml.etree import ElementTree
@@ -15,7 +17,12 @@ from market_events import (
     FomcCalendarSnapshot,
     parse_fomc_calendar,
 )
-from options.model_inputs import TREASURY_CURVE_URL, TREASURY_YIELD_XML_URL
+from options.model_inputs import (
+    TREASURY_CURVE_URL,
+    TREASURY_YIELD_XML_URL,
+    parse_treasury_curve,
+    parse_treasury_yield_xml,
+)
 from provider_endpoints import REST_BASE_URL, REST_HOSTS
 
 from .reference_adapters import (
@@ -29,6 +36,7 @@ from .reference_service import ProviderEntitlementUnavailable, ReferenceSeedServ
 # The filing forms the fundamentals normalizer matches (equity.polygon.normalize_fundamental_reports: 10-K for annual,
 # 10-Q for quarterly and trailing-twelve-month periods); other forms never reach a report.
 FUNDAMENTAL_FILING_FORMS = ("10-K", "10-Q")
+_LOGGER = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class ReferenceHttpResponse:
@@ -583,6 +591,10 @@ class TreasuryReferenceTransport(_BoundedReferenceTransport):
             last_modified=_response_header(response, "last-modified"),
         )
 
+    def read_curve(self, year: int, *, received_at: datetime) -> "TreasuryCurveRead":
+        """r207 small [2]: the reference seed's read, the Atom feed then yield.xml (`read_treasury_curve`)."""
+        return read_treasury_curve(self.fetch_feed, year, received_at=received_at)
+
 
 TREASURY_FEED_ATOM = "atom"
 TREASURY_FEED_YIELD_XML = "yield_xml"
@@ -606,6 +618,127 @@ class TreasuryFeedDocument:
     text: str
     content_type: str
     last_modified: str | None
+
+
+# r207 small [2]: the feed order, the "no feed had a curve" error, the cause text, the yield.xml Last-Modified rule and
+# the document -> observations step were r206's treasury_refresh helpers; they live here (next to fetch_feed) so the
+# reference seed adapter reads the curve the same way (treasury_refresh imports them back: same objects, same text).
+TREASURY_FEED_ORDER = (TREASURY_FEED_ATOM, TREASURY_FEED_YIELD_XML)
+
+
+class TreasuryCurveUnavailable(ValueError):
+    """No feed answered with the required curve; the message names each feed's cause in order."""
+
+    def __init__(self, causes):
+        self.causes = tuple(causes)
+        super().__init__(
+            "Treasury curve unavailable from every feed: " + "; ".join(self.causes)
+        )
+
+
+def _cause_text(error):
+    return " ".join(str(error).split())[:200] or type(error).__name__
+
+
+def _yield_xml_observed_at(last_modified, *, received, newest_rate_date):
+    """The file's HTTP Last-Modified as its publication time, when it is a valid timezone-aware time on or after the
+    newest curve date in the file and not after our receipt; otherwise None (the receipt is used)."""
+    if not last_modified:
+        return None
+    try:
+        value = parsedate_to_datetime(last_modified)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if value is None or value.tzinfo is None or value.utcoffset() is None:
+        return None
+    value = value.astimezone(timezone.utc)
+    if value > received or value.date() < newest_rate_date:
+        return None
+    return value
+
+
+def treasury_feed_observations(document: TreasuryFeedDocument, *, received_at: datetime):
+    """A feed document's observations and the basis of their `source_observed_at`: the Atom feed parses as always
+    (its <updated>, "atom_updated"); yield.xml takes the HTTP Last-Modified when `_yield_xml_observed_at` accepts it
+    ("http_last_modified"), else the receipt ("receipt")."""
+    if document.feed == TREASURY_FEED_ATOM:
+        return parse_treasury_curve(document.text, received_at=received_at), "atom_updated"
+    observations = parse_treasury_yield_xml(document.text, received_at=received_at)
+    observed = _yield_xml_observed_at(
+        document.last_modified, received=received_at,
+        newest_rate_date=max(row.rate_date for row in observations),
+    )
+    if observed is None:
+        return observations, "receipt"
+    return (
+        parse_treasury_yield_xml(document.text, received_at=received_at, source_observed_at=observed),
+        "http_last_modified",
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class TreasuryCurveRead:
+    """One seed read of the Treasury curve: the feed that answered, its text and observations (every date it holds),
+    the requests made (1, or 2 after a fallback) and why earlier feeds were not used."""
+    feed: str
+    text: str
+    observations: tuple
+    source_observed_at_basis: str
+    provider_requests: int
+    feed_failures: tuple[str, ...]
+
+
+def read_treasury_curve(fetch_feed, year: int, *, received_at: datetime, feeds=TREASURY_FEED_ORDER) -> TreasuryCurveRead:
+    """r207 small [2]: the reference seed's curve read, atom-then-yield-xml as the r206 Options refresh: the Atom
+    feed first; an unusable answer (fetch_feed's TreasuryFeedError: non-200, HTML, not UTF-8 / XML, wrong root) or a
+    document that does not parse to rates is recorded and yield.xml (the current week) is read. Request errors
+    (network, request / byte / time budget, host) propagate without a fallback. Both unusable -> TreasuryCurveUnavailable
+    naming each cause. A working Atom answer is one request parsed exactly as before."""
+    causes = []
+    requests = 0
+    for feed in feeds:
+        label = TREASURY_FEED_LABELS[feed]
+        requests += 1
+        try:
+            document = fetch_feed(feed, year)
+        except TreasuryFeedError as error:
+            causes.append(_cause_text(error))
+            continue
+        try:
+            observations, basis = treasury_feed_observations(document, received_at=received_at)
+        except (ValueError, TypeError, AttributeError, ElementTree.ParseError) as error:
+            causes.append(f"Treasury {label}: {_cause_text(error)}")
+            continue
+        if causes:
+            _LOGGER.warning(
+                "treasury_curve_feed_fallback scope=reference_seed feed=%s latest_rate_date=%s failures=%s",
+                feed, max(row.rate_date for row in observations).isoformat(), " | ".join(causes),
+            )
+        return TreasuryCurveRead(feed, document.text, tuple(observations), basis, requests, tuple(causes))
+    raise TreasuryCurveUnavailable(causes)
+
+
+# r207 small [2]: the most requests the seed's Treasury fallback adds to a reference refresh (the yield.xml read).
+TREASURY_SEED_FALLBACK_REQUESTS = len(TREASURY_FEED_ORDER) - 1
+_TREASURY_ATOM_PATH = urlsplit(TREASURY_CURVE_URL.format(year=2000)).path
+_TREASURY_YIELD_XML_PATH = urlsplit(TREASURY_YIELD_XML_URL).path
+
+
+def treasury_seed_fallback_indexes(requests) -> frozenset[int]:
+    """r207 small [2]: in a reference refresh's request log (mappings with host, path, status_code, in request order),
+    the indexes of Treasury Atom feed requests that the yield.xml fallback replaced: an Atom request (any status)
+    immediately followed by an HTTP 200 yield.xml request on home.treasury.gov. Empty when no fallback happened, so
+    an exact request contract is unchanged unless the fallback is in the log."""
+    rows = list(requests)
+    return frozenset(
+        index
+        for index in range(len(rows) - 1)
+        if rows[index].get("host") == "home.treasury.gov"
+        and rows[index].get("path") == _TREASURY_ATOM_PATH
+        and rows[index + 1].get("host") == "home.treasury.gov"
+        and rows[index + 1].get("path") == _TREASURY_YIELD_XML_PATH
+        and rows[index + 1].get("status_code") == 200
+    )
 
 
 def _response_header(response: ReferenceHttpResponse, name: str) -> str | None:
@@ -698,5 +831,7 @@ def build_live_reference_service(
         TreasuryReferenceAdapter(
             treasury.fetch_xml,
             metrics=treasury,
+            # r207 small [2]: the Atom feed, then yield.xml when the Atom answer is unusable (r206's feeds and parsers).
+            read_curve=treasury.read_curve,
         ),
     ))

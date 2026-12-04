@@ -296,8 +296,11 @@ def run_continuous_options_schedule_cycle(
     snapshot_degrade=None,
     vcrush=None,
     broad_scan=None,
+    session_binding=None,
 ):
-    """`broad_scan`: the G106 RB recorder (`options_broad_scan.start_broad_scan`: versioned chain observations, the
+    """`session_binding`: r207 bind (`options_session_binding.SessionBindingScheduler`, REALTIME_V3_OPTIONS_SESSION_BINDING
+    RECORD or ON), None when OFF and then not passed on (the inner call is the same as before).
+    `broad_scan`: the G106 RB recorder (`options_broad_scan.start_broad_scan`: versioned chain observations, the
     broad candidate selector and the targeted REST trade pass; the service always passes it since switch batch 2), None
     (a caller without it) and then not passed on.
     `snapshot_degrade`: the G102 R106 per-underlying snapshot record
@@ -328,6 +331,7 @@ def run_continuous_options_schedule_cycle(
             **({} if snapshot_degrade is None else {"snapshot_degrade": snapshot_degrade}),
             **({} if vcrush is None else {"vcrush": vcrush}),
             **({} if broad_scan is None else {"broad_scan": broad_scan}),
+            **({} if session_binding is None else {"session_binding": session_binding}),
         )
 
 
@@ -341,7 +345,7 @@ def _stale_skip(receipt, reason):
 def _run_schedule_cycle(
     provider, *, session_date, api_key, clock, transport_factory, skipped_receipts=frozenset(),
     levels=None, oi_change=None, uscan=None, vskew=None, stale_retry=None, snapshot_degrade=None, vcrush=None,
-    broad_scan=None,
+    broad_scan=None, session_binding=None,
 ):
     from scripts.run_advanced_options_v3_production import _authorize_window
 
@@ -369,7 +373,21 @@ def _run_schedule_cycle(
             (session_row[0], checked, checked - timedelta(seconds=300)),
         )
         receipt = unit.cursor.fetchone()
+    opening = None
+    if session_binding is not None:
+        # r207 bind: once per session, before the first attach: RECORD logs the would-be opening breadth pass, ON runs it
+        # (only with no Equity receipt waiting and with a deadline before the next one can come: it never delays a
+        # window). The hook never raises.
+        opening = session_binding.opening(
+            provider, session_date=session_date, checked=checked, receipt_waiting=receipt is not None,
+            run_breadth=lambda deadline: _opening_breadth(
+                provider, session_date=session_date, api_key=api_key, clock=clock,
+                transport_factory=transport_factory, until=deadline,
+            ),
+        )
     if receipt is None:
+        if opening is not None:
+            return {"status": "WAITING_FOR_MATERIALIZED_E", "opening_breadth": opening}
         return {"status": "WAITING_FOR_MATERIALIZED_E"}
     state = PostgresContinuousSessionStateRepository(provider, session_date=session_date)
     package = state.load_package()
@@ -396,6 +414,7 @@ def _run_schedule_cycle(
     if authorized_cutoffs:
         deadline = min(deadline, *authorized_cutoffs)
     budget = _scheduler_budget(acquisition, package["authorization_reference"])
+    capture_started = None if session_binding is None or bindings else clock()  # r207 bind: first window only
     try:
         capture = _capture(
             provider, state=state, receipt=receipt, budget=budget, api_key=api_key,
@@ -422,6 +441,18 @@ def _run_schedule_cycle(
         ),
         receipt[1] + timedelta(seconds=300),
     )
+    first_window = None
+    early_cutoff = None
+    if capture_started is not None:
+        # r207 bind, the session's first window only: RECORD logs OPTIONS_FIRST_WINDOW_RECORD (today's O is kept); ON
+        # authorizes O1 = min(O, capture review + 30 s) when the residents were live before this capture.
+        chosen, first_window = session_binding.first_window_cutoff(
+            provider, journal_generation=acquisition.authority.journal_generation,
+            capture_started=capture_started, observed=observed, options_cutoff=options_cutoff, now=clock(),
+            authorized_cutoffs=authorized_cutoffs,
+        )
+        if chosen < options_cutoff:
+            options_cutoff = early_cutoff = chosen
     if options_cutoff <= clock():
         # Deterministic for this Equity window as well: the next one gets a fresh capture.
         return _stale_skip(receipt, "OPTIONS_E_O_DEADLINE_MISSED")
@@ -450,6 +481,7 @@ def _run_schedule_cycle(
     binding = factory.bind_continuous_selection(
         session_state=state, capture=capture, equity_input=equity_input,
         budget=budget, checked_at=observed,
+        **({} if early_cutoff is None else {"options_cutoff_ceiling": early_cutoff}),
     )
     # Discovery is current evidence only; frozen prior OI comes from activation.
     with provider.transaction(APP_ROLE) as unit:
@@ -486,6 +518,8 @@ def _run_schedule_cycle(
         ),
         "breadth": breadth,
     }
+    if first_window is not None:
+        result["first_window"] = first_window  # r207 bind (RECORD / ON)
     if levels is not None:
         recorded = _record_levels(
             levels, provider, acquisition=acquisition, equity_cutoff=receipt[1], window_id=target_window_id,
@@ -657,7 +691,7 @@ def _breadth_spots(provider, underlyings, available_before):
 
 
 def _capture_breadth(provider, *, package, acquisition, equity_cutoff, api_key, clock, transport_factory,
-                     observer=None):
+                     observer=None, until=None):
     """G75: the option chain beside the stream, after the window is attached, so it never delays or decides it.
     `observer`: the G106 RB versioned observations (None when OFF: the capture call is the same as before)."""
     try:
@@ -667,6 +701,8 @@ def _capture_breadth(provider, *, package, acquisition, equity_cutoff, api_key, 
         if not underlyings:
             return {"status": "NO_UNDERLYINGS"}
         deadline = min(clock() + timedelta(seconds=BREADTH_SECONDS), acquisition.authority.acquisition_stop)
+        if until is not None:  # r207 bind: the opening pass ends before the next Equity receipt can come
+            deadline = min(deadline, until)
         if deadline <= clock():
             return {"status": "AFTER_ACQUISITION_STOP"}
         spots = _breadth_spots(provider, underlyings, clock())
@@ -682,3 +718,31 @@ def _capture_breadth(provider, *, package, acquisition, equity_cutoff, api_key, 
         )
     except Exception as error:  # noqa: BLE001 - breadth is display and detector input, never a window gate
         return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
+
+
+def _opening_breadth(provider, *, session_date, api_key, clock, transport_factory, until=None):
+    """r207 bind ON (design 2.5): one breadth pass at activation, keyed by the session open (equity_cutoff = the open,
+    before every Equity window's cutoff), so Screener / Exposure are live ~4 minutes before the first attach. Skipped
+    when rows for that key exist (a scheduler restart). Same capture, budget and failure isolation as every pass."""
+    try:
+        from options.calendar import OptionExchangeCalendar
+
+        state = PostgresContinuousSessionStateRepository(provider, session_date=session_date)
+        package = state.load_package()
+        acquisition = state.load_acquisition_binding()
+        opened = OptionExchangeCalendar().session_open(acquisition.authority.session_date)
+        with provider.transaction(APP_ROLE, read_only=True) as unit:
+            unit.cursor.execute(
+                "SELECT count(*) FROM rt.option_breadth_captures WHERE session_date=%s AND equity_cutoff=%s",
+                (acquisition.authority.session_date, opened),
+            )
+            existing = int(unit.cursor.fetchone()[0])
+        if existing:
+            return {"status": "SKIPPED_ALREADY_CAPTURED", "equity_cutoff": opened.isoformat(), "rows": existing}
+    except Exception as error:  # noqa: BLE001 - never a window gate
+        return {"status": "FAILED", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
+    result = _capture_breadth(
+        provider, package=package, acquisition=acquisition, equity_cutoff=opened, api_key=api_key, clock=clock,
+        transport_factory=transport_factory, until=until,
+    )
+    return {"equity_cutoff": opened.isoformat(), **(result if isinstance(result, dict) else {"result": result})}

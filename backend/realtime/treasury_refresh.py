@@ -5,7 +5,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from email.utils import parsedate_to_datetime
 import logging
 import math
 import time
@@ -18,8 +17,6 @@ from options.calendar import OptionExchangeCalendar
 from options.model_inputs import (
     TREASURY_CURVE_SOURCE,
     TREASURY_TENORS,
-    parse_treasury_curve,
-    parse_treasury_yield_xml,
     treasury_rate_date_for_session,
 )
 
@@ -49,6 +46,10 @@ from .reference_transports import (
     ReferenceTransportLimits,
     TreasuryFeedError,
     TreasuryReferenceTransport,
+    # r207 small [2]: r206's helpers, moved next to fetch_feed so the reference seed shares them (same objects).
+    TreasuryCurveUnavailable,
+    _cause_text,
+    treasury_feed_observations,
 )
 
 
@@ -217,16 +218,6 @@ class BoundedTreasuryHttp:
                 )
 
 
-class TreasuryCurveUnavailable(ValueError):
-    """No feed answered with the required curve; the message names each feed's cause in order."""
-
-    def __init__(self, causes):
-        self.causes = tuple(causes)
-        super().__init__(
-            "Treasury curve unavailable from every feed: " + "; ".join(self.causes)
-        )
-
-
 def _fact_row(row):
     return {
         "observation_id": row.rate_observation_id,
@@ -241,47 +232,13 @@ def _fact_row(row):
     }
 
 
-def _yield_xml_observed_at(last_modified, *, received, newest_rate_date):
-    """The file's HTTP Last-Modified as its publication time, when it is a valid timezone-aware time on or after the
-    newest curve date in the file and not after our receipt; otherwise None (the receipt is used)."""
-    if not last_modified:
-        return None
-    try:
-        value = parsedate_to_datetime(last_modified)
-    except (TypeError, ValueError, IndexError):
-        return None
-    if value is None or value.tzinfo is None or value.utcoffset() is None:
-        return None
-    value = value.astimezone(UTC)
-    if value > received or value.date() < newest_rate_date:
-        return None
-    return value
-
-
 def _feed_rows_by_date(document, received):
-    if document.feed == TREASURY_FEED_ATOM:
-        observations = parse_treasury_curve(document.text, received_at=received)
-        basis = "atom_updated"
-    else:
-        observations = parse_treasury_yield_xml(document.text, received_at=received)
-        observed = _yield_xml_observed_at(
-            document.last_modified, received=received,
-            newest_rate_date=max(row.rate_date for row in observations),
-        )
-        basis = "receipt"
-        if observed is not None:
-            observations = parse_treasury_yield_xml(
-                document.text, received_at=received, source_observed_at=observed,
-            )
-            basis = "http_last_modified"
+    # r207: the document -> observations step is shared with the reference seed (reference_transports).
+    observations, basis = treasury_feed_observations(document, received_at=received)
     by_date = {}
     for row in observations:
         by_date.setdefault(row.rate_date, []).append(_fact_row(row))
     return {day: tuple(rows) for day, rows in by_date.items()}, basis
-
-
-def _cause_text(error):
-    return " ".join(str(error).split())[:200] or type(error).__name__
 
 
 def collect_treasury_facts(*, required_rate_date, http, checked_at, feeds=TREASURY_FEEDS, report=None):

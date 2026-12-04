@@ -64,6 +64,21 @@ adds three sources after these (OS_PACKAGE_LEG, SIGNAL_ROUTE, O1_PACKAGE_LEG: th
 legs with a fresh streamed mark, raises the unique-contract cap to its policy's 25 (within this policy's 30 requests a
 window and the session ceiling) and writes one REST_CUTOFF_MARK_RECORD line after the pin. Unset / OFF: this step
 exactly as above.
+
+r207 route (Dec 4 2026) - the fetch's tail. Dec 3, the first session with W1's 25 requests a window (Dec 2: 0 or 1
+request in 71 windows, so the step was ~0.004 s): the step took 0.17-0.27 s in 6 of 10 windows and 1.1-2.9 s in the
+others, each time because ONE request of 25 answered late (0.8-2.9 s; the other 24 within 0.6 s). Six were in flight,
+each worker thread kept its connection, nothing was retried and every answer was a 200: the step waits for its slowest
+request, bounded only by the 3 s request timeout and the 4 s deadline, and 25 requests a window make a slow one likely.
+`REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES_TAIL` (Options window role; needs this switch at RECORD):
+| OFF (default, unset, blank) | this step exactly as above (no new key, no new read) |
+| RECORD | as OFF, and the line's `fetch.tail`: each request's latency, which requests would land after the tail budget
+           (`REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES_TAIL_SECONDS`, default 1.0, 0.5-3.5, from the fetch's start), the
+           step time a cut would have given, and whether a slow request was its worker's first (a new connection) |
+| ON | the fetch's deadline is the tail budget: nothing starts after it and a request in flight at it ends there as
+       TIMEOUT (its connection's own timeout is the time left), so the step never waits past the budget. The request
+       count never grows (a cut request is still one charged attempt; none is retried or repeated) |
+Anything else, or RECORD / ON without this switch at RECORD, stops the window service at start.
 """
 from __future__ import annotations
 
@@ -160,6 +175,105 @@ def parse_rest_cutoff_quotes_mode(raw: object) -> RestCutoffQuotesMode:
 def rest_cutoff_quotes_mode(environ: Mapping[str, str] | None = None) -> RestCutoffQuotesMode:
     """`REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES`; unset or blank is OFF. Anything but OFF, RECORD or ON raises."""
     return parse_rest_cutoff_quotes_mode((os.environ if environ is None else environ).get(SETTING))
+
+
+# ---- r207 route: the fetch's tail (REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES_TAIL) --------------------------------------
+
+TAIL_SETTING = "REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES_TAIL"
+TAIL_SECONDS_ENV = "REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES_TAIL_SECONDS"
+TAIL_VERSION = "options-rest-cutoff-quotes-tail-v1"
+TAIL_SECONDS_DEFAULT = 1.0
+TAIL_SECONDS_MINIMUM, TAIL_SECONDS_MAXIMUM = 0.5, 3.5
+TAIL_SLOW_SECONDS = 0.5      # a request this slow is listed on the line
+TAIL_LISTED = 8
+
+
+class TailMode(str, Enum):
+    OFF = "OFF"
+    RECORD = "RECORD"
+    ON = "ON"
+
+
+def tail_mode(environ: Mapping[str, str] | None = None) -> TailMode:
+    """`REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES_TAIL`; unset or blank is OFF. Anything but OFF, RECORD or ON raises."""
+    raw = (os.environ if environ is None else environ).get(TAIL_SETTING)
+    value = (raw or "").strip().upper() or TailMode.OFF.value
+    try:
+        return TailMode(value)
+    except ValueError:
+        raise ValueError(f"{TAIL_SETTING} must be OFF, RECORD or ON, not {raw!r}") from None
+
+
+def tail_seconds(environ: Mapping[str, str] | None = None) -> float:
+    """The tail budget from the fetch's start: `REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES_TAIL_SECONDS`, unset = 1.0;
+    a number of seconds in [0.5, 3.5] (inside the 4 s deadline and the live watcher's 3.5 s alarm), else it raises."""
+    raw = (os.environ if environ is None else environ).get(TAIL_SECONDS_ENV)
+    text = str(raw or "").strip()
+    if not text:
+        return TAIL_SECONDS_DEFAULT
+    try:
+        value = float(text)
+    except ValueError:
+        value = float("nan")
+    if not (TAIL_SECONDS_MINIMUM <= value <= TAIL_SECONDS_MAXIMUM):  # NaN fails this too
+        raise ValueError(f"{TAIL_SECONDS_ENV} must be a number of seconds in [{TAIL_SECONDS_MINIMUM}, "
+                         f"{TAIL_SECONDS_MAXIMUM}], not {raw!r}")
+    return round(value, 3)
+
+
+def _tail_setting(environ: Mapping[str, str] | None) -> tuple[TailMode, float]:
+    """(mode, budget) for a window; the start check refused anything invalid, so an error here is OFF. The budget is
+    read only when the tail is RECORD or ON (r207 v2: OFF never parses it)."""
+    try:
+        mode = tail_mode(environ)
+        return mode, (TAIL_SECONDS_DEFAULT if mode is TailMode.OFF else tail_seconds(environ))
+    except ValueError:
+        return TailMode.OFF, TAIL_SECONDS_DEFAULT
+
+
+def tail_document(outcomes: Sequence["QuoteOutcome"], *, mode: TailMode, seconds: float, fetch_started_at: datetime,
+                  fetch_seconds: float, worker_requests: Mapping[str, int] | None = None,
+                  cutoff: datetime | None = None) -> dict:
+    """The line's `fetch.tail` (RECORD / ON). Latency = receipt - request per answered attempt. RECORD: `would_cut` =
+    the requests answered after the budget; ON: `cut` = the requests that ended at the budget (TIMEOUT) or never
+    started (NOT_FETCHED_DEADLINE). `worker_request` = the request's place on its worker thread (1 = the thread's
+    first, which opens the connection)."""
+    deadline = fetch_started_at + timedelta(seconds=seconds)
+    worker_requests = worker_requests or {}
+    latencies, late, slow = [], [], []
+    for outcome in outcomes:
+        if not outcome.ledger_request_ids or outcome.requested_at is None or outcome.received_at is None:
+            continue
+        latency = (outcome.received_at - outcome.requested_at).total_seconds()
+        latencies.append(latency)
+        landed = (outcome.received_at - fetch_started_at).total_seconds()
+        if outcome.received_at > deadline:
+            late.append(outcome.contract_ticker)
+        if latency >= TAIL_SLOW_SECONDS or outcome.status == STATUS_TIMEOUT:
+            url = quotes_request(outcome.contract_ticker, cutoff)[0] if cutoff is not None else None
+            slow.append({"contract": outcome.contract_ticker, "status": outcome.status,
+                         "latency_s": round(latency, 3), "landed_after_fetch_start_s": round(landed, 3),
+                         "attempt": outcome.attempts, "worker_request": worker_requests.get(url)})
+    latencies.sort()
+
+    def quantile(share: float):
+        return None if not latencies else round(latencies[min(len(latencies) - 1, int(share * len(latencies)))], 3)
+
+    slow.sort(key=lambda item: -item["latency_s"])
+    document = {
+        "mode": mode.value, "version": TAIL_VERSION, "budget_s": seconds,
+        "latency_s": {"n": len(latencies), "p50": quantile(0.5), "p90": quantile(0.9),
+                      "max": None if not latencies else round(latencies[-1], 3)},
+        "slow": slow[:TAIL_LISTED], "slow_count": len(slow),
+    }
+    if mode is TailMode.ON:
+        cut = [outcome.contract_ticker for outcome in outcomes
+               if outcome.status in (STATUS_TIMEOUT, NOT_FETCHED_DEADLINE)]
+        document.update(cut=len(cut), cut_contracts=cut[:TAIL_LISTED])
+    else:
+        document.update(would_cut=len(late), would_cut_contracts=late[:TAIL_LISTED],
+                        fetch_seconds_if_cut=round(min(fetch_seconds, seconds), 3) if late else fetch_seconds)
+    return document
 
 
 # ---- the policy -------------------------------------------------------------------------------------------------------
@@ -285,6 +399,12 @@ def prepare_rest_cutoff_quotes(environ: Mapping[str, str] | None = None, *,
     check without the key file)."""
     environment = os.environ if environ is None else environ
     mode = rest_cutoff_quotes_mode(environment)
+    # r207 route: the tail switch and its budget (unset: nothing to check); RECORD / ON need this switch at RECORD.
+    tail = tail_mode(environment)
+    if tail is not TailMode.OFF:   # r207 v2: the budget is parsed only when the tail runs (OFF / unset ignore it)
+        tail_seconds(environment)
+    if tail is not TailMode.OFF and mode is not RestCutoffQuotesMode.RECORD:
+        raise ValueError(f"{TAIL_SETTING}={tail.value} needs {SETTING}=RECORD (it bounds that step's fetch)")
     if mode is RestCutoffQuotesMode.OFF:
         return mode
     if mode is RestCutoffQuotesMode.ON:
@@ -320,10 +440,15 @@ def log_rest_cutoff_quotes_setting(mode: RestCutoffQuotesMode, emit: Callable = 
         return
     try:
         policy = load_policy()
+        tail, budget = _tail_setting(environ)
         emit(SETTING_EVENT, {"mode": mode.value, "setting": SETTING, "version": VERSION, "applied": False,
                              "policy": policy.document, "policy_sha256": policy.sha256,
                              "session_request_ceiling": session_request_ceiling(policy, environ),
-                             "mark_source": MARK_SOURCE, "consumer": CONSUMER})
+                             "mark_source": MARK_SOURCE, "consumer": CONSUMER,
+                             # r207 route: only when the tail switch is not OFF (OFF: the line as before)
+                             **({} if tail is TailMode.OFF else {"tail": {
+                                 "mode": tail.value, "setting": TAIL_SETTING, "version": TAIL_VERSION,
+                                 "budget_s": budget}})})
     except Exception:  # noqa: BLE001 - a setting line never stops the service (the start check already ran)
         pass
 
@@ -339,6 +464,9 @@ class PromotionRequest:
     legs: tuple[str, ...]
     weight: int = 1
     ratio: float | None = None
+    # r207 route (REALTIME_V3_REST_CUTOFF_MARK_FEED=RECORD only): the request's admission tier, ordered before the
+    # source priority. Every request is tier 0 otherwise, so the order is the one before.
+    tier: int = 0
 
 
 @dataclass(frozen=True)
@@ -372,24 +500,27 @@ def _ticker(value: object) -> str:
 def build_promotion_set(requests: Iterable[PromotionRequest], *, bound: Iterable[str], cap: int,
                         priority: Sequence[str] = SOURCES) -> PromotionSet:
     """The window's contracts that need a REST cutoff quote. A leg the stream carries (bound) is not fetched and not
-    counted. Requests are merged per (source, legs), ordered by source priority, then weight, ratio and legs, and
-    admitted whole while the unique unbound legs stay within `cap`: shared legs count once, across sources."""
+    counted. Requests are merged per (source, legs), ordered by tier (r207 route; 0 for every request unless the W1
+    feed v2 sets it), source priority, then weight, ratio and legs, and admitted whole while the unique unbound legs
+    stay within `cap`: shared legs count once, across sources."""
     bound_set = {_ticker(value) for value in bound}
     merged: dict[tuple[str, tuple[str, ...]], PromotionRequest] = {}
     for request in requests:
         legs = tuple(dict.fromkeys(_ticker(leg) for leg in request.legs if _ticker(leg)))
         key = (str(request.source), legs)
         known = merged.get(key)
+        tier = int(getattr(request, "tier", 0) or 0)
         if known is None:
             merged[key] = PromotionRequest(str(request.source), str(request.key), legs, int(request.weight),
-                                           request.ratio)
+                                           request.ratio, tier)
         else:
             ratios = [value for value in (known.ratio, request.ratio) if value is not None]
             merged[key] = PromotionRequest(known.source, min(known.key, str(request.key)), legs,
-                                           known.weight + int(request.weight), max(ratios) if ratios else None)
+                                           known.weight + int(request.weight), max(ratios) if ratios else None,
+                                           min(known.tier, tier))
     rank = {source: index for index, source in enumerate(priority)}
     ordered = sorted(merged.values(), key=lambda item: (
-        rank.get(item.source, len(rank)), -item.weight, -(item.ratio if item.ratio is not None else -1.0),
+        item.tier, rank.get(item.source, len(rank)), -item.weight, -(item.ratio if item.ratio is not None else -1.0),
         item.legs, item.key))
     chosen: list[str] = []
     sources: dict[str, set[str]] = {}
@@ -1068,6 +1199,9 @@ class _WindowStep:
         self.transport_factory, self.policy, self.mode = transport_factory, policy, mode
         # G106 W1 (Dec 2): REALTIME_V3_REST_CUTOFF_MARK RECORD only (None = OFF: the step as before).
         self.mark_context = mark_context
+        # r207 route: REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES_TAIL (OFF: the fetch as before).
+        self.tail_mode, self.tail_seconds = _tail_setting(environ)
+        self.worker_requests: dict = {}
         control = plan.control_plane
         self.session_date, self.cohort_id, self.cutoff = control.session_date, control.cohort_id, plan.cutoff
         self.base = {"mode": mode.value, "version": VERSION, "policy_sha256": policy.sha256, "applied": False,
@@ -1135,36 +1269,64 @@ class _WindowStep:
             session_date=self.session_date, authorization_reference=provider_budget.authorization_reference,
             provider_authorization_reference=provider_budget.provider_authorization_reference,
             authorized_until=provider_budget.authorized_until, ceiling=ceiling, policy=self.policy)
-        deadline = min(started + timedelta(seconds=self.policy.fetch_seconds), budget.authorized_until)
+        # r207 route v2: under the W1 feed v2 (REALTIME_V3_REST_CUTOFF_MARK_FEED=RECORD; its O1 detection ran above,
+        # <= its 0.25 s budget) the fetch keeps its whole fetch_seconds: the deadline counts from here, so the step can
+        # end at most that detection later than before, never with a shorter fetch. Otherwise from the step's start as
+        # before.
+        feed_v2 = getattr(getattr(self.mark_context, "feed", None), "value", None) == "RECORD"
+        deadline_from = self.clock() if feed_v2 else started
+        deadline = min(deadline_from + timedelta(seconds=self.policy.fetch_seconds), budget.authorized_until)
         late = (started - self.cutoff).total_seconds() > self.policy.latest_start_after_cutoff_seconds
         fetch_started = time.monotonic()
+        tail_started_at = None
         if not promotion_set.contracts:
             report = FetchReport([])
-        elif late or deadline <= started:
+        elif late or deadline <= deadline_from:
             report = FetchReport([QuoteOutcome(ticker, NOT_FETCHED_LATE_START if late else NOT_FETCHED_DEADLINE,
                                                reason="LATE_START" if late else "AFTER_AUTHORIZATION")
                                   for ticker in promotion_set.contracts])
         else:
-            report = self.fetch(promotion_set.contracts, budget=budget, deadline=deadline)
+            fetch_deadline = deadline
+            if self.tail_mode is not TailMode.OFF:
+                # r207 route: the tail budget runs from the fetch's start; ON makes it the fetch's deadline (never later
+                # than X5's own), RECORD only measures against it.
+                tail_started_at = self.clock()
+                if self.tail_mode is TailMode.ON:
+                    fetch_deadline = min(deadline, tail_started_at + timedelta(seconds=self.tail_seconds))
+            report = self.fetch(promotion_set.contracts, budget=budget, deadline=fetch_deadline)
         fetch_seconds = round(time.monotonic() - fetch_started, 3)
         stored = self.store(promotion_set, report, budget=budget, documents=documents)
         coverage, listed = _coverage(report.outcomes, self.cutoff, self.policy)
         for item in listed:
             item["sources"] = list(promotion_set.sources.get(item["contract"], ()))
         receipts = [outcome.received_at for outcome in report.outcomes if outcome.received_at is not None]
+        fetch_document = {
+            "requests": report.requests, "retries": report.retries,
+            "statuses": dict(sorted(report.statuses.items())), "stopped": report.stopped,
+            "not_started": report.not_started, "max_in_flight": report.max_in_flight,
+            "late_start": late, "started_after_cutoff_s": after_cutoff, "fetch_seconds": fetch_seconds,
+            "deadline_after_cutoff_s": round((deadline - self.cutoff).total_seconds(), 3),
+            "received_after_cutoff_s": ({} if not receipts else {
+                "min": round((min(receipts) - self.cutoff).total_seconds(), 3),
+                "max": round((max(receipts) - self.cutoff).total_seconds(), 3)})}
+        if feed_v2:  # r207 route v2: only under the W1 feed v2 (otherwise no key)
+            fetch_document["deadline_from"] = "FETCH_START"
+            fetch_document["fetch_started_after_cutoff_s"] = round((deadline_from - self.cutoff).total_seconds(), 3)
+        if self.tail_mode is not TailMode.OFF:  # r207 route: OFF adds no key
+            fetch_document["tail"] = (
+                {"mode": self.tail_mode.value, "version": TAIL_VERSION, "budget_s": self.tail_seconds,
+                 "fetched": False} if tail_started_at is None else
+                {**tail_document(report.outcomes, mode=self.tail_mode, seconds=self.tail_seconds,
+                                 fetch_started_at=tail_started_at, fetch_seconds=fetch_seconds,
+                                 worker_requests=self.worker_requests, cutoff=self.cutoff),
+                 "deadline_after_cutoff_s": round(
+                     (tail_started_at + timedelta(seconds=self.tail_seconds) - self.cutoff).total_seconds(), 3)})
         return self.line({
             "status": stored["status"], "pin": stored["pin"],
             "promotion": {**promotion_set.document(), "sources": documents,
                           "streamed_legs_skipped": sum(1 for _request, reason in promotion_set.dropped
                                                        if reason == "ALL_LEGS_STREAMED")},
-            "fetch": {"requests": report.requests, "retries": report.retries,
-                      "statuses": dict(sorted(report.statuses.items())), "stopped": report.stopped,
-                      "not_started": report.not_started, "max_in_flight": report.max_in_flight,
-                      "late_start": late, "started_after_cutoff_s": after_cutoff, "fetch_seconds": fetch_seconds,
-                      "deadline_after_cutoff_s": round((deadline - self.cutoff).total_seconds(), 3),
-                      "received_after_cutoff_s": ({} if not receipts else {
-                          "min": round((min(receipts) - self.cutoff).total_seconds(), 3),
-                          "max": round((max(receipts) - self.cutoff).total_seconds(), 3)})},
+            "fetch": fetch_document,
             "budget": {"window_request_cap": self.policy.max_requests_per_window, "session_request_ceiling": ceiling,
                        "session_requests_reserved": stored.get("session_requests_reserved"),
                        "account_request_ceiling": budget.effective_account_request_ceiling,
@@ -1249,9 +1411,15 @@ class _WindowStep:
                     )
 
         sessions = SessionPool()
+        # r207 route (the tail switch not OFF): each request's place on its worker thread (1 = the thread's first, which
+        # opens its kept connection); OFF records nothing.
+        worker = threading.local() if self.tail_mode is not TailMode.OFF else None
 
         def http(url, params):
             transport = None
+            if worker is not None:
+                worker.requests = getattr(worker, "requests", 0) + 1
+                self.worker_requests[url] = worker.requests
             requested = self.clock()
             try:
                 transport = transport_factory(api_key, maximum_response_bytes=self.policy.response_byte_ceiling,
@@ -1337,12 +1505,17 @@ def _rest_cutoff_mark_context(provider, plan, preflight, environ, clock):
     otherwise (OFF, ON refused at start, an invalid value refused at start) and before the cutoff (the step reads
     nothing then). Never raises."""
     try:
-        from .options_rest_cutoff_mark import RestCutoffMarkMode, rest_cutoff_mark_mode, window_context
+        from .options_rest_cutoff_mark import (
+            FeedMode, RestCutoffMarkMode, feed_mode_or_off, rest_cutoff_mark_mode, window_context,
+        )
 
         mark_mode = rest_cutoff_mark_mode(environ)
         if mark_mode is not RestCutoffMarkMode.RECORD or clock() < plan.cutoff:
             return None
-        return window_context(provider, plan, preflight, mode=mark_mode)
+        # r207 route: REALTIME_V3_REST_CUTOFF_MARK_FEED=RECORD orders the feed by tier (OFF: the call as before).
+        feed = feed_mode_or_off(environ)
+        return window_context(provider, plan, preflight, mode=mark_mode,
+                              **({} if feed is FeedMode.OFF else {"feed": feed}))
     except Exception:  # noqa: BLE001 - the mark record is evidence only; X5 runs as before
         return None
 
@@ -1410,4 +1583,5 @@ __all__ = [
     "quote_age_seconds", "quotes_request", "rb5_promotion_requests", "read_pinned_cutoff_quotes_cursor",
     "rest_cutoff_mark", "rest_cutoff_quotes_mode", "rest_mark_publication_hold", "run_window_rest_cutoff_quotes",
     "selection_sha256", "session_request_ceiling",
+    "TAIL_SETTING", "TAIL_SECONDS_ENV", "TailMode", "tail_document", "tail_mode", "tail_seconds",
 ]

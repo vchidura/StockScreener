@@ -145,6 +145,10 @@ def parse_args(argv=None):
     from realtime.options_rest_trades import cancel_netting_mode
 
     cancel_netting_mode()
+    # r207 bind: an invalid REALTIME_V3_OPTIONS_SESSION_BINDING (only OFF, RECORD or ON) stops the scheduler at start.
+    from realtime.options_session_binding import options_session_binding_mode
+
+    options_session_binding_mode(service="SCHEDULER")
     return args
 
 
@@ -213,6 +217,13 @@ def main(argv=None):
     snapshot_degrade_record = start_snapshot_underlying_degrade()
     if snapshot_degrade_record is not None:
         stale_retry = {**stale_retry, "snapshot_degrade": snapshot_degrade_record}
+    # r207 bind: REALTIME_V3_OPTIONS_SESSION_BINDING OFF (unset) passes nothing and logs nothing, so the cycle call is the
+    # same as before; RECORD / ON pass the session-binding helper (one OPTIONS_SESSION_BINDING_SETTING line here).
+    from realtime.options_session_binding import announce_options_session_binding, start_session_binding_scheduler
+
+    session_binding = start_session_binding_scheduler(announce_options_session_binding("SCHEDULER"))
+    if session_binding is not None:
+        stale_retry = {**stale_retry, "session_binding": session_binding}
     planner = AdvancedEquityLifecyclePlanner()
     # G74: Equity windows whose Options snapshot was stale; never retried in this process (bounded, newest kept).
     skipped = deque(maxlen=256)

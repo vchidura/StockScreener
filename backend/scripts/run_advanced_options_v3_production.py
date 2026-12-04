@@ -376,6 +376,13 @@ def _docker_service_main(argv) -> int | None:
         from realtime.journal import use_journal_fast_read
 
         use_journal_fast_read()
+    if service_mode and kind is not AdvancedOptionsProcessKind.WINDOW:
+        # r207 bind: REALTIME_V3_OPTIONS_SESSION_BINDING (OFF / RECORD / ON) on ingress, market-state and flow: an
+        # invalid value (or ON where it is refused) stops the role service here, before the session wait (never silently
+        # OFF); a set key logs one OPTIONS_SESSION_BINDING_SETTING line.
+        from realtime.options_session_binding import announce_options_session_binding
+
+        announce_options_session_binding(kind.value)
     if kind is AdvancedOptionsProcessKind.WINDOW:
         # G106 AL2: the O1 debit vertical is ON permanently since r189 (was REALTIME_V3_O1_DEBIT_VERTICAL=ON).
         from realtime.advanced_options_o1_debit_vertical import o1_debit_vertical_policy

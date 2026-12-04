@@ -27,9 +27,11 @@ from realtime.reference_repository import persist_reference_result  # noqa: E402
 from realtime.reference_seed import SeedStatus  # noqa: E402
 from realtime.reference_service import ReferenceSeedRequest  # noqa: E402
 from realtime.reference_transports import (  # noqa: E402
+    TREASURY_SEED_FALLBACK_REQUESTS,
     ReferenceTransportLimits,
     RequestsReferenceHttpTransport,
     build_live_reference_service,
+    treasury_seed_fallback_indexes,
 )
 from scripts.realtime_script_support import write_report  # noqa: E402
 from scripts.realtime_v2_audit_support import (  # noqa: E402
@@ -51,6 +53,32 @@ UNIVERSE = UniverseManifest(
     ("SPY",),
     (),
 )
+
+
+def request_contract_holds(result, requests) -> bool:
+    """The refresh's exact contract: READY with the SPY security, 1..MAXIMUM_REQUESTS requests, all HTTP 200, within
+    MAXIMUM_TOTAL_BYTES. r207 small [2]: when the Treasury Atom feed answer was unusable and the seed read yield.xml
+    instead, that one Atom request (any status) and the extra yield.xml request (HTTP 200) are the only differences
+    accepted; nothing else changes."""
+    fallback = treasury_seed_fallback_indexes(requests)
+    response_bytes = sum(row["response_bytes"] for row in requests)
+    return not (
+        result.manifest.status is not SeedStatus.READY
+        or result.provider_requests != len(requests)
+        or len(fallback) > TREASURY_SEED_FALLBACK_REQUESTS
+        or not 1 <= result.provider_requests <= MAXIMUM_REQUESTS + len(fallback)
+        or response_bytes > MAXIMUM_TOTAL_BYTES
+        or any(
+            row["status_code"] != 200
+            for index, row in enumerate(requests)
+            if index not in fallback
+        )
+        or not any(
+            member.kind.value == "SECURITY"
+            and member.key == "SPY"
+            for member in result.manifest.members
+        )
+    )
 
 
 def parse_args(argv=None):
@@ -120,7 +148,9 @@ def main(argv=None):
     started_at = datetime.now(timezone.utc)
     transport = PacedAccountingReferenceTransport(
         RequestsReferenceHttpTransport(),
-        maximum_requests=MAXIMUM_REQUESTS,
+        # r207 small [2]: room for the Treasury yield.xml fallback request; request_contract_holds accepts it only
+        # after an unusable Treasury Atom answer.
+        maximum_requests=MAXIMUM_REQUESTS + TREASURY_SEED_FALLBACK_REQUESTS,
         minimum_interval_seconds=MINIMUM_INTERVAL_SECONDS,
     )
     service = build_live_reference_service(
@@ -150,21 +180,7 @@ def main(argv=None):
     response_bytes = sum(
         row["response_bytes"] for row in transport.requests
     )
-    if (
-        result.manifest.status is not SeedStatus.READY
-        or result.provider_requests != len(transport.requests)
-        or not 1 <= result.provider_requests <= MAXIMUM_REQUESTS
-        or response_bytes > MAXIMUM_TOTAL_BYTES
-        or any(
-            row["status_code"] != 200
-            for row in transport.requests
-        )
-        or not any(
-            member.kind.value == "SECURITY"
-            and member.key == "SPY"
-            for member in result.manifest.members
-        )
-    ):
+    if not request_contract_holds(result, transport.requests):
         raise RuntimeError("SPY reference refresh failed its exact contract")
     with closing(
         connect(

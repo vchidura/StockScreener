@@ -898,15 +898,26 @@ class FederalReserveReferenceAdapter:
 class TreasuryReferenceAdapter:
     source = "treasury"
 
-    def __init__(self, fetch_xml: Callable[[int], str], *, metrics=None) -> None:
+    def __init__(self, fetch_xml: Callable[[int], str], *, metrics=None, read_curve=None) -> None:
         self.fetch_xml = fetch_xml
         self.metrics = metrics
+        # r207 small [2]: `read_curve(year, received_at=...)` (TreasuryReferenceTransport.read_curve, wired by
+        # build_live_reference_service) reads the Atom feed, then yield.xml when the Atom answer is unusable. None:
+        # `fetch_xml` + the Atom parse only, as before.
+        self.read_curve = read_curve
 
     def collect(self, request: ReferenceSeedRequest) -> ReferenceSourceGeneration:
         _begin_metric_generation(self.metrics)
         metric_start = _metric_snapshot(self.metrics)
-        xml = self.fetch_xml(request.session_date.year)
-        observations = parse_treasury_curve(xml, received_at=request.created_at)
+        if self.read_curve is None:
+            xml = self.fetch_xml(request.session_date.year)
+            observations = parse_treasury_curve(xml, received_at=request.created_at)
+            fallback_requests = 1
+        else:
+            curve = self.read_curve(request.session_date.year, received_at=request.created_at)
+            xml = curve.text
+            observations = curve.observations
+            fallback_requests = curve.provider_requests
         latest_date = max(row.rate_date for row in observations)
         latest = tuple(row for row in observations if row.rate_date == latest_date)
         member = _member(
@@ -919,7 +930,7 @@ class TreasuryReferenceAdapter:
         provider_requests, response_bytes = _measured_counters(
             self.metrics,
             metric_start,
-            1,
+            fallback_requests,
             len(xml.encode("utf-8")),
         )
         return ReferenceSourceGeneration(

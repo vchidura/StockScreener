@@ -62,9 +62,14 @@ def retry_transient(
     wait: Callable[[float], object] = time.sleep,
     classify: Callable[[BaseException], bool] = is_transient,
     service: str | None = None,
+    on_retry: Callable[[int, BaseException, float], object] | None = None,
 ) -> T:
     """Run `operation`; on a transient error wait (0.1, 0.2, 0.4 ... s, capped) and run it again, at most `attempts`
-    times. Reports RECOVERED when a retry succeeded and FATAL when the last attempt failed, then raises it."""
+    times. Reports RECOVERED when a retry succeeded and FATAL when the last attempt failed, then raises it.
+
+    `on_retry(attempt, error, delay_seconds)` (r207, optional) is called once per retry, before the wait, e.g. to log
+    one line naming the SQLSTATE; it is not called on success or for the last failed attempt, and an error it raises
+    is ignored (a log hook never changes the retry)."""
     if attempts < 1:
         raise ValueError("retry attempts must be positive")
     errors: list[str] = []
@@ -80,7 +85,13 @@ def retry_transient(
                            service=service, key=name, message=f"{name}: {attempts} attempts failed: {error}",
                            context={"operation": name, "errors": errors})
                 raise
-            wait(min(maximum_delay_seconds, base_delay_seconds * (2 ** (attempt - 1))))
+            delay = min(maximum_delay_seconds, base_delay_seconds * (2 ** (attempt - 1)))
+            if on_retry is not None:
+                try:
+                    on_retry(attempt, error, delay)
+                except Exception:  # noqa: BLE001 - a log hook must not become a second fault
+                    pass
+            wait(delay)
             continue
         if errors:
             emit_fault(kind="RETRY", severity="RECOVERED", recoverable=True, action="RETRIED", service=service,
