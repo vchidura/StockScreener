@@ -1241,6 +1241,9 @@ def create_realtime_portal_app(
     ):
         if repositories.option_screener is None:
             raise HTTPException(503, "Realtime Options Screener repository is unavailable")
+        if cohort_id is None:
+            # Refused before the IV context read below: a request without a cohort never reaches the database.
+            raise HTTPException(422, "Options Screener requires an explicit realtime cohort")
         if (
             session_date is not None
             and request.session_date != session_date

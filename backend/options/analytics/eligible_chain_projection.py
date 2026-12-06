@@ -47,7 +47,8 @@ def query_stored_eligible_chain(
     from options.screens import derive_screen_fields
 
     # Derived fields (day premium, spread) exist for every stored row, whichever producer stored it.
-    rows = tuple(row if "day_premium" in row and "spread_fraction" in row else {**row, **derive_screen_fields(row)}
+    # A derived value only fills a missing key: a stored day premium (rows stored before Dec 6 have no spread) is kept.
+    rows = tuple(row if "day_premium" in row and "spread_fraction" in row else {**derive_screen_fields(row), **row}
                  for row in rows)
     requested = [request.underlyer] if request.underlyer else list(underlyers)
     if any(symbol not in underlyers for symbol in requested):

@@ -163,11 +163,24 @@ def test_option_screener_catalog_matches_the_pure_original_contract_without_io()
     assert response.status_code == 200
     from options.screens import builtin_screen_catalog
 
-    # The built-in screens (with their criteria, Nov 10) are served with the catalog, still without I/O.
-    assert response.json() == {
-        **build_discovery_catalog(), "contract_filters": CONTRACT_FILTERS, "screens": builtin_screen_catalog(),
+    from options.discovery import screener_contract_filters
+
+    # The built-in screens (with their criteria, Nov 10) are served with the catalog. Dec 6: the Screener's own fields
+    # (spread, IV rank / percentile); the IV fields name the underlyings that carry a value, read from the Market
+    # Conditions IV read, so the catalog may read, never write.
+    body = response.json()
+    assert {key: value for key, value in body.items() if key != "contract_filters"} == {
+        **build_discovery_catalog(), "screens": builtin_screen_catalog(),
     }
-    assert store.statements == []
+    filters = body["contract_filters"]
+    assert set(filters) == set(screener_contract_filters())
+    for key in CONTRACT_FILTERS:
+        assert filters[key] == CONTRACT_FILTERS[key]
+    for key in ("iv_rank", "iv_percentile"):
+        availability = filters[key]["availability"]
+        assert availability["lookback_sessions"] == 252 and availability["source"] == "index-volatility-v1"
+        assert (availability["reason"] is None) == bool(availability["underlyings"])
+    assert all(sql.startswith(("SET", "SELECT")) for sql in store.statements)
 
 
 @pytest.mark.parametrize(("option_underlying_count", "reason"), [
