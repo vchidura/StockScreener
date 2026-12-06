@@ -160,3 +160,11 @@
 .screening-workspace .os-presets button[aria-pressed="true"] { border-color: var(--tm-accent); background: var(--tm-accent); color: #fff; font-weight: 600; }
 .os-group-count { display: inline-block; min-width: 16px; margin-left: 6px; padding: 0 4px; border-radius: 8px; background: var(--tm-accent); color: #fff; font-size: 10px; font-weight: 600; line-height: 16px; text-align: center; }
 .sw-field select { width: 100%; min-width: 0; }
+/* Dec 6 (user): like the Stocks Screener the results fit the window - matches, chips and notes on top, the table takes
+   the remaining height and scrolls inside, the "1-100 of N" pager stays visible below it. */
+@media (min-width: 761px) {
+  .options-screening-workspace .sw-results { display: flex; flex-direction: column; height: calc(100dvh - 190px); min-height: 420px; }
+  .options-screening-workspace .sw-results > .os-chain-panel { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+  .options-screening-workspace .os-chain-panel .screener-table-wrap.sw-table-scroll { flex: 1 1 auto; min-height: 160px; max-height: none; }
+}
+.options-screening-workspace .os-chain-panel > .sw-pager { border-top: 0; padding-inline: 0; }

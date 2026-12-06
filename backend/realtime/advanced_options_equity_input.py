@@ -138,6 +138,9 @@ class AdvancedOptionsLaneEquityContext:
     available: bool
     reason_codes: tuple[str, ...]
     members: tuple[AdvancedOptionsEquityContextMember, ...]
+    # r207 iso2 (O9): the (ticker, detail) pairs this window's lane left out because their context was incomplete
+    # (`set_aside_incomplete_tickers`); () on every context the loader builds.
+    set_aside: tuple[tuple[str, str], ...] = ()
 
 
 def initial_advanced_options_equity_context_requirements(
@@ -307,11 +310,15 @@ def load_advanced_options_equity_context_cursor(
     equity_receipt_id: UUID | None = None,
     live_rows_pin: Mapping | None = None,
     live_rows_out: dict | None = None,
+    incomplete_out: dict | None = None,
 ) -> tuple[AdvancedOptionsLaneEquityContext, ...]:
     """P0-4 (Nov 28, REALTIME_V3_NATIVE_REPLAY_PIN; see advanced_options_native_replay_pin): `live_rows_out` (RECORD /
     ON) receives the key of every live (E) row read, per (lane, requirement, ticker); `live_rows_pin` (ON, a replay of
     a frozen PLAN) reads a key's rows by those keys instead of the known-by read. Both None (OFF and every other
-    caller): unchanged."""
+    caller): unchanged.
+    r207 iso2 (O9): `incomplete_out` (the window's set-aside, iso2 gate RECORD / ON) receives, per
+    (lane, ticker) whose context is incomplete, what was read ("<source>:<interval>:<rows>/<required>[:last=<bar end>]");
+    None (OFF and every other caller): unchanged. The contexts returned are the same either way."""
     if not isinstance(equity_plan, AdvancedEquityControlPlanePlan):
         raise TypeError("Options Equity dependency plan is invalid")
     if (
@@ -407,6 +414,9 @@ def load_advanced_options_equity_context_cursor(
                     )
                     if incomplete:
                         reasons.append(f"{lane.value}_{ticker}_E_CONTEXT_INCOMPLETE")
+                        if incomplete_out is not None:  # r207 iso2: what was read (detail only)
+                            incomplete_out.setdefault((lane.value, ticker), []).append(
+                                _incomplete_detail(requirement, rows, len(sessions)))
                         continue
                     members.extend(
                         AdvancedOptionsEquityContextMember(
@@ -464,6 +474,9 @@ def load_advanced_options_equity_context_cursor(
                     reasons.append(
                         f"{lane.value}_{ticker}_E_CONTEXT_INCOMPLETE"
                     )
+                    if incomplete_out is not None:  # r207 iso2: what was read (detail only)
+                        incomplete_out.setdefault((lane.value, ticker), []).append(
+                            _incomplete_detail(requirement, rows, requirement.session_count))
                     continue
                 members.extend(
                     AdvancedOptionsEquityContextMember(
@@ -505,6 +518,191 @@ def load_advanced_options_equity_context_cursor(
             members=tuple(members),
         ))
     return tuple(contexts)
+
+
+# --- r207 iso2 (Dec 4, the r205 survey's O9) ---------------------------------------------------------------------------
+# One name's short Equity context (one missing 5m bar - E3 now completes the Equity window with that member set aside -
+# or one missing daily bar) made the whole lane `{lane}_{ticker}_E_CONTEXT_INCOMPLETE` and blocked OS1, OS2 and O3 for
+# every name. In the Options window (`advanced_options_native_loader._load_equity_context`), gated by
+# `options_iso2_mode` (r209 review fix: REALTIME_V3_REFERENCE_SET_ASIDE not OFF AND REALTIME_V2_TICKER_SET_ASIDE=ON; unset
+# / OFF = r208 exactly, nothing here runs; RECORD = one preview line, contexts unchanged): when every reason a
+# lane's context gives is one name's incomplete context, and those names are at most max(1, n // 5) of the n names (and
+# not every name), the names are set aside for this window: the lane's context is available without their members
+# (`set_aside` names them; the lane identity carries it only then), the lane skips them (no OS signal, no O3 invocation)
+# and the other names run. One OPTIONS_ITEM_SET_ASIDE line + ITEM_REJECTED fault per lane, name and window; RECOVERED
+# when a later window takes a name again. Above the limit, or with any other reason, the lane blocks exactly as today
+# (one SYSTEMIC_REFUSED line per lane and window). The next window reads every name again.
+E_CONTEXT_INCOMPLETE_SUFFIX = "_E_CONTEXT_INCOMPLETE"
+E_CONTEXT_SET_ASIDE = "E_CONTEXT_SET_ASIDE"
+_CONTEXT_REPORTED: set[tuple[str, str, str]] = set()        # (cutoff, lane, ticker or action) already reported
+_CONTEXT_LAST: dict[str, tuple[str, frozenset[str]]] = {}   # lane -> (cutoff, names set aside at that cutoff)
+
+
+class EquityContextIncomplete(ValueError):
+    """What one name's incomplete Equity context read (the detail of its set-aside line and fault)."""
+
+
+def _incomplete_detail(requirement, rows, required) -> str:
+    """`<source>:<interval>:<rows>/<required>:ends=<the bar ends read>` (UTC HH:MM for 5m, dates for 1d; detail only,
+    bounded; never raises)."""
+    try:
+        ends = [row["bar_end"] for row in rows][-8:]
+        shown = ",".join(
+            value.strftime("%H:%M") if requirement.interval != "1d" else value.date().isoformat()
+            for value in ends
+        )
+        return f"{requirement.source.value}:{requirement.interval}:{len(rows)}/{required}:ends={shown}"[:200]
+    except Exception:  # noqa: BLE001 - a detail never changes the context
+        return f"{getattr(getattr(requirement, 'source', None), 'value', '?')}:?"
+
+
+def equity_context_membership_sha256(members) -> str:
+    """The loader's `membership_sha256` of a lane's members (the same identity tuple)."""
+    return canonical_sha256(tuple(
+        (
+            row.ticker,
+            str(row.source_cohort_id),
+            str(row.bar_revision_id),
+            row.bar_end,
+            row.observed_at,
+            row.payload_sha256,
+        )
+        for row in members
+    ))
+
+
+def set_aside_incomplete_tickers(
+    contexts,
+    *,
+    underlyings: tuple[str, ...],
+    cutoff=None,
+    incomplete: Mapping | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[AdvancedOptionsLaneEquityContext, ...]:
+    """The window's per-name set-aside of incomplete Equity contexts (block comment above). OFF: the contexts as they
+    are. A clean context (no reason) is returned as it is (the same object), so a clean window is byte-identical."""
+    from dataclasses import replace
+
+    from .advanced_options_reference_set_aside import (
+        ITEM_SET_ASIDE_EVENT,
+        MEMBER_RECOVERED,
+        _emit,
+        _fault,
+        lane_item_set_aside,
+        options_iso2_mode,
+        systemic_limit,
+    )
+
+    # r209 review fix: gated by the iso2 gate (REALTIME_V3_REFERENCE_SET_ASIDE not OFF AND REALTIME_V2_TICKER_SET_ASIDE
+    # RECORD / ON). OFF: the contexts as they are (r208). RECORD: one WOULD_SET_ASIDE / WOULD_SYSTEMIC_REFUSE line per
+    # lane and window, the contexts unchanged (r208 outcomes). ON: the set-aside below.
+    mode = options_iso2_mode(environ)
+    if mode == "OFF":
+        return tuple(contexts)
+    names = tuple(underlyings)
+    limit = systemic_limit(len(names))
+    cutoff_text = None if cutoff is None else (cutoff.isoformat() if hasattr(cutoff, "isoformat") else str(cutoff))
+    details = dict(incomplete or {})
+    if len(_CONTEXT_REPORTED) > 1024:
+        _CONTEXT_REPORTED.clear()
+    result = []
+    for context in contexts:
+        lane = context.lane.value
+        per_ticker: dict[str, str] = {}
+        other = []
+        for code in context.reason_codes:
+            ticker = next((name for name in names if code == f"{lane}_{name}{E_CONTEXT_INCOMPLETE_SUFFIX}"), None)
+            if ticker is None:
+                other.append(code)
+            else:
+                per_ticker[ticker] = code
+        if other:
+            result.append(context)  # a lane-wide reason (or an unknown one): blocks exactly as today
+            continue
+        systemic = bool(per_ticker) and (len(per_ticker) > limit or len(per_ticker) >= len(names))
+        if mode == "RECORD":
+            if per_ticker:
+                action = "WOULD_SYSTEMIC_REFUSE" if systemic else "WOULD_SET_ASIDE"
+                key = (str(cutoff_text), lane, action)
+                if cutoff_text is None or key not in _CONTEXT_REPORTED:
+                    _CONTEXT_REPORTED.add(key)
+                    _emit(ITEM_SET_ASIDE_EVENT, {
+                        "event": "ITEM_SET_ASIDE", "contract": "options-item-set-aside-v1", "mode": "RECORD",
+                        "action": action, "lane": lane, "tickers": sorted(per_ticker),
+                        "details": {ticker: ";".join(details.get((lane, ticker), ())) or "E_CONTEXT_INCOMPLETE"
+                                    for ticker in sorted(per_ticker)},
+                        "underlyings": len(names), "systemic_limit": limit, "cutoff": cutoff_text,
+                        "reason_code": f"{lane}{E_CONTEXT_INCOMPLETE_SUFFIX}",
+                    })
+            result.append(context)  # RECORD: the lane blocks exactly as r208
+            continue
+        aside_now = frozenset() if systemic else frozenset(per_ticker)
+        if cutoff_text is not None:
+            last_cutoff, last_aside = _CONTEXT_LAST.get(lane, (None, frozenset()))
+            if last_cutoff is not None and last_cutoff != cutoff_text:
+                back = sorted(last_aside - frozenset(per_ticker))
+                if back:
+                    _emit(ITEM_SET_ASIDE_EVENT, {
+                        "event": "ITEM_SET_ASIDE", "contract": "options-item-set-aside-v1", "mode": "ON",
+                        "action": "RECOVERED", "lane": lane, "tickers": back, "cutoff": cutoff_text,
+                        "reason_code": f"{lane}{E_CONTEXT_INCOMPLETE_SUFFIX}",
+                    })
+                    for ticker in back:
+                        _fault(kind=MEMBER_RECOVERED, severity="RECOVERED", recoverable=True,
+                               action="CONTEXT_COMPLETE_AGAIN", service="options-window",
+                               key=f"item-set-aside|{lane}|{ticker}",
+                               message=f"{lane} {ticker} Equity context is complete again and included",
+                               context={"lane": lane, "ticker": ticker, "cutoff": cutoff_text})
+            if last_cutoff != cutoff_text or aside_now:
+                _CONTEXT_LAST[lane] = (cutoff_text, aside_now if last_cutoff != cutoff_text
+                                       else last_aside | aside_now)
+        if not per_ticker:
+            result.append(context)
+            continue
+        if systemic:
+            key = (str(cutoff_text), lane, "SYSTEMIC_REFUSED")
+            if cutoff_text is None or key not in _CONTEXT_REPORTED:
+                _CONTEXT_REPORTED.add(key)
+                _emit(ITEM_SET_ASIDE_EVENT, {
+                    "event": "ITEM_SET_ASIDE", "contract": "options-item-set-aside-v1", "mode": "ON",
+                    "action": "SYSTEMIC_REFUSED", "lane": lane, "tickers": sorted(per_ticker),
+                    "underlyings": len(names), "systemic_limit": limit, "cutoff": cutoff_text,
+                    "reason_code": f"{lane}{E_CONTEXT_INCOMPLETE_SUFFIX}",
+                })
+                if len(per_ticker) < len(names):  # every name short is a lane-wide condition (the first windows)
+                    _fault(kind="ITEM_SET_ASIDE_SYSTEMIC", severity="DEGRADED", recoverable=True,
+                           action="LANE_BLOCKED_AS_BEFORE", service="options-window",
+                           key=f"item-set-aside-systemic|{lane}",
+                           message=(f"{lane}: {len(per_ticker)} of {len(names)} names have an incomplete Equity "
+                                    f"context (limit {limit}): not one name's data; the lane blocks as before")[:300],
+                           context={"lane": lane, "tickers": sorted(per_ticker)[:32], "cutoff": cutoff_text})
+            result.append(context)
+            continue
+        tickers = sorted(per_ticker)
+        detail = {
+            ticker: ";".join(details.get((lane, ticker), ())) or "E_CONTEXT_INCOMPLETE"
+            for ticker in tickers
+        }
+        members = tuple(row for row in context.members if row.ticker not in per_ticker)
+        result.append(replace(
+            context,
+            available=True,
+            reason_codes=(),
+            members=members,
+            membership_sha256=equity_context_membership_sha256(members),
+            set_aside=tuple((ticker, detail[ticker]) for ticker in tickers),
+        ))
+        for ticker in tickers:
+            key = (str(cutoff_text), lane, ticker)
+            if cutoff_text is not None and key in _CONTEXT_REPORTED:
+                continue
+            _CONTEXT_REPORTED.add(key)
+            lane_item_set_aside(
+                lane, ticker,
+                EquityContextIncomplete(f"{lane} {ticker} Equity context incomplete: {detail[ticker]}"),
+                reason_code=f"{lane}{E_CONTEXT_INCOMPLETE_SUFFIX}", cutoff=cutoff, environ=environ,
+            )
+    return tuple(result)
 
 
 def validate_advanced_options_equity_dependencies_cursor(

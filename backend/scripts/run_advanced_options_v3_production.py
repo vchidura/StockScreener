@@ -378,8 +378,8 @@ def _docker_service_main(argv) -> int | None:
         use_journal_fast_read()
     if service_mode and kind is not AdvancedOptionsProcessKind.WINDOW:
         # r207 bind: REALTIME_V3_OPTIONS_SESSION_BINDING (OFF / RECORD / ON) on ingress, market-state and flow: an
-        # invalid value (or ON where it is refused) stops the role service here, before the session wait (never silently
-        # OFF); a set key logs one OPTIONS_SESSION_BINDING_SETTING line.
+        # invalid value stops the role service here, before the session wait (never silently OFF); a set key logs one
+        # OPTIONS_SESSION_BINDING_SETTING line.
         from realtime.options_session_binding import announce_options_session_binding
 
         announce_options_session_binding(kind.value)
@@ -526,8 +526,7 @@ def _docker_service_main(argv) -> int | None:
         if service_mode:
             log_os_activity_input_setting(os_activity_input)
         # --- end G106 RB5
-        # --- G106 RB5b (Nov 25): REALTIME_V3_O1_O3_ACTIVITY_SHADOW (OFF / RECORD; ON is refused: not built): an invalid
-        # value stops the window service here; RECORD logs one O1_O3_ACTIVITY_SHADOW_SETTING line (service mode).
+        # --- G106 RB5b / r209 W2: REALTIME_V3_O1_O3_ACTIVITY_SHADOW (OFF / RECORD / ON). ON needs W2 ON.
         from realtime.advanced_options_o1_o3_activity_shadow import (
             log_o1_o3_activity_shadow_setting,
             prepare_o1_o3_activity_shadow,
@@ -537,9 +536,8 @@ def _docker_service_main(argv) -> int | None:
         if service_mode:
             log_o1_o3_activity_shadow_setting(o1_o3_activity_shadow)
         # --- end G106 RB5b
-        # --- G106 W2 / W5 (Dec 2): REALTIME_V3_O1_O3_REST_ACTIVITY and REALTIME_V3_O3_DTE_REVIEW (OFF / RECORD; ON is
-        # refused): an invalid value, a broken policy file, or W2 RECORD without the shadow / RB5 stops the window
-        # service here; RECORD logs one O3_ACTIVITY_POLICY_SETTING line (service mode).
+        # --- G106 W2 / W5 (Dec 2): W2 accepts OFF / RECORD / ON in r209; W5 remains OFF / RECORD. Invalid values,
+        # a broken policy file, or W2 without matching shadow / RB5 / X5 dependencies stop the window service.
         from realtime.advanced_options_o3_activity_policy import (
             log_o3_activity_policy_setting,
             prepare_o3_activity_policy,
@@ -588,7 +586,7 @@ def _docker_service_main(argv) -> int | None:
         if service_mode:
             log_rest_cutoff_quotes_setting(rest_cutoff_quotes)
         # --- end G106 X5
-        # --- G106 W1 (Dec 2): REALTIME_V3_REST_CUTOFF_MARK (OFF / RECORD; ON is refused: not built). An invalid value,
+        # --- G106 W1 / r209: REALTIME_V3_REST_CUTOFF_MARK (OFF / RECORD / ON). An invalid value,
         # a broken policy file or X5 not at RECORD stops the window service here; RECORD logs one
         # REST_CUTOFF_MARK_SETTING line (service mode).
         from realtime.options_rest_cutoff_mark import log_rest_cutoff_mark_setting, prepare_rest_cutoff_mark

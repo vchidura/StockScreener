@@ -190,8 +190,8 @@ def _assemble_lanes(monkeypatch, value):
     o1_calls = []
     os1 = AdvancedOptionsLaneInputs((_v1(LONG_CALL, 1),))
 
-    def load_o1(cursor, plan, evidence, vertical_out=None):
-        o1_calls.append(vertical_out)
+    def load_o1(cursor, plan, evidence, vertical_out=None, rest_marks=None):
+        o1_calls.append((vertical_out, rest_marks))
         if vertical_out is not None:
             vertical_out["inputs"] = INPUTS
         return AdvancedOptionsLaneInputs(), ("o1",)
@@ -201,7 +201,8 @@ def _assemble_lanes(monkeypatch, value):
 
     captured = {}
 
-    def stop_after_os(cursor, plan, evidence):
+    def stop_after_os(cursor, plan, evidence, *, rest_marks=None):
+        assert rest_marks is None
         raise _Stop
 
     class _Stop(Exception):
@@ -229,12 +230,12 @@ def _assemble_lanes(monkeypatch, value):
 
 def test_assembler_off_calls_o1_as_today_and_attaches_nothing(monkeypatch):
     o1_calls, captured = _assemble_lanes(monkeypatch, None)
-    assert o1_calls == [None] and captured == {}
+    assert o1_calls == [(None, None)] and captured == {}
 
 
 def test_assembler_record_reuses_o1_inputs_and_attaches(monkeypatch):
     o1_calls, captured = _assemble_lanes(monkeypatch, "RECORD")
-    assert o1_calls == [{"inputs": INPUTS}]
+    assert o1_calls == [({"inputs": INPUTS}, None)]
     lane = captured[DetectorFamily.OS1].os_vertical
     assert lane.inputs_source == "O1_LANE" and lane.outcomes[0].vertical.short == SHORT_CALL
 

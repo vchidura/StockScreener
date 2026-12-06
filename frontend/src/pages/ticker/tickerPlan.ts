@@ -1,6 +1,9 @@
-import type { TradeSetup } from '../../services/api'
+import type { ConfluenceZone, TradeSetup } from '../../services/api'
 import type { StockContextRow } from '../../services/stockContext'
 import { MIN_EXECUTABLE_RR, MIN_STOP_ATR, MUTED, NEG, POS, WARN, money, sideOfBias } from './tickerShared'
+
+/** What happened to the plan published at the analysis close, read against the live price. */
+export type PublishedPlanStatus = 'INSIDE' | 'STOP_CROSSED' | 'TARGET_REACHED'
 
 export interface TradePlan {
   side: 'LONG' | 'SHORT'
@@ -15,57 +18,153 @@ export interface TradePlan {
   rewardPct: number
   rr: number
   stopAtr: number | null
+  /** CLOSE: anchored on the analysed bar's close. LIVE: re-anchored on the live price, which is newer than the analysis. */
+  anchor: 'CLOSE' | 'LIVE'
+  /** With a LIVE anchor: the plan as it stood at the analysis close, and where the live price is against it. */
+  published: { entry: number; stop: number; target: number; status: PublishedPlanStatus } | null
 }
 
-/** Nearest technical stop and first target around the last close, on the selected interval. */
-export function buildTradePlan(setup: TradeSetup): TradePlan | null {
+export interface PlanInputs {
+  /** The live price and its time (the latest quote). */
+  livePrice?: number | null
+  liveAsOf?: string | null
+  liveTradeDate?: string | null
+  /** When the shown analysis was published (its market time); without it the trading dates are compared. */
+  setupMarketTime?: string | null
+  /** Multi-timeframe support / resistance zones (1h, 1d, 1wk) served with the setups. */
+  zones?: ConfluenceZone[] | null
+}
+
+type Level = { level: string; price: number; source: string; barrier?: boolean }
+
+/** A structural stop further than this many ATR is not the plan's risk; one ATR is used instead (the backend's R86 rule
+    for entry zones uses the same three ATR). */
+export const MAX_STOP_ATR = 3
+/** Dec 5 (user: NVDA weekly aimed at $10.81, its five-year low): a level further than this many risks is not a first
+    target; the plan then uses 2R. */
+export const MAX_TARGET_R = 3
+/** A barrier closer than this many ATR is one the price is already at (its edge, in effect inside it); any further one,
+    however close, is the first barrier (Dec 5 audit: at 0.5 ATR, XLK weekly's short aimed through two strong supports
+    2-3% below the price). */
+export const MIN_TARGET_ATR = 0.1
+/** A stop further than this share of the price is too wide to act on (weekly and monthly bars of volatile stocks). */
+export const MAX_STOP_PCT = 25
+
+/** The live price is newer than the analysis: a later market time, or (without one) a later trading date. */
+export function liveIsNewer(setup: TradeSetup, inputs: PlanInputs): boolean {
+  const price = inputs.livePrice
+  if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) return false
+  const liveAt = inputs.liveAsOf ? Date.parse(inputs.liveAsOf) : NaN
+  const setupAt = inputs.setupMarketTime ? Date.parse(inputs.setupMarketTime) : NaN
+  if (Number.isFinite(liveAt) && Number.isFinite(setupAt)) return liveAt > setupAt
+  return Boolean(inputs.liveTradeDate && setup.date && inputs.liveTradeDate > setup.date)
+}
+
+/**
+ * Dec 5 (user: stops and targets were wrong against the live price). Replayed on the stored Dec 1-4 sessions, the plan
+ * picked the nearest level to the last close of the analysed bar: 83-87% of plans had a stop inside 1 ATR (so the page
+ * itself failed them), and at 27-40% of live windows the price had already crossed the stop or the target
+ * (daily, weekly and monthly analyses are published at the close, so all session they describe yesterday's close).
+ *
+ * The plan now: anchors on the live price when it is newer than the analysis (else the analysed close); takes as the stop
+ * the nearest served level beyond normal noise (MIN_STOP_ATR x ATR of the interval, at most MAX_STOP_ATR) on the adverse
+ * side, else one ATR;
+ * and as the target the first strong barrier on the favourable side (a confluence zone confirmed by two intervals or level
+ * families; the setup's own levels when no zones are served), at least MIN_TARGET_ATR and at most MAX_TARGET_R risks away,
+ * else 2R. Levels are the setup's
+ * own stops and targets plus the multi-timeframe confluence zones, each taken by its side of the anchor. The direction
+ * stays the published one; what happened to the published plan since its close is reported with the plan.
+ */
+export function buildTradePlan(setup: TradeSetup, inputs: PlanInputs = {}): TradePlan | null {
   const side = sideOfBias(setup.direction.bias)
   if (!side) return null
-
-  const entry = setup.last_close
-  if (!Number.isFinite(entry) || entry <= 0) return null
-
-  const below = [...(setup.stops ?? [])].filter(s => s.price < entry).sort((a, b) => b.price - a.price)
-  const above = [...(setup.targets ?? [])].filter(t => t.price > entry).sort((a, b) => a.price - b.price)
-  const atr = setup.technicals.atr
-
-  // Nov 12 (TP2): realtime setups publish directional brackets, so a Bearish setup's stops are already above the
-  // close and its targets below. Reading only the long-side lists left every short with the ATR fallback alone.
-  // Taking every served level by its side of the entry covers both the directional and the older contract.
-  const served = [...(setup.stops ?? []), ...(setup.targets ?? [])].filter(level => level.source !== 'ATR')
-  const shortStops = served.filter(level => level.price > entry)
-  const shortTargets = served.filter(level => level.price < entry)
-  if (Number.isFinite(atr) && atr > 0) {
-    shortStops.push({ level: 'ATR Stop (1R)', price: entry + atr, source: 'ATR' })
-    if (entry - 2 * atr > 0) {
-      shortTargets.push({ level: 'ATR Target (2R)', price: entry - 2 * atr, source: 'ATR' })
+  const close = setup.last_close
+  if (!Number.isFinite(close) || close <= 0) return null
+  const live = liveIsNewer(setup, inputs)
+  const anchor = live ? inputs.livePrice as number : close
+  const atr = Number.isFinite(setup.technicals.atr) && setup.technicals.atr > 0 ? setup.technicals.atr : null
+  const levels = levelPool(setup, inputs.zones ?? [], anchor, side)
+  const bracket = pickBracket(side, anchor, levels, atr)
+  if (!bracket) return null
+  let published: TradePlan['published'] = null
+  if (live) {
+    const atClose = pickBracket(side, close, levelPool(setup, inputs.zones ?? [], close, side), atr)
+    if (atClose) {
+      const now = anchor
+      const long = side === 'LONG'
+      const status: PublishedPlanStatus = (long ? now <= atClose.stop.price : now >= atClose.stop.price) ? 'STOP_CROSSED'
+        : (long ? now >= atClose.target.price : now <= atClose.target.price) ? 'TARGET_REACHED' : 'INSIDE'
+      published = { entry: close, stop: atClose.stop.price, target: atClose.target.price, status }
     }
   }
-  shortStops.sort((a, b) => a.price - b.price)
-  shortTargets.sort((a, b) => b.price - a.price)
-
-  const stopPick = side === 'LONG' ? below[0] : shortStops[0]
-  const targetPick = side === 'LONG' ? above[0] : shortTargets[0]
-  if (!stopPick || !targetPick) return null
-
-  const risk = Math.abs(entry - stopPick.price)
-  const reward = Math.abs(targetPick.price - entry)
-  if (!Number.isFinite(risk) || risk <= 0) return null
-
+  const { stop, target } = bracket
+  const risk = Math.abs(anchor - stop.price)
+  const reward = Math.abs(target.price - anchor)
   return {
     side,
-    entry,
-    stop: stopPick.price,
-    target: targetPick.price,
-    stopLabel: `${stopPick.level} (${stopPick.source})`,
-    targetLabel: `${targetPick.level} (${targetPick.source})`,
+    entry: anchor,
+    stop: stop.price,
+    target: target.price,
+    stopLabel: `${stop.level} (${stop.source})`,
+    targetLabel: `${target.level} (${target.source})`,
     risk,
     reward,
-    riskPct: (risk / entry) * 100,
-    rewardPct: (reward / entry) * 100,
+    riskPct: (risk / anchor) * 100,
+    rewardPct: (reward / anchor) * 100,
     rr: reward / risk,
-    stopAtr: Number.isFinite(atr) && atr > 0 ? risk / atr : null,
+    stopAtr: atr ? risk / atr : null,
+    anchor: live ? 'LIVE' : 'CLOSE',
+    published,
   }
+}
+
+/** The setup's served levels (not its ATR levels, which are recomputed from the anchor) and one edge of each confluence
+    zone: for a long, the bottom of a zone (below the anchor the stop goes under support; above, the target is the first
+    touch of resistance); for a short, the top. A zone holding the anchor is left out. */
+function levelPool(setup: TradeSetup, zones: ConfluenceZone[], anchor: number, side: 'LONG' | 'SHORT'): Level[] {
+  const served: Level[] = [...(setup.stops ?? []), ...(setup.targets ?? [])]
+    .filter(level => level.source !== 'ATR' && Number.isFinite(level.price) && level.price > 0)
+    .map(level => ({ level: level.level, price: level.price, source: level.source }))
+  const zoneLevels: Level[] = zones
+    .filter(zone => Number.isFinite(zone.low) && Number.isFinite(zone.high) && zone.low > 0 && !(zone.low <= anchor && anchor <= zone.high))
+    .map(zone => ({
+      level: `${zone.high < anchor ? 'Support' : 'Resistance'} ${zone.high > zone.low ? `zone ${money(zone.low)}–${money(zone.high)}` : `level ${money(zone.low)}`}${zone.strength === 'STRONG_CONFLUENCE' ? ' (strong)' : ''}`,
+      price: side === 'LONG' ? zone.low : zone.high,
+      source: `Confluence ${zone.intervals.join('+')}`,
+      // Dec 5 (user: a fall stops at a strong support at some point): a zone confirmed by two or more intervals or level
+      // families is a barrier the target cannot be beyond.
+      barrier: zone.strength === 'STRONG_CONFLUENCE' || zone.strength === 'CONFLUENCE',
+    }))
+  return [...served, ...zoneLevels]
+}
+
+function pickBracket(side: 'LONG' | 'SHORT', anchor: number, levels: Level[], atr: number | null) {
+  const long = side === 'LONG'
+  const noise = atr ? MIN_STOP_ATR * atr : 0
+  const adverse = levels
+    .filter(level => (long ? level.price < anchor : level.price > anchor) && Math.abs(anchor - level.price) >= noise
+      && (!atr || Math.abs(anchor - level.price) <= MAX_STOP_ATR * atr))
+    .sort((a, b) => Math.abs(anchor - a.price) - Math.abs(anchor - b.price))
+  const stop: Level | null = adverse[0]
+    ?? (atr && (long ? anchor - atr > 0 : true) ? { level: `ATR stop (${MIN_STOP_ATR} ATR)`, price: long ? anchor - atr : anchor + atr, source: 'ATR' } : null)
+  if (!stop) return null
+  const risk = Math.abs(anchor - stop.price)
+  if (!(risk > 0)) return null
+  // Dec 5 (user): the target is the first strong barrier in the trade's way - the nearest confirmed support below a short,
+  // resistance above a long - however close it is to the stop's distance (a barrier inside 1R makes the plan fail its
+  // reward check, which is the honest read). Without served zones the setup's own levels stand in. Nothing within
+  // MAX_TARGET_R risks: the path is open and the first target is 2R.
+  const barriers = levels.some(level => level.barrier !== undefined) ? levels.filter(level => level.barrier) : levels
+  const favourable = barriers
+    .filter(level => (long ? level.price > anchor : level.price < anchor)
+      && (!atr || Math.abs(level.price - anchor) >= MIN_TARGET_ATR * atr)
+      && Math.abs(level.price - anchor) <= MAX_TARGET_R * risk)
+    .sort((a, b) => Math.abs(anchor - a.price) - Math.abs(anchor - b.price))
+  const fallback = long ? anchor + 2 * risk : anchor - 2 * risk
+  // An open path (no barrier within MAX_TARGET_R risks, so none before 2R either): the first target is 2R.
+  const target: Level | null = favourable[0] ?? (fallback > 0 ? { level: 'ATR target (2R)', price: fallback, source: 'ATR' } : null)
+  if (!target) return null
+  return { stop, target }
 }
 
 interface PlanCheck {
@@ -115,6 +214,14 @@ export function evaluatePlan(
       reason: `reward is only ${plan.rr.toFixed(2)}R, closer than the stop`,
     },
     {
+      // Dec 5: on weekly and monthly bars of volatile stocks one ATR can be half the price; such a plan is not one to act on.
+      label: 'Plan width',
+      pass: plan.riskPct <= MAX_STOP_PCT,
+      blocking: true,
+      detail: `Stop ${plan.riskPct.toFixed(1)}% from entry`,
+      reason: `the stop is ${plan.riskPct.toFixed(0)}% from entry, too wide to act on (over ${MAX_STOP_PCT}%); a shorter interval gives a usable plan`,
+    },
+    {
       label: 'Stop clears noise',
       pass: plan.stopAtr === null ? null : plan.stopAtr >= MIN_STOP_ATR,
       blocking: true,
@@ -146,12 +253,26 @@ export function evaluatePlan(
         ? `confluence is only grade ${setup.confluence.grade}: ${setup.confluence.supporting} points for, ${setup.confluence.opposing} against`
         : `confluence is only grade ${setup.confluence.grade} on ${setup.confluence.count} signals`,
     },
-    {
-      label: 'Entry still valid',
-      pass: drift === null ? null : drift <= plan.risk * 0.5,
-      detail: drift === null ? 'No live quote' : 'Price is still near the entry',
-      reason: `price has run ${money(drift ?? 0)} past the entry`,
-    },
+    plan.anchor === 'LIVE' && plan.published
+      // Dec 5: a live-anchored plan starts at the live price, so it cannot have run past its entry; what can have happened
+      // is that the price crossed the published plan's stop (its premise failed) or reached its target (the move is done).
+      ? {
+          label: 'Published plan intact',
+          pass: plan.published.status === 'INSIDE',
+          blocking: plan.published.status === 'STOP_CROSSED',
+          detail: plan.published.status === 'INSIDE' ? `Price is between the published stop ${money(plan.published.stop)} and target ${money(plan.published.target)}`
+            : plan.published.status === 'STOP_CROSSED' ? `Price crossed the published stop ${money(plan.published.stop)}`
+              : `Price reached the published target ${money(plan.published.target)}`,
+          reason: plan.published.status === 'STOP_CROSSED'
+            ? `price crossed the published stop ${money(plan.published.stop)} since the analysis close, so its ${plan.side === 'LONG' ? 'long' : 'short'} premise failed`
+            : `price already reached the published target ${money(plan.published.target)} since the analysis close`,
+        }
+      : {
+          label: 'Entry still valid',
+          pass: drift === null ? null : drift <= plan.risk * 0.5,
+          detail: drift === null ? 'No live quote' : 'Price is still near the entry',
+          reason: `price has run ${money(drift ?? 0)} past the entry`,
+        },
   ]
 
   const cautions: PlanCaution[] = []
@@ -174,14 +295,17 @@ export function evaluatePlan(
   const failures = scored.filter(check => check.pass === false)
   const blocked = failures.some(check => check.blocking)
 
-  const label = blocked ? 'Not tradeable'
-    : !contextReady ? 'Context unavailable'
-    : failures.length === 0 && cautions.length === 0 ? 'Take'
-    : failures.length + cautions.length <= 1 ? 'Take with care'
-    : 'Wait'
+  // Dec 5 (user): one word for what the checks found, not an instruction ("Take", "Wait" read as trade advice; the page
+  // is a research observation, so not "Signaled" either). A failed key check also reads "Mixed" (user, Dec 5), told
+  // apart by its red tone; the summary line names the failed check and the tooltip lists every check.
+  const label = blocked ? 'Mixed'
+    : !contextReady ? 'Unconfirmed'
+    : failures.length === 0 && cautions.length === 0 ? 'Clear'
+    : failures.length + cautions.length <= 1 ? 'Caution'
+    : 'Mixed'
   const tone = blocked ? NEG
-    : label === 'Take' ? POS
-    : label === 'Take with care' ? WARN
+    : label === 'Clear' ? POS
+    : label === 'Caution' ? WARN
     : MUTED
 
   const listed = (blocked ? failures.filter(c => c.blocking) : failures).map(c => c.reason)

@@ -23,9 +23,12 @@ from . import screening_references
 from .ticker_references import BarLineageChanged
 from equity.calendar import latest_expected_market_time, staleness_state
 from research.screening import (
-    DEFERRED, GAP_VERSION, HOURLY_CATALOG, PATTERNS, VERSION, GapPredicate, digest,
+    CONTEXT_FIELDS, CONTEXT_VERSION, DEFERRED, GAP_VERSION, HOURLY_CATALOG, PATTERNS, VERSION, GapPredicate, digest,
     evaluate_gaps, query_generation, supported_hourly_contract,
 )
+
+# Dec 6: the deferred capabilities the screening context now serves (`screening_context`).
+SERVED_CONTEXT_DEFERRED = {"sector", "market_cap", "rsi", "adx", "atr", "active_setups"}
 
 
 _TICKER_PATTERN = re.compile(r"^[A-Z][A-Z0-9.-]{0,31}$")
@@ -672,6 +675,26 @@ class RealtimeOptionFlowRepository(_RealtimeCompatibilityRepository):
             return same_day_cursor(cursor, underlyer=underlyer, session_date=session_date, price=price,
                                    available_by=cutoff)
 
+    def index_expected_moves(self, *, available_by: datetime, underlyer: str, bars) -> dict[str, object]:
+        """Dec 5 (user, Market Conditions): the chain rows the SPY / QQQ expected-move bands need
+        (`index_expected_moves`, two bounded reads)."""
+        from .index_expected_moves import expected_moves_cursor
+
+        cutoff = _utc(available_by, "available_by")
+        with self._cursor() as cursor:
+            self._begin(cursor)
+            return expected_moves_cursor(cursor, underlyer=underlyer, bars=bars, available_by=cutoff)
+
+    def index_iv_history(self, *, available_by: datetime, underlyer: str) -> list[dict]:
+        """Dec 5 (user, Market Conditions): the 30-day IV of each stored close chain of SPY / QQQ / IWM
+        (`index_volatility.chain_history_cursor`; each session computed once per process)."""
+        from .index_volatility import chain_history_cursor
+
+        cutoff = _utc(available_by, "available_by")
+        with self._cursor() as cursor:
+            self._begin(cursor)
+            return chain_history_cursor(cursor, underlyer=underlyer, available_by=cutoff)
+
     def exposure_names(self, *, available_by: datetime) -> dict[str, object]:
         """Nov 26: the names whose exposure read has a capture (`options_exposure_read.exposure_names_cursor`)."""
         from .options_exposure_read import exposure_names_cursor
@@ -937,6 +960,18 @@ def _option_breadth(cursor, publication, *, cutoff):
         return None
 
 
+def _data_session(generation) -> str:
+    """The session the publication's rows hold (their newest row session; the publication's own when no row names
+    one). During a session the publication is dated today but carries the last completed session's bars."""
+    sessions = [str(row["session"]) for row in generation.get("rows", ()) if row.get("session")]
+    return max(sessions) if sessions else str(generation["session"])
+
+
+def _value(row, name, index):
+    """A column of a cursor row read either as a mapping or as a tuple."""
+    return row[name] if isinstance(row, Mapping) else row[index]
+
+
 def _previous_open_interest(cursor, *, session_date: date, underlyings) -> dict[str, int] | None:
     """The previous session's open interest per contract from the close snapshots (`rt.option_breadth_daily`: the
     newest session before `session_date`), for the Screener's open interest change. An empty map when no earlier
@@ -1010,7 +1045,10 @@ class RealtimeOptionScreenerRepository(_RealtimeCompatibilityRepository):
         *,
         available_by: datetime,
         cohort_id: UUID | None = None,
+        underlying_context: Mapping[str, Mapping] | None = None,
     ) -> dict[str, object]:
+        """`underlying_context` (Dec 6): underlying -> the IV rank and percentile its contracts carry (Advanced
+        releases only); None serves the rows as before."""
         cutoff = _utc(available_by, "available_by")
         if cohort_id is None:
             raise ValueError("Options Screener requires an explicit realtime cohort")
@@ -1102,6 +1140,9 @@ class RealtimeOptionScreenerRepository(_RealtimeCompatibilityRepository):
                             }),
                             # A failed read still serves the keys, null on every row.
                             **({"open_interest_previous": previous or {}} if oi_change else {}),
+                            **({"underlying_context": underlying_context}
+                               if underlying_context is not None and active["provider_tier"] == "MASSIVE_ADVANCED"
+                               else {}),
                         )
                         if active["provider_tier"] != "MASSIVE_ADVANCED":
                             return result
@@ -2061,7 +2102,10 @@ class RealtimeScreeningRepository(_RealtimeCompatibilityRepository):
         if publications and (latest.get("field_contract") != REALTIME_FIELDS or latest.get("screening_basis") != SCREENING_BASIS):
             raise ValueError("Stored screening catalog contract is incompatible")
         return dict(
-            version=VERSION, fields=REALTIME_FIELDS, patterns=PATTERNS, deferred=DEFERRED,
+            version=VERSION, fields={**REALTIME_FIELDS, **CONTEXT_FIELDS},
+            context=dict(version=CONTEXT_VERSION, fields=list(CONTEXT_FIELDS), comparison="NOT_ENABLED"),
+            patterns=PATTERNS,
+            deferred={key: value for key, value in DEFERRED.items() if key not in SERVED_CONTEXT_DEFERRED},
             gaps=REALTIME_GAP_CATALOG if latest.get("gap_contract") == REALTIME_GAP_CATALOG else None,
             hourly=HOURLY_CATALOG if supported_hourly_contract(latest.get("hourly_contract")) else None,
             publications=[dict(generation=p["manifest"]["generation"], session=str(p["session_date"]),
@@ -2121,7 +2165,109 @@ class RealtimeScreeningRepository(_RealtimeCompatibilityRepository):
             self._verify_bars(cursor, record, payload)
         return payload
 
-    def query(self, request, *, available_by, cohort_id=None, read_mode="current"):
+    def _previous(self, cursor, cohort, cutoff, generation):
+        """The previous expected session's publication. Dec 6: each session runs under its own cohort, so a session
+        missing from this cohort is looked up in the newest other cohort of the same provider tier that published it;
+        `comparison_status` and the per-row lineage checks still decide whether the two compare."""
+        session = generation.get("previous_expected_session")
+        if not session:
+            return None
+        try:
+            return self._load(cursor, cohort, cutoff, session=session, verify_bars=False)
+        except ScreeningPublicationUnavailable:
+            pass
+        cursor.execute(
+            "SELECT cohort_id FROM rt.screening_generations WHERE session_date=%s AND status='COMPLETE' "
+            "AND provider_tier=%s AND cohort_id<>%s AND generated_at<=%s AND manifest->>'version'=%s "
+            "ORDER BY generated_at DESC, generation_id LIMIT 1",
+            (session, generation.get("provider_tier"), cohort, cutoff, VERSION),
+        )
+        found = _row(cursor.fetchone())
+        if found is None:
+            return None
+        try:
+            return self._load(cursor, str(found["cohort_id"]), cutoff, session=session, verify_bars=False)
+        except ScreeningPublicationUnavailable:
+            return None
+
+    @staticmethod
+    def _with_reobserved_actions(cursor, generation, previous):
+        """Dec 6: corporate actions are re-imported every day under new action ids, so the action-id identity in each
+        member's lineage changes daily although nothing changed, and the new comparison read every dividend payer as
+        changed history. A member whose actions gained no new content (type, dates, amounts, split ratio, ticker)
+        between the two publications' source cutoffs is compared with the current identity; any new content still
+        reads as changed history. One bounded read; on failure the stored identities are compared as before."""
+        lineage, prior = generation.get("lineage") or {}, previous.get("lineage") or {}
+        ids = sorted(set(lineage) & set(prior))[:1000]
+        if not ids:
+            return previous
+        saved = False
+        try:
+            cursor.execute("SAVEPOINT screening_reobserved_actions")
+            saved = True
+            cursor.execute(
+                "SELECT DISTINCT current.security_id FROM ref.corporate_action_revisions AS current "
+                "WHERE current.security_id = ANY(%s::uuid[]) AND current.observed_at>%s AND current.observed_at<=%s "
+                "AND NOT EXISTS (SELECT 1 FROM ref.corporate_action_revisions AS known "
+                "WHERE known.security_id=current.security_id AND known.observed_at<=%s "
+                "AND (known.action_type, known.effective_date, known.ex_date, known.record_date, known.pay_date, "
+                "known.cash_amount, known.split_from, known.split_to, known.new_ticker) IS NOT DISTINCT FROM "
+                "(current.action_type, current.effective_date, current.ex_date, current.record_date, current.pay_date, "
+                "current.cash_amount, current.split_from, current.split_to, current.new_ticker))",
+                (ids, previous["source_cutoff"], generation["source_cutoff"], previous["source_cutoff"]),
+            )
+            changed = {str(_row(item)["security_id"]) for item in cursor.fetchall()}
+            cursor.execute("RELEASE SAVEPOINT screening_reobserved_actions")
+        except Exception:  # noqa: BLE001 - the stored identities still decide
+            if saved:
+                try:
+                    cursor.execute("ROLLBACK TO SAVEPOINT screening_reobserved_actions")
+                except Exception:  # noqa: BLE001
+                    _log_optional_read_failure("Screening action re-observation savepoint rollback failed")
+            _log_optional_read_failure("Screening action re-observation read failed; comparing stored identities")
+            return previous
+        adjusted = dict(prior)
+        for security_id in ids:
+            current, before = lineage[security_id], prior[security_id]
+            if (security_id not in changed and isinstance(current, Mapping) and isinstance(before, Mapping)
+                    and "actions" in current and current.get("actions") != before.get("actions")):
+                adjusted[security_id] = {**before, "actions": current["actions"]}
+        return {**previous, "lineage": adjusted}
+
+    @staticmethod
+    def _security_reference(cursor, security_ids, cutoff):
+        """Dec 6: sector and market cap of each member, the newest `ref.security_revisions` row observed by the cutoff
+        (one bounded read; at most the publication's members). None when it cannot be read."""
+        ids = sorted({str(item) for item in security_ids})[:1000]
+        saved = False
+        try:
+            cursor.execute("SAVEPOINT screening_security_reference")
+            saved = True
+            cursor.execute(
+                "SELECT DISTINCT ON (security_id) security_id, sector, market_cap FROM ref.security_revisions "
+                "WHERE security_id = ANY(%s::uuid[]) AND observed_at<=%s AND effective_from<=%s "
+                "ORDER BY security_id, effective_from DESC, observed_at DESC",
+                (ids, cutoff, cutoff),
+            )
+            rows = {str(row["security_id"]): dict(row) for row in map(_row, cursor.fetchall())}
+            cursor.execute("RELEASE SAVEPOINT screening_security_reference")
+            return rows
+        except Exception:  # noqa: BLE001 - the context is additive; the screen still answers without it
+            if saved:
+                try:
+                    cursor.execute("ROLLBACK TO SAVEPOINT screening_security_reference")
+                except Exception:  # noqa: BLE001
+                    _log_optional_read_failure("Screening security reference savepoint rollback failed")
+            _log_optional_read_failure("Screening security reference unavailable; serving without sector / market cap")
+            return None
+
+    def query(self, request, *, available_by, cohort_id=None, read_mode="current", context_sources=None):
+        """`context_sources` (Dec 6): the Stocks Research board and earnings calendars for the context fields
+        (`screening_context.join_context`); None serves those fields as unavailable. Dec 6 (user): while a session
+        runs, price / change / volume are the running session's from its final 1-minute bars (`screening_live`)."""
+        from .screening_context import join_context
+        from .screening_live import overlay_live
+
         if read_mode not in {"current", "retained"}:
             raise ScreeningQueryRejected("Unsupported screening read mode")
         cutoff = _utc(available_by, "available_by")
@@ -2135,12 +2281,19 @@ class RealtimeScreeningRepository(_RealtimeCompatibilityRepository):
                 generation=request.generation,
                 verify_bars=read_mode == "current",
             )
-            try:
-                previous = self._load(
-                    cursor, cohort, cutoff, session=generation["previous_expected_session"], verify_bars=False,
-                )
-            except ScreeningPublicationUnavailable:
-                previous = None
+            previous = self._previous(cursor, cohort, cutoff, generation)
+            if previous is not None:
+                previous = self._with_reobserved_actions(cursor, generation, previous)
+            reference = self._security_reference(cursor, (row["security_id"] for row in generation["rows"]), cutoff)
+            data_session = _data_session(generation)
+            running, bars = self._live_bars(cursor, generation, cutoff, data_session)
+        # Dec 6: during a session the publication is dated today while its rows hold the last completed session's bars;
+        # the context (research board, earnings window) and the live base are that data session's.
+        rows, context = join_context(generation["rows"], session=date.fromisoformat(data_session),
+                                     sources=context_sources, reference=reference,
+                                     calendar_session=date.fromisoformat(running) if running else None)
+        rows, live = overlay_live(rows, publication_session=data_session, running=running, bars=bars)
+        generation = {**generation, "rows": rows, "context": context, "live": live}
         try:
             result = query_generation(generation, request, previous)
         except ValueError as error:
@@ -2164,6 +2317,48 @@ class RealtimeScreeningRepository(_RealtimeCompatibilityRepository):
         result["hourly_expected_market_time"] = expected_hourly.isoformat()
         result["hourly_provider_delay_minutes"] = delay
         return result
+
+    def _live_bars(self, cursor, generation, cutoff, data_session):
+        """Dec 6 (user): (running session, security_id -> its day-so-far bar from the final 1-minute bars) for the
+        publication's members, by the live quote's own statement (`ticker_repository.LIVE_1M_SQL`, one read for every
+        member, ~40 ms for 147 on the Dec 4 copy). (None, None) outside a running session or for a publication not on
+        the Advanced tier (its 1-minute bars are delayed); bars None when the read fails (served without the overlay
+        and said so). A savepoint keeps a failed read from aborting the transaction."""
+        import exchange_calendars
+        from .ticker_repository import LIVE_1M_SQL, _running_session, _session_bounds
+
+        running = _running_session(exchange_calendars.get_calendar("XNYS"), cutoff)
+        if running is None or generation.get("provider_tier") != "MASSIVE_ADVANCED" or data_session >= running:
+            return running, None
+        securities = [str(row["security_id"]) for row in generation["rows"]]
+        saved = False
+        try:
+            cursor.execute("SAVEPOINT screening_live")
+            saved = True
+            cursor.execute(
+                "SELECT DISTINCT ON (security_id) security_id::text AS security_id, instrument_id FROM rt.instruments "
+                "WHERE asset_class='EQUITY' AND security_id=ANY(%s::uuid[]) ORDER BY security_id, instrument_id",
+                (securities,),
+            )
+            instruments = [(_value(found, "security_id", 0), int(_value(found, "instrument_id", 1))) for found in cursor.fetchall()]
+            session_open, _ = _session_bounds(running)
+            cursor.execute(LIVE_1M_SQL, ([instrument for _, instrument in instruments], running, session_open, cutoff, cutoff))
+            bars = {}
+            for found in cursor.fetchall():
+                position = int(_value(found, "position", 0))
+                bars[instruments[position - 1][0]] = {
+                    "close_price": _value(found, "close_price", 5), "volume": _value(found, "volume", 6),
+                    "bar_end": _value(found, "bar_end", 8), "minute_bars": _value(found, "minute_bars", 1)}
+            cursor.execute("RELEASE SAVEPOINT screening_live")
+            return running, bars
+        except Exception:  # noqa: BLE001
+            if saved:
+                try:
+                    cursor.execute("ROLLBACK TO SAVEPOINT screening_live")
+                except Exception:  # noqa: BLE001
+                    _log_optional_read_failure("Screening live savepoint rollback failed")
+            _log_optional_read_failure("Screening live 1-minute bars unavailable; serving the publication's values")
+            return running, None
 
     def status(self, *, available_by, cohort_id=None, read_mode="retained"):
         if read_mode not in {"current", "retained"}:

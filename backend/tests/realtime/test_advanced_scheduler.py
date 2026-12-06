@@ -139,6 +139,42 @@ def test_complete_durable_window_is_never_retried():
     assert recovery.complete
 
 
+def test_session_close_recovery_has_a_separate_durable_window_namespace():
+    cursor = MagicMock()
+    cursor.fetchall.return_value = []
+    recovery = discover_advanced_window_recovery_cursor(
+        cursor,
+        cohort_id=COHORT,
+        cutoff=CUTOFF,
+        checked_at=NOW,
+        window_kind="session_close",
+    )
+    parameters = cursor.execute.call_args.args[1]
+    assert recovery.next_attempt == 0
+    assert parameters[-2:] == (
+        "advanced-session-close-20261016T140000Z",
+        "advanced-session-close-20261016T140000Z-retry%",
+    )
+
+    retry = ensure_advanced_window_retry_cursor(
+        cursor,
+        SCHEDULER,
+        cohort_id=COHORT,
+        cutoff=CUTOFF,
+        attempt=0,
+        retry_not_before=NOW,
+        input_receipt=None,
+        portal_receipt=None,
+        window_kind="session_close",
+    )
+    assert retry.window_key == (
+        "advanced-session-close-20261016T140000Z-retry0"
+    )
+    assert retry.report_relative_path.startswith(
+        "advanced-session-close-window-"
+    )
+
+
 def test_retry_identity_derives_report_path_and_receipt_reuse():
     cursor = MagicMock()
     input_receipt = CycleReceiptSpec(

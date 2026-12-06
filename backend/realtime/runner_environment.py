@@ -164,6 +164,11 @@ class RunnerEnvironment:
     # Whether PORTAL_PUBLISH rebuilds the Dashboard in this window (G85). The session close always does. A window
     # that skips it leaves the previous Dashboard in place: a release carries forward entries it does not republish.
     dashboard_due: bool = True
+    # None preserves the legacy cutoff-derived close. False is the ON-mode 4:00 PM
+    # ordinary window; True is the separate RECORD/ON session-close run.
+    session_close_work: bool | None = None
+    # RECORD performs the full projection without writing projection products.
+    record_only: bool = False
 
     def known_by(self, window) -> datetime:
         value = (

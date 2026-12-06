@@ -60,6 +60,16 @@ from .equity_interval_derivation_worker import (
     load_current_five_minute_facts_cursor,
     load_derivation_security_cursor,
 )
+# r209 iso2 E12: ON retries one claimed member (INTERNAL:<type>); unset / OFF preserve r208 and RECORD previews.
+from .equity_ticker_set_aside import (
+    INTERNAL_PREFIX,
+    ITEM_ERRORS as TICKER_ITEM_ERRORS,
+    preparation_attempt_exhausted,
+    preparation_recovered,
+    preparation_set_aside,
+    report_preparation_result,
+    ticker_set_aside_mode,
+)
 from .equity_history import (
     EquityHistoryIdentityError,
     adjusted_period_listed,
@@ -470,6 +480,7 @@ class EquityPreparationClaim:
     lease_until: datetime
     source_cohort_id: UUID
     instrument_id: int | None
+    source_lineage: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -613,6 +624,11 @@ def _claim_from_row(row) -> EquityPreparationClaim:
         instrument_id=(
             None if row[16] is None else int(row[16])
         ),
+        source_lineage=(
+            {}
+            if len(row) <= 17
+            else _json_object(row[17], "stored preparation source lineage")
+        ),
     )
 
 
@@ -641,7 +657,8 @@ def claim_equity_preparation_work_cursor(
         "work.security_id::text,work.member_kind,work.ticker,"
         "work.stage,work.stage_order,work.target,work.watermark,"
         "work.coverage,work.attempts,work.failure_streak,"
-        "revision.source_cohort_id::text,work.instrument_id "
+        "revision.source_cohort_id::text,work.instrument_id,"
+        "work.source_lineage "
         "FROM rt.realtime_equity_preparation_work AS work "
         "JOIN rt.realtime_desired_current AS current "
         "ON current.revision_id=work.revision_id "
@@ -704,6 +721,7 @@ def claim_equity_preparation_work_cursor(
             lease_until,
             str(row[12]),
             row[13],
+            row[14],
         )
     )
 
@@ -1228,14 +1246,34 @@ def retry_equity_preparation_work_cursor(
     provider_reservations: tuple[
         ProviderRequestReservation, ...
     ] = (),
+    internal_error_count: int | None = None,
 ) -> tuple[datetime | None, str | None]:
     checked = _utc(checked_at, "preparation retry checked_at")
     _verify_running_claim_cursor(cursor, claim)
     normalized = reason.strip()
     if not normalized:
         raise ValueError("preparation retry reason cannot be blank")
-    if provider_requests < 0 or response_bytes < 0:
+    if (
+        provider_requests < 0
+        or response_bytes < 0
+        or (
+            internal_error_count is not None
+            and (
+                type(internal_error_count) is not int
+                or internal_error_count < 1
+            )
+        )
+    ):
         raise ValueError("preparation retry counters cannot be negative")
+    failure_lineage = {
+        "failure": normalized,
+        "failed_at": checked.isoformat(),
+        **(
+            {"internal_error_consecutive": internal_error_count}
+            if internal_error_count is not None
+            else {}
+        ),
+    }
     reconcile_equity_preparation_provider_requests_cursor(
         cursor,
         provider_reservations,
@@ -1267,11 +1305,7 @@ def retry_equity_preparation_work_cursor(
             (
                 checked,
                 budget_reason,
-                Json({
-                    "failure": normalized,
-                    "failed_at": checked.isoformat(),
-                    "budget_exhausted": True,
-                }),
+                Json({**failure_lineage, "budget_exhausted": True}),
                 provider_requests,
                 response_bytes,
                 checked,
@@ -1314,10 +1348,7 @@ def retry_equity_preparation_work_cursor(
         "AND status='RUNNING' AND lease_owner=%s AND lease_epoch=%s",
         (
             next_retry,
-            Json({
-                "failure": normalized,
-                "failed_at": checked.isoformat(),
-            }),
+            Json(failure_lineage),
             provider_requests,
             response_bytes,
             str(claim.revision_id),
@@ -1330,6 +1361,79 @@ def retry_equity_preparation_work_cursor(
     if cursor.rowcount != 1:
         raise RuntimeError("Advanced Equity preparation retry lost its lease")
     return next_retry, None
+
+
+def fail_equity_preparation_work_cursor(
+    cursor,
+    claim: EquityPreparationClaim,
+    *,
+    checked_at: datetime,
+    reason: str,
+    provider_requests: int = 0,
+    response_bytes: int = 0,
+    provider_reservations: tuple[ProviderRequestReservation, ...] = (),
+    internal_error_count: int | None = None,
+) -> str:
+    """Terminally fail a fenced preparation claim after its internal-error attempt cap."""
+    checked = _utc(checked_at, "preparation failure checked_at")
+    _verify_running_claim_cursor(cursor, claim)
+    normalized = reason.strip()[:160]
+    if not normalized:
+        raise ValueError("preparation failure reason cannot be blank")
+    if (
+        type(internal_error_count) is not int
+        or internal_error_count < 1
+    ):
+        raise ValueError("internal error count must be a positive whole number")
+    reconcile_equity_preparation_provider_requests_cursor(
+        cursor,
+        provider_reservations,
+        provider_requests=provider_requests,
+        response_bytes=response_bytes,
+        checked_at=checked,
+        success=False,
+        failure_code=normalized,
+    )
+    cursor.execute(
+        "UPDATE rt.realtime_equity_preparation_work SET "
+        "status='FAILED',next_retry_at=%s,lease_owner=NULL,lease_until=NULL,"
+        "terminal_reason=%s,blocked_reason=NULL,source_lineage=%s,"
+        "failure_streak=failure_streak+1,"
+        "provider_request_count=provider_request_count+%s,response_bytes=response_bytes+%s,"
+        "completed_at=%s,updated_at=clock_timestamp() "
+        "WHERE revision_id=%s AND intent_id=%s AND stage=%s "
+        "AND status='RUNNING' AND lease_owner=%s AND lease_epoch=%s",
+        (
+            checked,
+            normalized,
+            Json({
+                "failure": normalized,
+                "failed_at": checked.isoformat(),
+                "attempt_cap": True,
+                "internal_error_consecutive": internal_error_count,
+            }),
+            provider_requests,
+            response_bytes,
+            checked,
+            str(claim.revision_id),
+            str(claim.intent_id),
+            claim.stage.value,
+            str(claim.lease_owner),
+            claim.lease_epoch,
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise RuntimeError("Advanced Equity preparation failure lost its lease")
+    set_desired_member_preparation_cursor(
+        cursor,
+        claim.revision_id,
+        ticker=claim.ticker,
+        kind=claim.member_kind,
+        status=MemberPreparationStatus.FAILED,
+        reasons=(normalized,),
+        checked_at=checked,
+    )
+    return "ACTIVATION_PENDING"
 
 
 def block_equity_preparation_work_cursor(
@@ -2612,6 +2716,12 @@ class AdvancedEquityPreparationResident:
                 reason=budget_reason,
                 reconciliation_state=reconciliation,
             )
+        except TICKER_ITEM_ERRORS as error:
+            # r207 iso2 E12: before, this ended the role and the restarted role claimed the row again (no cap).
+            internal = self._retry_internal_error(claim, checked, error, provider_reservations=())
+            if internal is None:
+                raise
+            return internal
         request = EquityPreparationFetchRequest(
             claim,
             checked,
@@ -2628,6 +2738,7 @@ class AdvancedEquityPreparationResident:
             listing_date=listing_date,
             ticker_change=ticker_change,
         )
+        chunk = None
         try:
             if adopted is not None:
                 chunk = adopted
@@ -2643,6 +2754,8 @@ class AdvancedEquityPreparationResident:
                     request,
                     chunk,
                 )
+            # r207 iso2 E12: a member that hit an internal error and now progresses is reported recovered (no-op else).
+            preparation_recovered(revision_id=claim.revision_id, stage=claim.stage.value, ticker=claim.ticker)
             return EquityPreparationRunResult(
                 "COMPLETE" if chunk.complete else "PROGRESSED",
                 checked,
@@ -2720,6 +2833,161 @@ class AdvancedEquityPreparationResident:
                 provider_requests=error.provider_requests,
                 response_bytes=error.response_bytes,
             )
+        except TICKER_ITEM_ERRORS as error:
+            # r207 iso2 E12: `_derive`, `_warmup`, the source or the chunk completion raised for this member. Before,
+            # this ended the role; now the row retries with INTERNAL:<type> (its provider reservations are settled as
+            # used when a fetch may have spent them).
+            internal = self._retry_internal_error(
+                claim,
+                checked,
+                error,
+                provider_reservations=request.provider_reservations,
+                chunk=chunk,
+            )
+            if internal is None:
+                raise
+            return internal
+
+    def _retry_internal_error(
+        self,
+        claim: EquityPreparationClaim,
+        checked: datetime,
+        error: BaseException,
+        *,
+        provider_reservations,
+        chunk: EquityPreparationChunk | None = None,
+    ) -> EquityPreparationRunResult | None:
+        """r207 iso2 E12: the row of one member whose preparation raised an internal error goes to RETRY with reason
+        INTERNAL:<error type> (backoff and member budget as a provider error), with one EQUITY_TICKER_SET_ASIDE line and
+        one ITEM_REJECTED fault after the write. None = raise as before under OFF / RECORD or when the write fails.
+        The third consecutive internal failure is recorded as FAILED."""
+        if ticker_set_aside_mode() == "OFF":
+            return None
+        reason = (INTERNAL_PREFIX + type(error).__name__)[:160]
+        reservations = tuple(provider_reservations or ())
+        if chunk is not None:
+            provider_requests = min(int(chunk.provider_requests), len(reservations)) if reservations else 0
+            response_bytes = int(chunk.response_bytes) if provider_requests else 0
+        else:
+            # A provider fetch that raised may have spent every reserved request: settle them as used (the member
+            # budget counts them), never as unused.
+            provider_requests, response_bytes = len(reservations), 0
+        try:
+            with self.provider.transaction(APP_ROLE) as unit:
+                unit.cursor.execute(
+                    "SELECT count(DISTINCT ticker) FROM rt.realtime_equity_preparation_work WHERE revision_id=%s",
+                    (str(claim.revision_id),),
+                )
+                row = unit.cursor.fetchone()
+                members = int(row[0]) if row is not None and row[0] is not None else 0
+                # r209 review fix (E12 valve): one claim is one member, so the valve counts durably across claims:
+                # the OTHER members of this revision whose row still carries an internal-error count (written by the
+                # RETRY / FAILED / budget-BLOCKED statements below, replaced by the next completion), plus this one.
+                unit.cursor.execute(
+                    "SELECT count(DISTINCT ticker) FROM rt.realtime_equity_preparation_work "
+                    "WHERE revision_id=%s AND ticker<>%s AND status<>'COMPLETE' "
+                    "AND source_lineage ? 'internal_error_consecutive'",
+                    (str(claim.revision_id), claim.ticker),
+                )
+                row = unit.cursor.fetchone()
+                failed_members = 1 + (int(row[0]) if row is not None and row[0] is not None else 0)
+                if not preparation_set_aside(
+                    revision_id=claim.revision_id,
+                    stage=claim.stage.value,
+                    ticker=claim.ticker,
+                    error=error,
+                    member_count=members,
+                    attempts=claim.attempts,
+                    failed_members=failed_members,
+                ):
+                    return None
+                previous_internal_errors = int(
+                    (claim.source_lineage or {}).get(
+                        "internal_error_consecutive",
+                        0,
+                    )
+                )
+                internal_error_count = previous_internal_errors + 1
+                exhausted = preparation_attempt_exhausted(
+                    previous_internal_errors
+                )
+                if exhausted:
+                    reconciliation = fail_equity_preparation_work_cursor(
+                        unit.cursor,
+                        claim,
+                        checked_at=checked,
+                        reason=f"INTERNAL_ATTEMPTS_EXHAUSTED:{type(error).__name__}",
+                        provider_requests=provider_requests,
+                        response_bytes=response_bytes,
+                        provider_reservations=reservations,
+                        internal_error_count=internal_error_count,
+                    )
+                    next_retry = None
+                else:
+                    next_retry, reconciliation = retry_equity_preparation_work_cursor(
+                        unit.cursor,
+                        claim,
+                        checked_at=checked,
+                        reason=reason,
+                        limits=self.limits,
+                        provider_requests=provider_requests,
+                        response_bytes=response_bytes,
+                        provider_reservations=reservations,
+                        internal_error_count=internal_error_count,
+                    )
+        except Exception:  # noqa: BLE001 - the retry could not be recorded: raise the member's error as before
+            return None
+        report_preparation_result(
+            revision_id=claim.revision_id,
+            stage=claim.stage.value,
+            ticker=claim.ticker,
+            error=error,
+            attempts=claim.attempts,
+            action=(
+                "FAILED_ATTEMPTS_EXHAUSTED"
+                if exhausted
+                else "BLOCKED"
+                if next_retry is None
+                else "RETRY"
+            ),
+            next_retry_at=next_retry,
+            member_count=members,
+        )
+        if exhausted:
+            return EquityPreparationRunResult(
+                "FAILED",
+                checked,
+                ticker=claim.ticker,
+                stage=claim.stage.value,
+                attempts=claim.attempts,
+                reason=f"INTERNAL_ATTEMPTS_EXHAUSTED:{type(error).__name__}",
+                reconciliation_state=reconciliation,
+                provider_requests=provider_requests,
+                response_bytes=response_bytes,
+            )
+        if next_retry is None:
+            return EquityPreparationRunResult(
+                "BLOCKED",
+                checked,
+                ticker=claim.ticker,
+                stage=claim.stage.value,
+                attempts=claim.attempts,
+                reason="MEMBER_PROVIDER_BUDGET_EXHAUSTED",
+                reconciliation_state=reconciliation,
+                provider_requests=provider_requests,
+                response_bytes=response_bytes,
+            )
+        return EquityPreparationRunResult(
+            "RETRY",
+            checked,
+            ticker=claim.ticker,
+            stage=claim.stage.value,
+            attempts=claim.attempts,
+            next_retry_at=next_retry,
+            reason=reason,
+            provider_requests=provider_requests,
+            response_bytes=response_bytes,
+        )
 
     def _derive(
         self,

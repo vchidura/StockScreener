@@ -1,0 +1,52 @@
+/* Dec 5 2026 (user): Sector Intelligence - one sector from the inside. Builds on the Market Conditions / Sector
+   Performance classes (mb-*, ov-*, flow-*); only what is new here. */
+.si-page { --si-average: var(--tm-muted); }
+
+/* The stocks chart: every stock faint, the strongest and weakest few in colour, a selected stock on top. */
+.si-member-line { fill: none; stroke-width: 1.1; stroke-linejoin: round; stroke-linecap: round; stroke: var(--tm-line-strong); opacity: 0.7; }
+.si-member-line--lead { stroke: var(--tm-pos); stroke-width: 1.5; opacity: 0.9; }
+.si-member-line--lag { stroke: var(--tm-neg); stroke-width: 1.5; opacity: 0.9; }
+.si-member-line.is-hover { stroke: var(--tm-ink); stroke-width: 2; opacity: 1; }
+.si-member-line.is-selected { stroke: var(--tm-accent); stroke-width: 2.5; opacity: 1; }
+.si-end-label { fill: var(--tm-muted); font-size: 10px; font-weight: 800; }
+.si-end-label tspan { font-weight: 700; }
+.si-end-label--lead { fill: var(--tm-pos); }
+.si-end-label--lag { fill: var(--tm-neg); }
+.si-end-label--reference { fill: var(--tm-ink); }
+
+/* 1D / 1W: each stock's move as a bar, strongest first. */
+.si-bars { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 2px 14px; margin: 0; padding: 10px 12px; list-style: none; }
+.si-bars li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px; border-radius: 4px; font-size: 11px; }
+.si-bars li.is-selected { background: var(--tm-accent-soft); }
+.si-bars__reference { grid-column: 1 / -1; border-bottom: 1px solid var(--tm-line); font-weight: 800; }
+.si-bars .mb-diverging b { min-width: 52px; }
+
+/* Group and related-ETF tiles, and the breadth counts: as many columns as fit. */
+.si-stats { grid-template-columns: repeat(auto-fit, minmax(86px, 1fr)); }
+.si-stats small { color: var(--tm-muted); font-size: 9px; }
+
+.si-table { min-width: 1080px; }
+.si-table td small { display: block; }
+.si-table tr.is-selected td { background: var(--tm-accent-soft); }
+.si-badge { display: inline-block; padding: 1px 6px; border: 1px solid var(--tm-line-strong); border-radius: 9px; color: var(--tm-accent); font-size: 9px; font-weight: 800; text-decoration: none; }
+.si-badge:hover, .si-badge:focus-visible { border-color: var(--tm-accent); }
+
+.si-earnings { padding: 8px 12px 12px; font-size: 12px; }
+.si-earnings ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.si-earnings li { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 10px; align-items: baseline; padding-bottom: 6px; border-bottom: 1px solid var(--tm-line); }
+.si-earnings__day { font-weight: 800; }
+.si-earnings__day small { display: block; color: var(--tm-muted); font-size: 10px; font-weight: 600; }
+.si-earnings__names { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.si-earnings__names a { color: var(--tm-ink); font-weight: 800; }
+.si-earnings__note { margin: 8px 0 0; color: var(--tm-muted); font-size: 11px; }
+
+/* The sector's active setups, beside the earnings list. */
+.si-setups { display: grid; gap: 6px; margin: 0; padding: 8px 12px 4px; list-style: none; font-size: 12px; }
+.si-setups li { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 10px; align-items: baseline; padding-bottom: 6px; border-bottom: 1px solid var(--tm-line); }
+.si-setups__name { font-weight: 800; }
+.si-setups__name small { display: block; color: var(--tm-muted); font-size: 10px; font-weight: 600; }
+.si-setups__names { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.si-setups__names a { font-weight: 800; text-decoration: none; }
+.si-setups__names a:hover, .si-setups__names a:focus-visible { text-decoration: underline; }
+.si-setups__names small { margin-left: 3px; color: var(--tm-accent); font-size: 9px; font-weight: 800; text-transform: uppercase; }
+

@@ -54,6 +54,10 @@ from realtime.advanced_options_slot_side_balance import (  # noqa: E402
     log_slot_side_balance_setting,
     slot_side_balance_mode,
 )
+from realtime.advanced_options_slot_selection import (  # noqa: E402
+    log_zero_dte_selection_anchor_setting,
+    prepare_zero_dte_selection_anchor,
+)
 from realtime.advanced_options_stock_same_day import (  # noqa: E402
     log_stock_same_day_setting,
     stock_same_day_mode,
@@ -346,6 +350,8 @@ def main(argv=None) -> int:
     slot_side_balance = slot_side_balance_mode(environment)
     # G106 AL11 (slot selection, policy v3) is permanent since r189: REALTIME_V3_OPTIONS_SLOT_SELECTION /
     # REALTIME_V3_OPTIONS_SLOT_SELECTION_POLICY are no longer read (a value still set is ignored).
+    # r209 OP12 step 1: OFF / RECORD; ON remains refused until the RECORD evidence is accepted.
+    zero_dte_selection_anchor = prepare_zero_dte_selection_anchor(environment)
     # G106 D5 follow-up: REALTIME_V3_OPTIONS_STOCK_SAME_DAY (OFF / RECORD / ON, unset = OFF); an invalid value raises
     # here and the service does not start.
     stock_same_day = stock_same_day_mode(environment)
@@ -450,10 +456,12 @@ def main(argv=None) -> int:
             DEFAULT_DECODED_BYTE_CEILING,
         ),
         slot_side_balance=slot_side_balance,
+        zero_dte_selection_anchor=zero_dte_selection_anchor,
         stock_same_day=stock_same_day,
         same_day_admission=same_day_admission,
     )
     log_slot_side_balance_setting(slot_side_balance)
+    log_zero_dte_selection_anchor_setting(zero_dte_selection_anchor)
     log_stock_same_day_setting(stock_same_day)
     log_same_day_admission_setting(same_day_admission)
     log_fast_preparation_setting(fast_preparation)

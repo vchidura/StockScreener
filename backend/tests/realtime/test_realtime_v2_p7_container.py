@@ -795,6 +795,18 @@ def test_compose_advanced_services_are_independent_and_secret_scoped():
     assert "proxy_pass http://$realtime_v2_api" in nginx
 
 
+def test_portal_nginx_compresses_proxied_api_responses():
+    """Dec 5 2026 (G102 R89): nginx compresses JSON for proxied requests too (a Via header used to switch gzip off),
+    once, at level 4; the API's own switch stays unset so nothing is compressed twice."""
+    for name in ("nginx.realtime-v2.conf", "nginx.conf"):
+        nginx = (ROOT / "frontend" / name).read_text(encoding="utf-8")
+        for directive in ("gzip on;", "gzip_proxied any;", "gzip_vary on;", "gzip_comp_level 4;", "gzip_min_length 1024;"):
+            assert directive in nginx, (name, directive)
+        assert "application/json" in nginx.split("gzip_types", 1)[1].split(";", 1)[0], name
+    compose = (ROOT / "docker-compose.realtime-v2.yml").read_text(encoding="utf-8")
+    assert "REALTIME_V2_API_GZIP" not in compose
+
+
 @pytest.mark.parametrize(
     "relative",
     [

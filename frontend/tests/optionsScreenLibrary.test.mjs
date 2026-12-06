@@ -145,7 +145,11 @@ test('routed options screener uses stock layout and only the independent chain r
   const workspace = readFileSync(new URL('../src/pages/OptionsScreeningWorkspace.tsx', import.meta.url), 'utf8')
   const library = readFileSync(new URL('../src/pages/OptionsScreenLibrary.tsx', import.meta.url), 'utf8')
   assert.match(app, /import\('\.\/pages\/OptionsScreeningWorkspace'\)/)
-  for (const name of ['sw-layout', 'sw-with-rail', 'sw-rail', 'sw-drawer', 'sw-filter-body', 'sw-filter-actions']) assert.ok(workspace.includes(name))
+  // Dec 6: the rail's body and actions come from the shared filter panel used by both screeners.
+  const panel = readFileSync(new URL('../src/pages/ScreenerFilterPanel.tsx', import.meta.url), 'utf8')
+  for (const name of ['sw-layout', 'sw-with-rail', 'sw-rail', 'sw-drawer']) assert.ok(workspace.includes(name))
+  for (const name of ['sw-filter-body', 'sw-filter-actions']) assert.ok(panel.includes(name))
+  assert.ok(workspace.includes('<ScreenerFilterPanel'))
   assert.ok(workspace.includes('draftQuery={draftQuery}'))
   assert.ok(workspace.includes('OptionsChainResults'))
   for (const name of ['getOptionScreener', 'getOptionCandidates', 'OptionsPackageResults', 'getOptionSignals', 'getOptionOpportunities']) assert.equal(workspace.includes(name), false)
@@ -162,7 +166,9 @@ test('screener filters start closed and open only through explicit controls', ()
 
 test('chain defaults match alert prices without changing explicit saved columns', () => {
   const defaults = model.visibleOptionsColumns('chain').map(column => column.key)
-  assert.deepEqual(defaults, ['market_data_time', 'underlying', 'contract', 'calendar_dte', 'spot', 'otm_fraction', 'model_mark', 'day_volume', 'open_interest', 'local_iv'])
+  // Dec 6 (user, screener rebuild): price, spread, activity and IV by default; source time moved to the banner, spot optional.
+  assert.deepEqual(defaults, ['underlying', 'contract', 'calendar_dte', 'otm_fraction', 'model_mark', 'spread_fraction', 'day_volume', 'open_interest', 'volume_open_interest_ratio', 'day_premium', 'local_iv'])
+  for (const key of ['market_data_time', 'spot', 'open_interest_previous', 'iv_rank', 'iv_percentile']) assert.ok(model.chainColumns.find(column => column.key === key).hiddenByDefault, key)
   assert.deepEqual(model.optionColumnPresets('chain')['Price / activity'], defaults)
   const selected = 'underlying,contract,absolute_delta,local_gamma'
   assert.deepEqual(model.visibleOptionsColumns('chain', selected).map(column => column.key), selected.split(','))
@@ -329,7 +335,9 @@ test('every criterion of a built-in server screen fills a field, and the fields 
   const workspace = readFileSync(new URL('../src/pages/OptionsScreeningWorkspace.tsx', import.meta.url), 'utf8')
   assert.match(workspace, /<TierMinimums field=\{key\}/)
   assert.match(workspace, /aria-label="Exclude DTE"/)
-  assert.match(workspace, /className="os-screen-purpose"/)
+  // Dec 6 (user): a built-in shows its applied conditions as chips (like a saved screen), not its description.
+  assert.doesNotMatch(workspace, /className="os-screen-purpose"/)
+  assert.match(workspace, /optionRuleLabels\(applied, catalog\)\.filter\(label => label !== 'All eligible retained contracts'\)/)
   assert.doesNotMatch(workspace, /builtinRules\.map/)
 })
 
@@ -358,7 +366,7 @@ test('server screens without tiers and the open interest change fields need no p
   assert.throws(() => model.validateScreenQuery(query, catalog), /Unsupported screen field|Sort does not match view/)
   for (const key of ['open_interest_change', 'open_interest_change_fraction']) {
     assert.ok(model.chainColumns.find(column => column.key === key).hiddenByDefault)
-    assert.ok(model.optionFilterGroups['Open interest change'].includes(key))
+    assert.ok(model.optionFilterGroups['OI change'].includes(key))
   }
 })
 
@@ -392,7 +400,9 @@ test('one-click filter choices are valid ranges of their fields and toggle both 
   const fields = { ...catalog, contract_filters: { ...catalog.contract_filters,
     otm_fraction: { label: 'OTM distance', unit: 'fraction' }, open_interest: { label: 'Open interest', unit: 'contracts', minimum: 0, integer: true },
     day_premium: { label: 'Day premium', unit: 'USD', minimum: 0 }, model_mark: { label: 'Option mark', unit: 'USD/share', minimum: 0 },
-    open_interest_change: { label: 'OI change', unit: 'contracts', integer: true }, open_interest_change_fraction: { label: 'Relative OI change', unit: 'fraction' } } }
+    open_interest_change: { label: 'OI change', unit: 'contracts', integer: true }, open_interest_change_fraction: { label: 'Relative OI change', unit: 'fraction' },
+    spread_fraction: { label: 'Bid/ask spread', unit: 'fraction', minimum: 0 }, iv_rank: { label: 'IV rank', unit: 'fraction', minimum: 0, maximum: 1 },
+    iv_percentile: { label: 'IV percentile', unit: 'fraction', minimum: 0, maximum: 1 } } }
   const grouped = Object.values(model.optionFilterGroups).flat()
   assert.equal(new Set(grouped).size, grouped.length)
   for (const key of Object.keys(fields.contract_filters)) assert.ok(grouped.includes(key), key)

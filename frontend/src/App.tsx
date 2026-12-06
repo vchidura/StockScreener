@@ -15,6 +15,7 @@ const BearishBounce = lazy(() => import('./pages/StrategyPages').then(module => 
 const FibonacciScreener = lazy(() => import('./pages/StrategyPages').then(module => ({ default: module.FibonacciPage })))
 const SectorIntelligence = lazy(() => import('./pages/SectorIntelligence'))
 const MarketConditionsPage = lazy(() => import('./pages/MarketConditionsPage'))
+const SectorPerformancePage = lazy(() => import('./pages/SectorPerformancePage'))
 const StockResearchPage = lazy(() => import('./pages/StockResearchPage'))
 const AllTickers = lazy(() => import('./pages/AllTickersBoard'))
 const PatternWatch = lazy(() => import('./pages/PatternWatch'))
@@ -60,6 +61,7 @@ function PortalRoutes({ realtimeOnly }: { realtimeOnly: boolean }) {
         <Route path="/overview-next" element={<Navigate to="/overview" replace />} />
         <Route path="/sector-intelligence" element={<SectorIntelligence />} />
         <Route path="/market-conditions" element={<MarketConditionsPage />} />
+        <Route path="/sector-performance" element={<SectorPerformancePage />} />
         <Route path="/pattern-watch" element={<PatternWatch />} />
         <Route path="/gaps" element={<GapScreener />} />
         <Route path="/ma-crossover" element={<MAScreener />} />
@@ -106,6 +108,7 @@ function PortalRoutes({ realtimeOnly }: { realtimeOnly: boolean }) {
         <Route path="/overview-next" element={<Navigate to="/overview" replace />} />
         <Route path="/sector-intelligence" element={<SectorIntelligence />} />
         <Route path="/market-conditions" element={<MarketConditionsPage />} />
+        <Route path="/sector-performance" element={<SectorPerformancePage />} />
         <Route path="/pattern-watch" element={<PatternWatch />} />
         <Route path="/stocks/persistence" element={<PersistenceRedirect />} />
         <Route path="/stocks/research" element={<StockResearchPage />} />

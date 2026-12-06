@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from psycopg2 import Error as PsycopgError
+from psycopg2.pool import PoolError
 
 from .database_access_v2 import StageRunFence, V2ConnectionProvider
 from .fault_journal import emit_fault
@@ -252,6 +253,7 @@ class StageOrchestrator:
         heartbeat_seconds: float = 20.0,
         retry_initial_seconds: float = 0.25,
         retry_maximum_seconds: float = 5.0,
+        deadline_offset_overrides: Mapping[str, int] | None = None,
     ) -> None:
         if lease_seconds <= 0 or max_attempts < 1:
             raise ValueError("lease seconds and max attempts must be positive")
@@ -267,6 +269,15 @@ class StageOrchestrator:
             raise ValueError(f"runners for unknown stages: {sorted(unknown)}")
         if not catalog_version.strip():
             raise ValueError("stage catalog version cannot be blank")
+        overrides = dict(deadline_offset_overrides or {})
+        if any(
+            stage_id not in stages
+            or stages[stage_id].deadline_offset_seconds is None
+            or type(offset) is not int
+            or offset <= 0
+            for stage_id, offset in overrides.items()
+        ):
+            raise ValueError("stage deadline offset overrides are invalid")
         self._repository = repository
         self._runners = dict(runners)
         self._database = database
@@ -282,6 +293,7 @@ class StageOrchestrator:
         self._heartbeat_seconds = heartbeat_seconds
         self._retry_initial_seconds = retry_initial_seconds
         self._retry_maximum_seconds = retry_maximum_seconds
+        self._deadline_offset_overrides = overrides
         self._plans: dict[UUID, ServicePlan] = {}
 
     @property
@@ -369,7 +381,10 @@ class StageOrchestrator:
 
     def _lane_budget(self, claim: WindowClaim, lane: str) -> float:
         offsets = {
-            self._stages[stage_id].deadline_offset_seconds
+            self._deadline_offset_overrides.get(
+                stage_id,
+                self._stages[stage_id].deadline_offset_seconds,
+            )
             for stage_id in self._stages
             if self._stages[stage_id].lane == lane
             and self._stages[stage_id].deadline_offset_seconds is not None
@@ -509,7 +524,13 @@ class StageOrchestrator:
             outcome = self._invoke(self._runners[step.stage_id], StageContext(
                 plan, claim.window, stage, run.stage_run_id, attempt, now, self._database, cancelled,
                 fenced=True))
-            self._finish(claim, plan, run, outcome)
+            self._finish(
+                claim,
+                plan,
+                run,
+                outcome,
+                cancelled=cancelled,
+            )
             report.executed.append((step.stage_id, outcome.state))
 
     def _invoke(self, runner: StageRunner, context: StageContext) -> StageOutcome:
@@ -572,7 +593,15 @@ class StageOrchestrator:
             retry_not_before=retry_not_before,
         )
 
-    def _finish(self, claim: WindowClaim, plan: ServicePlan, run: StageRunRecord, outcome: StageOutcome) -> None:
+    def _finish(
+        self,
+        claim: WindowClaim,
+        plan: ServicePlan,
+        run: StageRunRecord,
+        outcome: StageOutcome,
+        *,
+        cancelled: threading.Event | None = None,
+    ) -> None:
         if (
             outcome.state == "DEFERRED"
             and run.attempt >= self._attempt_limit(run)
@@ -588,6 +617,19 @@ class StageOrchestrator:
             except LeaseLost:
                 raise
             except Exception as error:  # noqa: BLE001 - the stage is recorded failed, never left RUNNING
+                if (
+                    isinstance(error, PoolError)
+                    and cancelled is not None
+                    and cancelled.is_set()
+                ):
+                    # r209 D2: a timed-out worker whose pool has closed; one line, no Traceback.
+                    logger.warning(
+                        "stage %s receipt was rejected after timeout: %s",
+                        run.stage_id,
+                        error,
+                    )
+                    return
+                # Any other failure (a PoolError on a live stage too, e.g. pool exhausted) as r208.
                 logger.exception("stage %s receipt was rejected", run.stage_id)
                 outcome = StageOutcome.failed(f"RECEIPT_REJECTED:{type(error).__name__}")
         now = self._clock()

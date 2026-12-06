@@ -1,11 +1,12 @@
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import UUID
 
 from fastapi.testclient import TestClient
 from psycopg2 import OperationalError
+import pytest
 
 from realtime import advanced_options_p8_production as production
 from realtime.portal_api import (
@@ -15,6 +16,7 @@ from realtime.portal_api import (
 from realtime.portal_compatibility_repository import _active_cohort
 from realtime.portal_identity import (
     AWAITING_FIRST_RELEASE,
+    CLOSING_PENDING,
     CURRENT,
     PRIOR_SESSION,
     PortalIdentity,
@@ -34,6 +36,7 @@ RELEASE = UUID("44444444-4444-5444-8444-444444444444")
 PRIOR_OPTIONS_COHORT = UUID("66666666-6666-5666-8666-666666666666")
 TODAY = date(2026, 11, 3)
 PRIOR = date(2026, 11, 2)
+CLOSE = datetime(2026, 11, 3, 21, 0, tzinfo=UTC)
 
 
 class _Cursor:
@@ -81,6 +84,57 @@ def test_current_session_release_is_served():
         TODAY.isoformat(): TODAY_COHORT,
         PRIOR.isoformat(): PRIOR_COHORT,
     }
+
+
+def test_on_close_is_pending_until_session_close_release_exists(
+    monkeypatch,
+):
+    monkeypatch.setenv("REALTIME_V2_SESSION_CLOSE_RUN", "ON")
+    pending = _equity_row(
+        TODAY_COHORT,
+        TODAY,
+        release=RELEASE,
+        cutoff=CLOSE,
+    )
+    pending["session_close_published"] = False
+    identity = load_portal_identity_cursor(
+        _Cursor((pending,)),
+        available_by=CLOSE + timedelta(minutes=1),
+    )
+    assert identity.equity.status == CLOSING_PENDING
+
+    pending["session_close_published"] = True
+    closed = load_portal_identity_cursor(
+        _Cursor((pending,)),
+        available_by=CLOSE + timedelta(minutes=2),
+    )
+    assert closed.equity.status == CURRENT
+
+
+@pytest.mark.parametrize("mode", (None, "OFF", "RECORD"))
+def test_off_and_record_close_keep_r208_current_status(
+    monkeypatch,
+    mode,
+):
+    if mode is None:
+        monkeypatch.delenv(
+            "REALTIME_V2_SESSION_CLOSE_RUN",
+            raising=False,
+        )
+    else:
+        monkeypatch.setenv("REALTIME_V2_SESSION_CLOSE_RUN", mode)
+    identity = load_portal_identity_cursor(
+        _Cursor((
+            _equity_row(
+                TODAY_COHORT,
+                TODAY,
+                release=RELEASE,
+                cutoff=CLOSE,
+            ),
+        )),
+        available_by=CLOSE + timedelta(minutes=1),
+    )
+    assert identity.equity.status == CURRENT
 
 
 def test_new_session_without_a_release_keeps_serving_the_prior_session():

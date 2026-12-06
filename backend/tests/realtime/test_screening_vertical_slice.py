@@ -23,7 +23,7 @@ from realtime.equity_bar_adapter import adapt_developer_equity_bar
 from realtime.screening_projection import RealtimeScreeningInput, produce_realtime_screening, _validate_bars
 from realtime.screening_repository import load_realtime_screening_input
 from realtime.ticker_references import BarLineageChanged
-from research.screening import FIELDS, PATTERNS, VERSION, GapDetailRequest, Query, SnapshotRowRequest
+from research.screening import CONTEXT_FIELDS, FIELDS, PATTERNS, VERSION, GapDetailRequest, Query, SnapshotRowRequest
 from equity.derivation import derive_canonical_bars
 from tests.realtime.test_equity_validation_history import COHORT_ID, OBSERVED_AT, _bar, _facts, _security
 
@@ -417,7 +417,9 @@ def test_nine_ticker_real_projection_persists_complete_frontend_contracts_and_de
         catalog = client.get("/api/stocks/screening/catalog", params=params)
         assert catalog.status_code == 200
         data = catalog.json()
-        assert set(data["fields"]) == set(FIELDS)
+        # Dec 6: the stored fields plus the context fields joined at read time.
+        assert set(data["fields"]) == set(FIELDS) | set(CONTEXT_FIELDS)
+        assert data["context"]["fields"] == list(CONTEXT_FIELDS)
         assert set(data["patterns"]) == set(PATTERNS)
         assert data["gaps"]["fields"]["direction"]["options"] == ["UP", "DOWN"]
         assert data["hourly"]["version"] == "screening_hourly_context_v1"

@@ -23,6 +23,7 @@ from realtime.contracts import (  # noqa: E402
     EQUITY_VALIDATION_UNIVERSE,
     canonical_sha256,
 )
+from options.calendar import OptionExchangeCalendar  # noqa: E402
 from realtime.advanced_equity_publication_authority import (  # noqa: E402
     advanced_equity_publication_authority_from_payload,
     validate_advanced_equity_publication_authority,
@@ -50,6 +51,10 @@ from realtime.portal_projection_repository import (  # noqa: E402
     load_portal_release_pointer_cursor,
 )
 from realtime.preflight import ProviderTier  # noqa: E402
+from realtime.session_close_run import (  # noqa: E402
+    MODE_ON as SESSION_CLOSE_ON,
+    MODE_RECORD as SESSION_CLOSE_RECORD,
+)
 from realtime.advanced_options_validation_mode import (  # noqa: E402
     AdvancedOptionsValidationMode,
     advanced_options_projection_policy,
@@ -84,6 +89,12 @@ BASE_STAGES = (
     "EQUITY_MATERIALIZE",
     "EQUITY_PROJECTION",
 )
+CLOSE_RECOVERY_MAXIMUM_BUDGET_SECONDS = 900
+CLOSE_RECOVERY_SCALED_STAGES = (
+    "EQUITY_PROJECTION",
+    "PORTAL_PUBLISH",
+    "STRATEGY_PUBLISH",
+)
 
 
 def parse_args(argv=None):
@@ -95,6 +106,15 @@ def parse_args(argv=None):
     parser.add_argument("--cutoff", type=datetime.fromisoformat, required=True)
     parser.add_argument("--finality-delay-seconds", type=int, required=True)
     parser.add_argument("--completion-budget-seconds", type=int, default=300)
+    parser.add_argument(
+        "--completed-session-recovery",
+        action="store_true",
+    )
+    parser.add_argument("--ordinary-close-window", action="store_true")
+    parser.add_argument(
+        "--session-close-run",
+        choices=(SESSION_CLOSE_RECORD, SESSION_CLOSE_ON),
+    )
     parser.add_argument("--execution-deadline", type=datetime.fromisoformat)
     parser.add_argument("--authorization-reference", required=True)
     parser.add_argument("--window-key-suffix", default="")
@@ -128,8 +148,16 @@ def parse_args(argv=None):
         parser.error("--cutoff must belong to --session-date in UTC")
     if not 1 <= args.finality_delay_seconds <= 60:
         parser.error("--finality-delay-seconds must be in [1, 60]")
-    if not 1 <= args.completion_budget_seconds <= 300:
-        parser.error("--completion-budget-seconds must be in [1, 300]")
+    maximum_budget = (
+        CLOSE_RECOVERY_MAXIMUM_BUDGET_SECONDS
+        if args.completed_session_recovery
+        else 300
+    )
+    if not 1 <= args.completion_budget_seconds <= maximum_budget:
+        parser.error(
+            "--completion-budget-seconds must be in "
+            f"[1, {maximum_budget}]"
+        )
     if args.execution_deadline is not None:
         if (
             args.execution_deadline.tzinfo is None
@@ -154,6 +182,43 @@ def parse_args(argv=None):
         )
     if args.retry_release_now and not args.window_key_suffix:
         parser.error("--retry-release-now requires a retry suffix")
+    if args.completed_session_recovery and (
+        not args.retry_release_now or not args.window_key_suffix
+    ):
+        parser.error(
+            "--completed-session-recovery requires a durable retry"
+        )
+    if args.ordinary_close_window and args.session_close_run is not None:
+        parser.error(
+            "ordinary close and session-close run are mutually exclusive"
+        )
+    if (
+        args.ordinary_close_window
+        or args.session_close_run is not None
+    ) and args.cutoff != OptionExchangeCalendar("XNYS").session_close(
+        args.session_date
+    ):
+        parser.error(
+            "close split flags require the exact XNYS session close"
+        )
+    if args.session_close_run is not None and (
+        not args.completed_session_recovery
+        or not args.retry_release_now
+        or not args.window_key_suffix
+    ):
+        parser.error(
+            "session-close run requires completed-session recovery identity"
+        )
+    if (
+        args.session_close_run == SESSION_CLOSE_RECORD
+        and args.continuous_publication
+    ):
+        parser.error("RECORD session-close run cannot publish")
+    if (
+        args.session_close_run == SESSION_CLOSE_ON
+        and not args.continuous_publication
+    ):
+        parser.error("ON session-close run must publish")
     if (
         args.reuse_input_receipt or args.reuse_portal_receipt
     ) and not args.window_key_suffix:
@@ -250,6 +315,15 @@ def parse_args(argv=None):
     if not args.execute:
         parser.error("Advanced windows mutate V2 state and require --execute")
     return args
+
+
+def _deadline_offset_overrides(args) -> dict[str, int]:
+    if not args.completed_session_recovery:
+        return {}
+    return {
+        stage_id: args.completion_budget_seconds
+        for stage_id in CLOSE_RECOVERY_SCALED_STAGES
+    }
 
 
 def _validate_strategy_history_binding(args):
@@ -687,6 +761,11 @@ def _main(args, *, ticker_state, screening_loader, dashboard_due=True) -> int:
                     cohort_id=args.cohort_id,
                     cutoff=args.cutoff,
                     checked_at=datetime.now(timezone.utc),
+                    window_kind=(
+                        "session_close"
+                        if args.session_close_run is not None
+                        else "ordinary"
+                    ),
                 )
                 if args.publish:
                     prior_pointer = load_portal_release_pointer_cursor(
@@ -745,6 +824,26 @@ def _main(args, *, ticker_state, screening_loader, dashboard_due=True) -> int:
                 "cutoff": args.cutoff,
                 "window_key_suffix": args.window_key_suffix,
                 "retry_release_now": args.retry_release_now,
+                **(
+                    {"ordinary_close_window": True}
+                    if args.ordinary_close_window
+                    else {}
+                ),
+                **(
+                    {"session_close_run": args.session_close_run}
+                    if args.session_close_run is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "completed_session_recovery": True,
+                        "completion_budget_seconds": (
+                            args.completion_budget_seconds
+                        ),
+                    }
+                    if args.completed_session_recovery
+                    else {}
+                ),
                 "execution_deadline": args.execution_deadline,
                 "enabled_stages": args.enabled_stages,
                 "validation_mode": (
@@ -763,7 +862,12 @@ def _main(args, *, ticker_state, screening_loader, dashboard_due=True) -> int:
             args.cohort_id,
             "MASSIVE_ADVANCED",
             (
-                f"advanced-{args.cutoff:%Y%m%dT%H%M%SZ}"
+                (
+                    "advanced-session-close-"
+                    if args.session_close_run is not None
+                    else "advanced-"
+                )
+                + f"{args.cutoff:%Y%m%dT%H%M%SZ}"
                 f"{args.window_key_suffix}"
             ),
             release_at,
@@ -816,6 +920,16 @@ def _main(args, *, ticker_state, screening_loader, dashboard_due=True) -> int:
             ticker_state=ticker_state,
             screening_loader=screening_loader,
             dashboard_due=dashboard_due,
+            session_close_work=(
+                True
+                if args.session_close_run is not None
+                else False
+                if args.ordinary_close_window
+                else None
+            ),
+            record_only=(
+                args.session_close_run == SESSION_CLOSE_RECORD
+            ),
             freeze_heap=True,
             stock_alert_projection_loader=(
                 (
@@ -880,6 +994,7 @@ def _main(args, *, ticker_state, screening_loader, dashboard_due=True) -> int:
             stages=STAGES_V3,
             catalog_version=STAGE_CATALOG_VERSION_V3,
             max_lane_seconds=args.completion_budget_seconds,
+            deadline_offset_overrides=_deadline_offset_overrides(args),
         )
         orchestrator.start(plan_id)
         report = orchestrator.run_window(window.window_id)
@@ -929,6 +1044,26 @@ def _main(args, *, ticker_state, screening_loader, dashboard_due=True) -> int:
             "window_id": str(window.window_id),
             "cohort_id": str(args.cohort_id),
             "cutoff": args.cutoff.isoformat(),
+            **(
+                {
+                    "completed_session_recovery": True,
+                    "completion_budget_seconds": (
+                        args.completion_budget_seconds
+                    ),
+                }
+                if args.completed_session_recovery
+                else {}
+            ),
+            **(
+                {"ordinary_close_window": True}
+                if args.ordinary_close_window
+                else {}
+            ),
+            **(
+                {"session_close_run": args.session_close_run}
+                if args.session_close_run is not None
+                else {}
+            ),
             "enabled_stages": args.enabled_stages,
             "validation_mode": (
                 validation_policy.validation_mode.value

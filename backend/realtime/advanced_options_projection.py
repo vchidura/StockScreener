@@ -1530,6 +1530,9 @@ def _alert_run_row(
     package = evaluation.package
     if package is None:
         return None
+    persisted_mark = current_marks.get(str(package.candidate_id))
+    if persisted_mark and persisted_mark.get("publication_hold_reasons"):
+        return None
     f0dte = _f0dte_payload(evaluation)  # G106 D5: the F0DTE management policy and entry limit
     direction = row["direction"]
     vertical = _o1_debit_vertical_fields(package)
@@ -1997,14 +2000,27 @@ def _build_advanced_options_page_payloads(
         "blocked": [],
         "session_date": control_plane.session_date.isoformat(),
     }
-    evaluation_rows = [
-        _alert_evaluation_row(row, generated_at)
-        for row in cycle.evaluations
-    ]
     current_marks = {
         str(row["candidate_id"]): row
         for row in page_source.current_marks
     }
+    evaluation_rows = []
+    for evaluation in cycle.evaluations:
+        row = _alert_evaluation_row(evaluation, generated_at)
+        candidate_id = row.get("candidate_id")
+        holds = (
+            ()
+            if candidate_id is None
+            else tuple(
+                current_marks.get(candidate_id, {}).get(
+                    "publication_hold_reasons",
+                    (),
+                )
+            )
+        )
+        if holds:
+            row["publication_hold_reasons"] = list(holds)
+        evaluation_rows.append(row)
     run_rows = _one_alert_per_contract([
         (row, stored)
         for row in cycle.evaluations
@@ -2105,6 +2121,19 @@ class AdvancedOptionsFlowPagePublication:
         return deepcopy(result)
 
 
+UNDERLYING_CONTEXT_FIELDS = ("iv_rank", "iv_percentile")
+
+
+def _underlying_context_fields(row, context) -> dict[str, object]:
+    """Dec 6: the underlying-level values one contract row carries (`underlying_context`: underlying -> values)."""
+    values = context.get(str(row.get("underlying"))) if isinstance(context, Mapping) else None
+    if not values:
+        return {**{name: None for name in UNDERLYING_CONTEXT_FIELDS}, "iv_rank_session": None,
+                "iv_rank_reason": "IV_HISTORY_NOT_AVAILABLE"}
+    return {**{name: values.get(name) for name in UNDERLYING_CONTEXT_FIELDS},
+            "iv_rank_session": values.get("session"), "iv_rank_reason": values.get("reason")}
+
+
 class AdvancedOptionsScreenerPagePublication:
     def __init__(self, payload: Mapping[str, object]):
         self._payload = payload
@@ -2123,8 +2152,11 @@ class AdvancedOptionsScreenerPagePublication:
         breadth_rows=(),
         breadth_coverage=None,
         open_interest_previous=None,
+        underlying_context=None,
     ) -> dict[str, object]:
-        """G75: `breadth_rows` are the chain's other contracts (read at the page's time, not published); a contract in
+        """`underlying_context` (Dec 6): underlying -> values every contract of that underlying carries (the IV rank and
+        IV percentile); an underlying without an entry gets null with `iv_rank_reason`. None (the default) adds nothing.
+        G75: `breadth_rows` are the chain's other contracts (read at the page's time, not published); a contract in
         the publication keeps its published row. Each underlying's coverage carries its breadth capture label.
         `open_interest_previous` (contract ticker -> the previous session's open interest) is given only with
         `REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE=ON`: every row then carries its open interest change (null where there is
@@ -2148,11 +2180,19 @@ class AdvancedOptionsScreenerPagePublication:
         known = {str(row.get("contract_ticker")) for row in published}
         rows = tuple(
             {**row, **derive_screen_fields(row),
-             **(open_interest_change_fields(row, open_interest_previous) if oi_change else {})}
+             **(open_interest_change_fields(row, open_interest_previous) if oi_change else {}),
+             **(_underlying_context_fields(row, underlying_context) if underlying_context is not None else {})}
             for row in published + tuple(
                 row for row in breadth_rows if str(row["contract_ticker"]) not in known
             )
         )
+        # Dec 6: how many contracts carry no open interest change (no previous close value), said beside the rows.
+        scoped = [row for row in rows if (not request.underlyer or row.get("underlying") == request.underlyer)
+                  and (not request.contract_type or row.get("contract_type") == request.contract_type)]
+        oi_coverage = None if not oi_change else {
+            "computed": sum(row.get("open_interest_change") is not None for row in scoped),
+            "not_computed": sum(row.get("open_interest_change") is None for row in scoped),
+        }
         screen_note = None
         if getattr(request, "screen_id", None):
             definition = available_screens(oi_change=oi_change).get(request.screen_id)
@@ -2180,6 +2220,8 @@ class AdvancedOptionsScreenerPagePublication:
         )
         if screen_note is not None:
             result = {**result, "data": {**result["data"], "screen": screen_note}}
+        if oi_coverage is not None and isinstance(result.get("data"), dict):
+            result = {**result, "data": {**result["data"], "open_interest_change_coverage": oi_coverage}}
         return {
             **result,
             "data_tier": "REAL-TIME ADVANCED RESEARCH DATA",
@@ -2919,8 +2961,10 @@ def _current_mark_row(row):
     if isinstance(row, Mapping):
         candidate_id = row["candidate_id"]
         package_mark = row["package_mark"]
+        degraded_reason_codes = row.get("degraded_reason_codes") or ()
     else:
-        candidate_id, package_mark = row
+        candidate_id, package_mark, *extra = row
+        degraded_reason_codes = extra[0] if extra else ()
     if (
         not isinstance(package_mark, Mapping)
         or not isinstance(package_mark.get("outcome"), Mapping)
@@ -2928,12 +2972,23 @@ def _current_mark_row(row):
         raise ValueError(
             "Advanced Options package mark evidence is invalid"
         )
-    return {
+    from .options_rest_cutoff_quotes import HOLD_FRESHNESS, HOLD_MONITORING
+
+    holds = tuple(
+        reason
+        for reason in degraded_reason_codes
+        if reason in {HOLD_FRESHNESS, HOLD_MONITORING}
+    )
+    mark = {
         "candidate_id": str(candidate_id),
         "computed_at": package_mark["computed_at"],
         "management_status": None,
         **dict(package_mark["outcome"]),
     }
+    if holds:
+        # Only a held mark carries the key, so a page source without W1/W2 holds hashes exactly as in r208.
+        mark["publication_hold_reasons"] = holds
+    return mark
 
 
 def _admitted_contract_row(row):
@@ -3095,7 +3150,8 @@ def load_advanced_options_page_source_cursor(
     if candidate_ids:
         cursor.execute(
             "SELECT candidate_id,"
-            "evidence_document->'package_mark' AS package_mark "
+            "evidence_document->'package_mark' AS package_mark,"
+            "evidence_document->'degraded_reason_codes' AS degraded_reason_codes "
             "FROM rt.advanced_options_flow_package_evidence "
             "WHERE dataset_id=%s "
             "AND candidate_id=ANY(%s::uuid[]) "
@@ -3370,6 +3426,11 @@ def build_advanced_options_projection_batch(
         "model_bundle_sha256": control_plane.pins.model_bundle_sha256,
         "build_id": build_id,
     }
+    publication_holds = {
+        str(row["candidate_id"]): list(row["publication_hold_reasons"])
+        for row in source.current_marks
+        if row.get("publication_hold_reasons")
+    }
     payloads: Mapping[str, Mapping[str, object]] = {
         "OPTIONS_FLOW": {
             "status": cycle.dataset_status,
@@ -3394,7 +3455,13 @@ def build_advanced_options_projection_batch(
             "evaluations": [
                 row for row in evaluations
                 if row["selection_status"] == "SELECTED"
+                and row["candidate_id"] not in publication_holds
             ],
+            **(
+                {"publication_holds": publication_holds}
+                if publication_holds
+                else {}
+            ),
             "production_authorized": False,
             "delivery_authorized": False,
         },

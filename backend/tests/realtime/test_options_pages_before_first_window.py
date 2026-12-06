@@ -621,7 +621,7 @@ def test_oi_change_off_reads_nothing_more_and_serves_the_rows_as_before(monkeypa
     assert result == expected and cursor.statements == before.statements and cursor.oi_reads() == []
     # The served row is the chain capture's row and its day premium: no key of the open interest change.
     assert [set(row) for row in result["data"]["rows"]] == [
-        set(breadth_screener_row(row)) | {"day_premium"} for row in BREADTH_ROWS]
+        set(breadth_screener_row(row)) | {"day_premium", "spread_fraction"} for row in BREADTH_ROWS]
     assert [read["read"] for read in result["data"]["optional_reads"]] == ["screener_breadth"]
     # The release path the same: the page is asked exactly as before.
     asked = {}

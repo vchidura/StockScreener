@@ -110,3 +110,29 @@ test('Nov 26: the status strip says where the market day stands, early closes in
   assert.equal(model.marketHoursText(null, 0, format), null)
   assert.equal(model.marketHoursText({ is_trading_session: true, session_open: null, session_close: null }, 0, format), null)
 })
+
+test('Dec 5: buildWindow keeps the last sessions and measures each ticker from its close before them', () => {
+  // Six sessions (Nov 16-20 and 23) of two 30-minute bars each; the window is the last five.
+  const days = [16, 17, 18, 19, 20, 23]
+  const series = (start, step) => days.flatMap((day, index) => [
+    bar(at(14, 30, day), start + step * index, start + step * index + 1),
+    bar(at(15, 0, day), start + step * index + 1, start + step * index + 2, 50)])
+  const window = model.buildWindow({ XLF: series(100, 2), SPY: series(200, 1) }, 'XLF', 5)
+  assert.deepEqual(window.sessions, ['2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-23'])
+  assert.equal(window.baseline, 'PRIOR_CLOSE')
+  assert.equal(window.times.length, 10)
+  // XLF's close before the window is Nov 16's last bar (102); its first bar in the window closes at 103.
+  assert.equal(window.changes.XLF[0], 103 / 102 - 1)
+  assert.equal(window.changes.SPY[window.times.length - 1], (200 + 5 + 2) / 202 - 1)
+  // Every XLF bar closes above its open: the volume tide only grows, across sessions.
+  assert.equal(window.volume[window.volume.length - 1], 5 * (100 + 50))
+  assert.equal(window.session, '2026-11-23')
+})
+
+test('Dec 5: buildWindow falls back to the first open when the bars do not reach before the window', () => {
+  const window = model.buildWindow({ XLF: [bar(at(14, 30, 20), 100, 101), bar(at(15, 0, 20), 101, 99)] }, 'XLF', 5)
+  assert.equal(window.baseline, 'OPEN')
+  assert.deepEqual(window.changes.XLF, [101 / 100 - 1, 99 / 100 - 1])
+  assert.deepEqual(window.volume, [100, 0])
+  assert.deepEqual(model.buildWindow({ XLF: undefined }, 'XLF', 5).times, [])
+})

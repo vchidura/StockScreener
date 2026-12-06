@@ -9,7 +9,7 @@ function useEquityContext(snapshotId?: string) {
     queryFn: () => getStockContext(undefined, snapshotId),
     enabled: import.meta.env.VITE_REALTIME_ONLY !== 'true' || !!snapshotId,
     retry: import.meta.env.VITE_REALTIME_ONLY === 'true' ? false : undefined,
-    staleTime: 30_000, refetchInterval: 60_000,
+    staleTime: 30_000,
   })
 }
 

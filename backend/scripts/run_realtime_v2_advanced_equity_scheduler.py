@@ -24,6 +24,7 @@ from realtime.advanced_ingress_runtime_profile import (  # noqa: E402
 )
 from realtime.advanced_realtime_v3_runtime import (  # noqa: E402
     ADVANCED_REALTIME_V3_COMPLETION_BUDGET_SECONDS,
+    ADVANCED_REALTIME_V3_DRAIN_SECONDS,
     ADVANCED_REALTIME_V3_FINALITY_DELAY_SECONDS,
 )
 from realtime.advanced_scheduler import (  # noqa: E402
@@ -65,6 +66,12 @@ from realtime.equity_pipeline_config import (  # noqa: E402
     RealtimeV2Process,
 )
 from realtime.session_windows import advanced_session_windows  # noqa: E402
+from realtime.session_close_run import (  # noqa: E402
+    MODE_OFF as SESSION_CLOSE_OFF,
+    MODE_ON as SESSION_CLOSE_ON,
+    SessionCloseRunPolicy,
+    session_close_run_policy,
+)
 from scripts.run_realtime_v2_advanced_equity_window import (  # noqa: E402
     _provider,
     adopt_warm_pair,
@@ -83,6 +90,11 @@ COMPLETED_SESSION_RETRY_SPACING = timedelta(minutes=10)
 # A window can take its whole budget, so stop early enough to be idle by the
 # activation boundary at open minus 15 minutes.
 COMPLETED_SESSION_RECOVERY_LEAD = timedelta(minutes=25)
+CLOSE_RECOVERY_BUDGET_SWITCH = (
+    "REALTIME_V2_CLOSE_RECOVERY_BUDGET_SECONDS"
+)
+CLOSE_RECOVERY_BUDGET_DEFAULT_SECONDS = 300
+CLOSE_RECOVERY_BUDGET_MAXIMUM_SECONDS = 900
 
 
 def parse_args(argv=None):
@@ -138,6 +150,27 @@ def parse_args(argv=None):
     parser.add_argument("--continuous", action="store_true")
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
+    close_recovery_budget = (
+        os.getenv(CLOSE_RECOVERY_BUDGET_SWITCH) or ""
+    ).strip()
+    args.close_recovery_budget_configured = bool(
+        close_recovery_budget
+    )
+    try:
+        args.close_recovery_budget_seconds = int(
+            close_recovery_budget
+            or CLOSE_RECOVERY_BUDGET_DEFAULT_SECONDS
+        )
+    except ValueError:
+        parser.error(
+            f"{CLOSE_RECOVERY_BUDGET_SWITCH} must be an integer"
+        )
+    try:
+        args.session_close_policy = session_close_run_policy(
+            args.close_recovery_budget_seconds,
+        )
+    except ValueError as error:
+        parser.error(str(error))
     explicit = (
         args.authorization_id,
         args.cohort_id,
@@ -175,6 +208,15 @@ def parse_args(argv=None):
         parser.error("--finality-delay-seconds must be in [1, 60]")
     if not 1 <= args.completion_budget_seconds <= 300:
         parser.error("--completion-budget-seconds must be in [1, 300]")
+    if not (
+        1
+        <= args.close_recovery_budget_seconds
+        <= CLOSE_RECOVERY_BUDGET_MAXIMUM_SECONDS
+    ):
+        parser.error(
+            f"{CLOSE_RECOVERY_BUDGET_SWITCH} must be in "
+            f"[1, {CLOSE_RECOVERY_BUDGET_MAXIMUM_SECONDS}]"
+        )
     if (
         args.poll_seconds <= 0
         or args.scope_reconcile_seconds < args.poll_seconds
@@ -247,6 +289,10 @@ def _window_arguments(
     retry,
     completion_budget_seconds=None,
     execution_deadline=None,
+    completed_session_recovery=False,
+    ordinary_close_window=False,
+    session_close_run_mode=None,
+    continuous_publication=None,
 ):
     window_args = [
         "--database",
@@ -276,7 +322,15 @@ def _window_arguments(
         str(_new_report_path(args.report_directory / retry.report_relative_path)),
         "--execute",
     ]
-    if retry.attempt or retry.reused_input_receipt or retry.reused_portal_receipt:
+    if (
+        retry.attempt
+        or retry.reused_input_receipt
+        or retry.reused_portal_receipt
+        or session_close_run_mode is not None
+        # r209: the window refuses --completed-session-recovery without a durable retry identity; an R77 attempt 0
+        # (the close window never ran) would otherwise end the scheduler with a parser exit.
+        or completed_session_recovery
+    ):
         # R74 (Nov 13): a first attempt resumed with stored receipts (its earlier run was killed) also needs the retry
         # identity; without it the window step refused `--reuse-input-receipt` and that exit ended the scheduler.
         window_args.extend((
@@ -288,11 +342,25 @@ def _window_arguments(
             "--execution-deadline",
             execution_deadline.isoformat(),
         ))
+    if completed_session_recovery:
+        window_args.append("--completed-session-recovery")
+    if ordinary_close_window:
+        window_args.append("--ordinary-close-window")
+    if session_close_run_mode is not None:
+        window_args.extend((
+            "--session-close-run",
+            session_close_run_mode,
+        ))
     if retry.reused_input_receipt:
         window_args.append("--reuse-input-receipt")
     if retry.reused_portal_receipt:
         window_args.append("--reuse-portal-receipt")
-    if args.publication_mode == CONTINUOUS_PUBLICATION:
+    publish_continuously = (
+        args.publication_mode == CONTINUOUS_PUBLICATION
+        if continuous_publication is None
+        else continuous_publication
+    )
+    if publish_continuously:
         window_args.append("--continuous-publication")
     return window_args
 
@@ -358,6 +426,15 @@ def _recover_completed_session_window(
         scope["runtime_profile_sha256"]
     ).settings
     final_cutoff = calendar.session_close(session)
+    drain_deadline = final_cutoff + timedelta(
+        seconds=getattr(
+            settings,
+            "drain_deadline_seconds",
+            ADVANCED_REALTIME_V3_DRAIN_SECONDS,
+        )
+    )
+    if now <= drain_deadline:
+        return False
     row = next(
         (row for row in rows if row["cutoff"] == final_cutoff),
         None,
@@ -405,6 +482,22 @@ def _recover_completed_session_window(
             input_receipt=recovery.input_receipt,
             portal_receipt=recovery.portal_receipt,
         )
+    switched_budget = (
+        _retry_completion_budget(
+            args,
+            (),
+            attempt=recovery.next_attempt,
+            now=now,
+            drain_deadline=drain_deadline,
+            completed_session=True,
+        )[0]
+        if getattr(
+            args,
+            "close_recovery_budget_configured",
+            False,
+        )
+        else None
+    )
     (window_runner or run_window)(
         _window_arguments(
             args,
@@ -412,6 +505,25 @@ def _recover_completed_session_window(
             session_date=session,
             cutoff=row["cutoff"],
             retry=retry,
+            completion_budget_seconds=switched_budget,
+            completed_session_recovery=(
+                getattr(
+                    args,
+                    "close_recovery_budget_configured",
+                    False,
+                )
+            ),
+            ordinary_close_window=(
+                getattr(
+                    args,
+                    "session_close_policy",
+                    SessionCloseRunPolicy(
+                        SESSION_CLOSE_OFF,
+                        CLOSE_RECOVERY_BUDGET_DEFAULT_SECONDS,
+                    ),
+                ).mode
+                == SESSION_CLOSE_ON
+            ),
         )
     )
     # Finished only when a later check finds the close complete (no row) or the attempts are spent.
@@ -425,6 +537,142 @@ def _close_window_complete(cursor, *, cohort_id, cutoff, checked_at) -> bool:
     ).complete
 
 
+def _session_close_window_complete(
+    cursor,
+    *,
+    cohort_id,
+    cutoff,
+    checked_at,
+) -> bool:
+    return discover_advanced_window_recovery_cursor(
+        cursor,
+        cohort_id=cohort_id,
+        cutoff=cutoff,
+        checked_at=checked_at,
+        window_kind="session_close",
+    ).complete
+
+
+def _run_session_close(
+    provider,
+    args,
+    calendar,
+    *,
+    lifecycle,
+    now,
+    state,
+    window_runner=None,
+) -> bool:
+    policy = args.session_close_policy
+    if not policy.enabled or lifecycle.phase not in {
+        AdvancedEquityLifecyclePhase.DRAINING,
+        AdvancedEquityLifecyclePhase.IDLE,
+        AdvancedEquityLifecyclePhase.BEFORE_OPEN,
+    }:
+        return False
+    if lifecycle.phase is AdvancedEquityLifecyclePhase.DRAINING:
+        session = lifecycle.processing_session_date
+    else:
+        target = lifecycle.target_session_date
+        if now >= (
+            calendar.session_open(target)
+            - COMPLETED_SESSION_RECOVERY_LEAD
+        ):
+            return False
+        session = calendar.previous_session_date(target)
+    if now < calendar.session_close(session):
+        return False
+    if state.get("finished") == session or (
+        state.get("next_check_at") is not None
+        and now < state["next_check_at"]
+    ):
+        return False
+    state["next_check_at"] = now + timedelta(
+        seconds=COMPLETED_SESSION_RECOVERY_POLL_SECONDS
+    )
+    with provider.transaction(APP_ROLE, read_only=True) as unit:
+        scope = load_continuous_advanced_scheduler_scope_cursor(
+            unit.cursor,
+            session_date=session,
+        )
+        ordinary_complete = (
+            False
+            if scope is None
+            else _close_window_complete(
+                unit.cursor,
+                cohort_id=scope["cohort_id"],
+                cutoff=calendar.session_close(session),
+                checked_at=now,
+            )
+        )
+    if scope is None:
+        state["finished"] = session
+        return False
+    if not ordinary_complete:
+        return False
+    with provider.transaction(APP_ROLE) as unit:
+        recovery = discover_advanced_window_recovery_cursor(
+            unit.cursor,
+            cohort_id=scope["cohort_id"],
+            cutoff=calendar.session_close(session),
+            checked_at=now,
+            retry_initial_backoff_seconds=int(
+                policy.retry_spacing.total_seconds()
+            ),
+            retry_max_backoff_seconds=int(
+                policy.retry_spacing.total_seconds()
+            ),
+            window_kind="session_close",
+        )
+        if recovery.complete:
+            state["finished"] = session
+            return False
+        if (
+            recovery.next_attempt >= policy.maximum_attempts
+            or now < recovery.retry_not_before
+        ):
+            if recovery.next_attempt >= policy.maximum_attempts:
+                state["finished"] = session
+            return False
+        scheduler_session = ensure_advanced_scheduler_session_cursor(
+            unit.cursor,
+            authorization_id=scope["authorization_id"],
+            ingress_plan_id=scope["plan_id"],
+            cohort_id=scope["cohort_id"],
+            session_date=session,
+            first_authorized_cutoff=calendar.session_close(session),
+            session_close_at=calendar.session_close(session),
+            drain_deadline=now + timedelta(seconds=policy.budget_seconds),
+            checked_at=now,
+        )
+        retry = ensure_advanced_window_retry_cursor(
+            unit.cursor,
+            scheduler_session.scheduler_session_id,
+            cohort_id=scope["cohort_id"],
+            cutoff=calendar.session_close(session),
+            attempt=recovery.next_attempt,
+            retry_not_before=now,
+            input_receipt=recovery.input_receipt,
+            portal_receipt=recovery.portal_receipt,
+            window_kind="session_close",
+        )
+    (window_runner or run_window)(
+        _window_arguments(
+            args,
+            scope,
+            session_date=session,
+            cutoff=calendar.session_close(session),
+            retry=retry,
+            completion_budget_seconds=policy.budget_seconds,
+            completed_session_recovery=True,
+            session_close_run_mode=policy.mode,
+            continuous_publication=policy.publishes,
+        )
+    )
+    state["next_check_at"] = now + policy.retry_spacing
+    return True
+
+
 def _retry_completion_budget(
     args,
     windows,
@@ -432,8 +680,12 @@ def _retry_completion_budget(
     attempt,
     now,
     drain_deadline,
+    completed_session=False,
 ) -> tuple[int, datetime]:
     """Bound retries before the next live slot and the session drain."""
+    if completed_session and now > drain_deadline:
+        budget = args.close_recovery_budget_seconds
+        return budget, now + timedelta(seconds=budget)
     cap = drain_deadline
     if attempt > 0:
         next_live = min(
@@ -518,6 +770,7 @@ def main(
     next_progress_check_at = None
     pending_retry_not_before = None
     completed_session_recovery = {}
+    session_close_recovery = {}
     superseded_retries: set = set()  # P0-5: (cohort, cutoff, mode) already recorded
     # R78 (Nov 14): the daily products job (REALTIME_V2_DAILY_PRODUCTS=STRATEGIES|JOB), a separate limited process
     # started between windows; unset, the launcher does nothing.
@@ -542,10 +795,24 @@ def main(
                     ),
                 )
                 session_date = lifecycle.target_session_date
+                close_complete = (
+                    _session_close_window_complete
+                    if args.session_close_policy.mode == SESSION_CLOSE_ON
+                    else _close_window_complete
+                )
+                if _run_session_close(
+                    provider,
+                    args,
+                    calendar,
+                    lifecycle=lifecycle,
+                    now=now,
+                    state=session_close_recovery,
+                ):
+                    continue
                 daily_products.tick(now, lambda at, lifecycle=lifecycle: discover_due_work(
                     provider, lifecycle=lifecycle, calendar=calendar, now=at,
                     load_scope=load_continuous_advanced_scheduler_scope_cursor,
-                    recovery_complete=_close_window_complete, app_role=APP_ROLE,
+                    recovery_complete=close_complete, app_role=APP_ROLE,
                 ))
                 if _recover_completed_session_window(
                     provider,
@@ -949,6 +1216,12 @@ def main(
                             retry_cap
                             if recovery.next_attempt > 0
                             else None
+                        ),
+                        ordinary_close_window=(
+                            args.session_close_policy.mode
+                            == SESSION_CLOSE_ON
+                            and window.cutoff
+                            == calendar.session_close(session_date)
                         ),
                     )
                 )

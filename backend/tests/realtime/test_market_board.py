@@ -267,3 +267,86 @@ def test_market_board_route_reads_every_member_in_one_bulk_load():
     assert board["seasonality"]["SPY"]["observations"] > 0
     # two bar reads for the whole cohort, once: not one per member, and not again for the second request
     assert bulk == [("1d", "ADJUSTED", len(instruments)), ("1mo", "ADJUSTED", len(instruments))]
+
+
+# Dec 2 2026 (user): the market regime block.
+
+def _regime_board(spy, qqq=None, stocks=None):
+    """A board with SPY (and optionally QQQ and stocks) on the given closes; the summary row is each one's last close."""
+    series = {"SPY": spy, **({"QQQ": qqq} if qqq else {}), **(stocks or {})}
+    rows = [row(ticker, "ETF" if ticker in ("SPY", "QQQ") else "Financials", closes[-1]) for ticker, closes in series.items()]
+    return build_market_board(summary(rows), {ticker: daily(closes) for ticker, closes in series.items()}, {})
+
+
+def test_regime_trend_counts_the_sessions_since_the_cross_and_says_when_it_cannot_see_further():
+    rising = growth(0.001, 260)
+    market = _regime_board(rising)["regime"]["markets"][0]
+    assert market["ticker"] == "SPY" and market["label"] == "S&P 500"
+    trend = market["trend"]
+    # the 200-session average exists from the 200th session on: 61 sessions, all above, the cross is not in view
+    assert trend["above"] is True and trend["sessions"] == 61 and trend["complete"] is False
+    assert trend["distance"] == pytest.approx(rising[-1] / (sum(rising[-200:]) / 200) - 1, abs=1e-6)
+    assert len(market["average_series"]) == 252 and market["average_series"][-61] is not None
+    assert market["average_series"][-62] is None
+    # Dec 5 (user): the 20- and 50-day averages ride with the 200-day.
+    for days in (20, 50):
+        line = market[f"average{days}_series"]
+        assert len(line) == 252 and line[-1] == pytest.approx(sum(rising[-days:]) / days, abs=1e-3)
+
+    fell = rising[:250] + [rising[249] * 0.80] * 10  # ten sessions below after a long run above
+    trend = _regime_board(fell)["regime"]["markets"][0]["trend"]
+    assert trend["above"] is False and trend["sessions"] == 10 and trend["complete"] is True
+    assert trend["since"] == sessions(260)[250].isoformat()
+
+
+def test_regime_needs_two_hundred_sessions_for_the_trend_and_enough_for_the_usual_move():
+    short = _regime_board(growth(0.001, 100))["regime"]["markets"][0]
+    assert short["trend"] is None
+    assert short["day"]["state"] is None and short["day"]["usual_move"] is None and short["day"]["sessions"] == 98
+    assert short["typical_move"] == {"calm": None, "volatile": None, "calm_sessions": 0, "volatile_sessions": 0}
+
+
+def test_regime_day_is_volatile_when_the_move_is_larger_than_the_usual_move_before_it():
+    closes = [100.0]
+    for index in range(1, 200):  # alternating moves of 0.2% and 0.4%: the usual (median) size sits between them
+        closes.append(closes[-1] * (1.002 if index % 2 else 0.996))
+    calm = _regime_board(closes + [closes[-1] * 1.001])["regime"]["markets"][0]["day"]
+    assert calm["state"] == "CALM" and calm["move"] == pytest.approx(0.001, abs=1e-6)
+    assert 0.002 <= calm["usual_move"] <= 0.004 and calm["sessions"] == 199
+    wild = _regime_board(closes + [closes[-1] * 0.97])["regime"]["markets"][0]
+    assert wild["day"]["state"] == "VOLATILE" and wild["day"]["move"] == pytest.approx(-0.03, abs=1e-6)
+    # today is not in its own yardstick, and not in the typical sizes either
+    assert wild["day"]["usual_move"] == calm["usual_move"]
+    assert wild["typical_move"]["volatile"] == pytest.approx(0.004, abs=2e-4)
+    assert wild["typical_move"]["calm"] == pytest.approx(0.002, abs=2e-4)
+
+
+def test_regime_reads_every_broad_index_against_the_first_benchmarks_days():
+    closes = [100.0]
+    for index in range(1, 200):
+        closes.append(closes[-1] * (1.002 if index % 2 else 0.996))
+    doubled = [100.0]
+    for index in range(1, 200):  # QQQ moves twice as far on the same days
+        doubled.append(doubled[-1] * (1.004 if index % 2 else 0.992))
+    regime = _regime_board(closes, doubled)["regime"]
+    assert regime["reference"] == "SPY" and [market["ticker"] for market in regime["markets"]] == ["SPY", "QQQ"]
+    qqq = regime["markets"][1]["typical_move"]
+    assert qqq["volatile"] == pytest.approx(0.008, abs=4e-4) and qqq["calm"] == pytest.approx(0.004, abs=4e-4)
+    assert qqq["calm_sessions"] + qqq["volatile_sessions"] == regime["markets"][0]["typical_move"]["calm_sessions"] \
+        + regime["markets"][0]["typical_move"]["volatile_sessions"]
+
+
+def test_breadth_history_carries_the_share_above_the_two_hundred_session_average():
+    up, down = growth(0.001, 260), growth(-0.001, 260)
+    board = _regime_board(growth(0.0005, 260), stocks={"JPM": up, "GS": down, "MS": up})
+    history = board["breadth"]["history"]
+    assert history[-1]["above_average200"] == pytest.approx(2 / 3, abs=1e-4)
+    assert history[-1]["above_average50"] == pytest.approx(2 / 3, abs=1e-4)
+    assert board["definitions"]["regime_average"] == 200 and board["definitions"]["usual_move_minimum"] == 120
+    young = _regime_board(growth(0.0005, 120), stocks={"JPM": growth(0.001, 120)})
+    assert young["breadth"]["history"][-1]["above_average200"] is None
+
+
+def test_regime_is_absent_without_a_benchmark():
+    board = build_market_board(summary([row("JPM", "Financials", 10.0)]), {"JPM": daily(growth(0.001))}, {})
+    assert board["regime"] is None

@@ -608,7 +608,11 @@ test('column picker groups separate momentum liquidity trend and context without
   for (const [group, fields] of Object.entries(expected)) {
     for (const field of fields) assert.equal(model.screeningColumnGroup(field, { group: 'Catalog group' }), group)
   }
-  assert.equal(model.screeningColumnGroup('realized_volatility_21', { group: 'Volatility / structure' }), 'Volatility / structure')
+  // Dec 6: realized volatility sits with ATR % in its own group.
+  assert.equal(model.screeningColumnGroup('realized_volatility_21', { group: 'Volatility / structure' }), 'Volatility')
+  assert.equal(model.screeningColumnGroup('atr_pct_14'), 'Volatility')
+  assert.equal(model.screeningColumnGroup('sector'), 'Company & calendar')
+  assert.equal(model.screeningColumnGroup('rsi_14'), 'Momentum')
   assert.equal(model.screeningColumnGroup('future_field'), 'Other')
 })
 
@@ -617,7 +621,7 @@ test('column presets expose only available facts and never mutate a screen rule 
   const original = structuredClone(predicate)
   const screenColumns = ['ticker', 'price', 'discovery_state']
   const presets = model.screeningColumnPresets(builtInCatalog, screenColumns)
-  assert.deepEqual(Object.values(presets).map(preset => preset.label), ['Screen default', 'Overview', 'Trend', 'Momentum', 'Liquidity'])
+  assert.deepEqual(Object.values(presets).map(preset => preset.label), ['Screen default', 'Overview', 'Indicators', 'Trend', 'Momentum', 'Liquidity'])
   assert.ok(Object.values(presets).every(preset => preset.columns.includes('ticker')))
   assert.equal(presets.trend.columns.includes('vs_sma200'), false)
   assert.equal(model.selectedScreeningColumnPreset([...presets.momentum.columns], presets), 'momentum')
@@ -638,7 +642,8 @@ test('all presets and built-ins preserve the fixed prefix without enabling optio
   }
   assert.equal(model.selectedScreeningColumnPreset(model.DEFAULT_COLUMNS, presets), 'screen')
   assert.ok(presets.momentum.columns.indexOf('momentum_12_1') >= model.DEFAULT_COLUMNS.length)
-  assert.deepEqual(presets.overview.columns, model.DEFAULT_COLUMNS)
+  // Dec 6: Overview adds relative volume and, where the catalog serves them, RSI, 52-week distance, sector and earnings.
+  assert.deepEqual(presets.overview.columns, [...model.DEFAULT_COLUMNS, 'relative_volume_20'])
 })
 
 test('custom screen layouts can retain optional candle occurrences', () => {

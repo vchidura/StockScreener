@@ -1,26 +1,28 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react'
 import { keepPreviousData, useQueries, useQuery } from '@tanstack/react-query'
-import { Link, useSearchParams } from 'react-router-dom'
-import { Activity, AlertTriangle, BarChart3, CalendarRange, Compass, Database, Info, Layers, LineChart, ListOrdered, Radio, Waves } from 'lucide-react'
+import { Link, Navigate, useSearchParams } from 'react-router-dom'
+import { AlertTriangle, BarChart3, Database, Gauge, Info, Radio, Target, Waves } from 'lucide-react'
 import {
-  getChartData, getMarketBoard, getOptionsTide, getStockResearchBoard,
-  type MarketBoardInstrument, type MarketBoardResponse, type MarketBoardSeasonality,
+  getChartData, getIndexVolatility, getMarketBoard, getOptionsTide,
+  type IndexVolatilityRead, type MarketBoardInstrument, type MarketBoardResponse, type MarketBoardSeasonality,
 } from '../services/api'
 import { usePublishPageContext } from '../layout/pageContext'
 import {
-  MONTHS, STATE_LABELS, WEEKDAYS, buildTide, formatClock, formatCompact, formatDollars, formatPercent, formatPoints, formatPrice,
-  formatSession, formatShare, indexed, isNumber, niceTicks, polarity, scaleEnd, spread,
+  MONTHS, buildTide, formatClock, formatCompact, formatDollars, formatPercent, formatPoints,
+  formatSession, formatShare, isNumber, niceTicks, polarity, regimeScore,
 } from './marketBoardModel'
 import './OptionsFlowPage.css'
 import './OptionsOverviewPage.css'
 import './MarketConditionsPage.css'
 import { INDEX_BAND_NAMES, INDEX_BAND_NOTE, IndexBandCells, useIndexBand } from './IndexBand'
+import { EXPECTED_MOVE_NAMES, ExpectedMovesChart, ExpectedMovesLegend, ExpectedMovesTable, useExpectedMoves } from './ExpectedMoves'
+import type { ExpectedMovePeriod } from '../services/api'
 
-const RANGES = [{ value: '21', label: '1M' }, { value: '63', label: '3M' }, { value: '126', label: '6M' }, { value: '251', label: '1Y' }] as const
+export const RANGES = [{ value: '21', label: '1M' }, { value: '63', label: '3M' }, { value: '126', label: '6M' }, { value: '251', label: '1Y' }] as const
 const SERIES_COLORS: Record<string, string> = { SPY: 'var(--mb-spy)', QQQ: 'var(--mb-qqq)' }
-const FOCUS_COLOR = 'var(--mb-focus)'
-const colorOf = (key: string) => SERIES_COLORS[key] ?? FOCUS_COLOR
-const nameOf = (item: MarketBoardInstrument) => item.ticker ?? item.label
+export const FOCUS_COLOR = 'var(--mb-focus)'
+export const colorOf = (key: string) => SERIES_COLORS[key] ?? FOCUS_COLOR
+export const nameOf = (item: MarketBoardInstrument) => item.ticker ?? item.label
 
 export function useElementWidth<T extends HTMLElement>() {
   const ref = useRef<T | null>(null)
@@ -67,7 +69,7 @@ export const Swatch = ({ color, line = true }: { color: string; line?: boolean }
 /** The widest bar a TimeChart draws (px), so a few early-session bars do not fill the plot. */
 export const MAX_BAR_WIDTH = 24
 
-type Line = { key: string; name: string; color: string; values: Array<number | null> }
+type Line = { key: string; name: string; color: string; values: Array<number | null>; dashed?: boolean; dash?: string }
 type Panel = {
   key: string; title: string; height: number; format: (value: number) => string; zero?: boolean
   lines?: Line[]; bars?: { name: string; values: Array<number | null> }
@@ -142,7 +144,7 @@ export function TimeChart({ labels, panels, tick, describe, ariaLabel }: {
                 path += `${drawing ? 'L' : 'M'}${x(index).toFixed(1)},${y(value).toFixed(1)}`
                 drawing = true
               })
-              return <path key={line.key} className="mb-line" d={path} style={{ stroke: line.color }} />
+              return <path key={line.key} className={line.dashed ? 'mb-line mb-line--reference' : 'mb-line'} d={path} style={{ stroke: line.color, ...(line.dash ? { strokeDasharray: line.dash } : {}) }} />
             })}
             {ends.map(end => (
               <g key={end.line.key}>
@@ -190,138 +192,6 @@ export function Diverging({ value, end, points = false }: { value: number | null
   )
 }
 
-function Range52({ item }: { item: MarketBoardInstrument }) {
-  const position = item.range252?.position
-  if (!isNumber(position)) return <span className="mb-faint">—</span>
-  return (
-    <span className="mb-range" title={`52-week range ${formatPrice(item.range252?.low)} to ${formatPrice(item.range252?.high)}`}>
-      <span className="mb-range__track"><i style={{ left: `${position * 100}%` }} /></span>
-      <small>{formatShare(position)}</small>
-    </span>
-  )
-}
-
-function RotationMap({ items, benchmark, focusKey, onFocus }: {
-  items: MarketBoardInstrument[]; benchmark: string; focusKey: string; onFocus: (key: string) => void
-}) {
-  const [ref, width] = useElementWidth<HTMLDivElement>()
-  const [hover, setHover] = useState<string | null>(null)
-  const points = items.flatMap(item => {
-    const rotation = item.rotation?.[benchmark]
-    const last = rotation?.trail[rotation.trail.length - 1]
-    return rotation && last ? [{ item, rotation, x: last.strength, y: last.change }] : []
-  })
-  const focus = points.find(point => point.item.key === focusKey)
-  // The scale follows the latest points; an older trail step outside it is clipped at the plot edge.
-  const all = points.map(point => [point.x, point.y])
-  const endX = Math.max(0.005, ...all.map(pair => Math.abs(pair[0]))) * 1.18
-  const endY = Math.max(0.005, ...all.map(pair => Math.abs(pair[1]))) * 1.18
-  const height = Math.max(260, Math.min(400, Math.round(width * 0.66)))
-  const box = { left: 50, right: 16, top: 12, bottom: 34 }
-  const plotWidth = Math.max(10, width - box.left - box.right)
-  const plotHeight = height - box.top - box.bottom
-  const x = (value: number) => box.left + (value + endX) / (2 * endX) * plotWidth
-  const y = (value: number) => box.top + (endY - value) / (2 * endY) * plotHeight
-  const shown = points.find(point => point.item.key === hover)
-  const corner = (text: string, right: boolean, top: boolean) => (
-    <text className="mb-quadrant" x={right ? box.left + plotWidth - 6 : box.left + 6} y={top ? box.top + 13 : box.top + plotHeight - 6} textAnchor={right ? 'end' : 'start'}>{text}</text>
-  )
-  if (!points.length) return <div ref={ref}><p className="ov-empty">Rotation needs 45 stored daily sessions for these rows and for {benchmark}; none have them yet.</p></div>
-  return (
-    <div className="ov-chart mb-chart" ref={ref}>
-      {width > 0 && <svg width={width} height={height} role="img"
-        aria-label={`Rotation map against ${benchmark}: strength over 20 sessions across, its change over 5 sessions up`}>
-        <rect className="mb-quadrant-fill mb-quadrant-fill--lead" x={x(0)} y={box.top} width={box.left + plotWidth - x(0)} height={y(0) - box.top} />
-        <rect className="mb-quadrant-fill mb-quadrant-fill--lag" x={box.left} y={y(0)} width={x(0) - box.left} height={box.top + plotHeight - y(0)} />
-        {niceTicks(-endX, endX, 4).map(value => (
-          <g key={`x${value}`} className={value === 0 ? 'ov-axis ov-axis--zero' : 'ov-axis'}>
-            <line x1={x(value)} x2={x(value)} y1={box.top} y2={box.top + plotHeight} />
-            <text x={x(value)} y={box.top + plotHeight + 13} textAnchor="middle">{formatPoints(value, 1)}</text>
-          </g>
-        ))}
-        {niceTicks(-endY, endY, 4).map(value => (
-          <g key={`y${value}`} className={value === 0 ? 'ov-axis ov-axis--zero' : 'ov-axis'}>
-            <line x1={box.left} x2={box.left + plotWidth} y1={y(value)} y2={y(value)} />
-            <text x={box.left - 6} y={y(value) + 3} textAnchor="end">{formatPoints(value, 1).replace(' pp', '')}</text>
-          </g>
-        ))}
-        {corner(STATE_LABELS.LEADING_STRENGTHENING, true, true)}
-        {corner(STATE_LABELS.LAGGING_IMPROVING, false, true)}
-        {corner(STATE_LABELS.LEADING_WEAKENING, true, false)}
-        {corner(STATE_LABELS.LAGGING_DETERIORATING, false, false)}
-        <text className="ov-axis-label" x={box.left + plotWidth / 2} y={height - 4} textAnchor="middle">20-session return minus {benchmark} (pp) →</text>
-        <clipPath id="mb-rotation-plot"><rect x={box.left} y={box.top} width={plotWidth} height={plotHeight} /></clipPath>
-        {focus && focus.rotation.trail.length > 1 && <g clipPath="url(#mb-rotation-plot)">
-          <polyline className="mb-trail" points={focus.rotation.trail.map(step => `${x(step.strength).toFixed(1)},${y(step.change).toFixed(1)}`).join(' ')} />
-          {focus.rotation.trail.slice(0, -1).map(step => <circle key={step.session} className="mb-trail-dot" cx={x(step.strength)} cy={y(step.change)} r={2.5} />)}
-        </g>}
-        {points.map(point => {
-          const isFocus = point.item.key === focusKey
-          const flip = x(point.x) > box.left + plotWidth - 70
-          return (
-            <g key={point.item.key} className={`mb-point${isFocus ? ' is-focus' : ''}${hover === point.item.key ? ' is-hover' : ''}`} role="button" tabIndex={0}
-              aria-label={`${nameOf(point.item)}: ${STATE_LABELS[point.rotation.state]}, strength ${formatPoints(point.x)}, change ${formatPoints(point.y)}. Select to focus.`}
-              onPointerEnter={() => setHover(point.item.key)} onPointerLeave={() => setHover(null)} onFocus={() => setHover(point.item.key)} onBlur={() => setHover(null)}
-              onClick={() => onFocus(point.item.key)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onFocus(point.item.key) } }}>
-              <circle className="mb-point__hit" cx={x(point.x)} cy={y(point.y)} r={12} />
-              <circle className="mb-point__dot" cx={x(point.x)} cy={y(point.y)} r={isFocus ? 6 : 4.5} />
-              <text x={x(point.x) + (flip ? -9 : 9)} y={y(point.y) + 3} textAnchor={flip ? 'end' : 'start'}>{point.item.ticker ?? point.item.label.replace(/^IT - /, '')}</text>
-            </g>
-          )
-        })}
-      </svg>}
-      {shown && (
-        <div className="ov-tooltip mb-tooltip" style={{ left: Math.max(0, Math.min(width - 224, x(shown.x) + 14)), top: Math.max(0, y(shown.y) - 70) }}>
-          <strong>{nameOf(shown.item)}<small>{shown.item.ticker ? shown.item.label : `${shown.item.members?.length ?? 0} stocks`}</small></strong>
-          <span>{STATE_LABELS[shown.rotation.state]}</span>
-          <span>20 sessions vs {benchmark}<b>{formatPoints(shown.x)}</b></span>
-          <span>Change over 5 sessions<b>{formatPoints(shown.y)}</b></span>
-        </div>
-      )}
-    </div>
-  )
-}
-
-function SeasonHeatmap({ rows, seasonality, metric, focusTicker, onFocus }: {
-  rows: MarketBoardInstrument[]; seasonality: Record<string, MarketBoardSeasonality>; metric: 'average' | 'positive_fraction'
-  focusTicker: string | null; onFocus: (key: string) => void
-}) {
-  const listed = rows.filter(item => item.ticker && seasonality[item.ticker]?.observations)
-  const cells = listed.flatMap(item => seasonality[item.ticker as string].months.map(month => month[metric])).filter(isNumber)
-  const end = metric === 'average' ? scaleEnd(cells) : 0.5
-  const current = listed.length ? seasonality[listed[0].ticker as string].current.month : 0
-  if (!listed.length) return <p className="ov-empty">No stored monthly history for these rows.</p>
-  return (
-    <div className="ov-heatmap mb-heatmap">
-      <table>
-        <thead><tr><th className="ov-heatmap__corner">Ticker</th>
-          {MONTHS.map((name, index) => <th key={name} className={index + 1 === current ? 'is-current' : ''}>{name}{index + 1 === current && <small>now</small>}</th>)}
-        </tr></thead>
-        <tbody>{listed.map(item => {
-          const season = seasonality[item.ticker as string]
-          return (
-            <tr key={item.key} className={item.ticker === focusTicker ? 'is-spot' : ''}>
-              <th scope="row"><button type="button" className="mb-rowlink" onClick={() => onFocus(item.key)} title={`${item.label} · focus the page on ${item.ticker}`}>{item.ticker}</button></th>
-              {season.months.map(month => {
-                const value = month[metric]
-                if (!isNumber(value)) return <td key={month.month} className="ov-cell ov-cell--empty">—</td>
-                const signed = metric === 'average' ? value : value - 0.5
-                const strength = end > 0 ? Math.min(1, Math.abs(signed) / end) : 0
-                const style: CSSProperties = { background: `color-mix(in srgb, var(${signed >= 0 ? '--tm-pos' : '--tm-neg'}) ${Math.round(8 + 52 * strength)}%, var(--tm-surface))` }
-                return (
-                  <td key={month.month} className={`ov-cell${month.month === current ? ' is-current' : ''}`} style={style}
-                    title={`${item.ticker} ${MONTHS[month.month - 1]}: average ${formatPercent(month.average)}, median ${formatPercent(month.median)}, up ${Math.round((month.positive_fraction ?? 0) * month.observations)} of ${month.observations} years, best ${formatPercent(month.best)}, worst ${formatPercent(month.worst)}`}>
-                    {metric === 'average' ? formatPercent(value, 1) : formatShare(value)}
-                  </td>
-                )
-              })}
-            </tr>
-          )
-        })}</tbody>
-      </table>
-    </div>
-  )
-}
 
 export function SeasonProfile({ ticker, season }: { ticker: string; season: MarketBoardSeasonality }) {
   const [ref, width] = useElementWidth<HTMLDivElement>()
@@ -377,15 +247,88 @@ export function SeasonProfile({ ticker, season }: { ticker: string; season: Mark
   )
 }
 
-type StockSort = 'ticker' | 'return1' | 'r5' | 'r20' | 'r60' | 'beta' | 'correlation' | 'volatility' | 'volume' | 'range'
-
-function boardRead(board: MarketBoardResponse, benchmark: string, sectors: MarketBoardInstrument[]) {
+/** Dec 2 (user): the regime the rest of the page sits inside. Dec 5 (user, third look: the chart already shows the
+    averages, and a table of attributes took too much room): one compact card per broad index with only what the chart
+    does not show at a glance - its side of the long average and for how long, the 50/200 cross, the distance from its
+    52-week high, where its volatility sits in the year, today's move against its usual move, implied volatility, and
+    its 20 sessions against SPY. Selecting a card charts that index. Every state is a word with its number. */
+function MarketRegime({ board, sessions, rangeLabel, shown, onShow, volatility }: {
+  board: MarketBoardResponse; sessions: number; rangeLabel: string; shown: string; onShow: (ticker: string) => void
+  volatility: Record<string, IndexVolatilityRead | undefined>
+}) {
+  const regime = board.regime
+  if (!regime?.markets.length) return null
+  const average = board.definitions.regime_average ?? 200
+  const minimum = board.definitions.usual_move_minimum ?? 120
+  const market = regime.markets.find(item => item.ticker === shown) ?? regime.markets[0]
   const byKey = new Map(board.instruments.map(item => [item.key, item]))
-  const market = byKey.get(benchmark)
-  const ranked = sectors.filter(item => isNumber(item.relative?.[benchmark]?.['20']))
-    .sort((left, right) => (right.relative?.[benchmark]?.['20'] as number) - (left.relative?.[benchmark]?.['20'] as number))
-  return { market, strongest: ranked[0], weakest: ranked.length > 1 ? ranked[ranked.length - 1] : undefined }
+  const labels = board.calendar.slice(-(sessions + 1))
+  const closes = (byKey.get(market.ticker)?.series ?? []).slice(-(sessions + 1))
+  const averages = market.average_series.slice(-(sessions + 1))
+  // Dec 5 (user): the 20- and 50-day averages as on Stocks Research (20 solid, 50 dashed, 200 dotted).
+  const shortAverages = ([[20, market.average20_series], [50, market.average50_series]] as const)
+    .filter(([, values]) => values?.some(isNumber))
+    .map(([days, values]) => ({ key: `average${days}`, name: `${days}-day`, color: 'var(--tm-muted)', values: (values ?? []).slice(-(sessions + 1)), dash: days === 50 ? '6 3' : undefined }))
+  const shares = new Map((board.breadth?.history ?? []).map(row => [row.session, row.above_average200 ?? null]))
+  const breadthValues = labels.map(label => shares.get(label) ?? null)
+  const live = Boolean(board.bar_date && board.bar_date < board.session)
+  const panels = [
+    { key: 'price', title: `${market.ticker} close and its ${shortAverages.length ? `${shortAverages.map(line => line.name.replace('-day', '')).join(', ')} and ` : ''}${average}-day averages`, height: 170, format: (value: number) => value.toFixed(0),
+      lines: [
+        { key: 'close', name: market.ticker, color: colorOf(market.ticker), values: closes },
+        ...shortAverages,
+        { key: 'average', name: `${average}-day`, color: 'var(--tm-ink)', values: averages, dashed: true, dash: '2 3' },
+      ] },
+    ...(breadthValues.some(isNumber) ? [{
+      key: 'breadth', title: `Tracked stocks above their own ${average}-day average`, height: 84, format: (value: number) => formatShare(value),
+      lines: [{ key: 'share', name: 'Share', color: FOCUS_COLOR, values: breadthValues }],
+    }] : []),
+  ]
+  return (
+    <Section icon={<Gauge size={17} />} title="Market regime"
+      detail={`Each broad index against its ${average}-day average, its distance from the high, and how volatile it is · select one to chart it`}>
+      <div className="mb-regime-cards" role="group" aria-label="Market regime by index">
+        {regime.markets.map(item => {
+          const score = regimeScore(item.ticker, byKey.get(item.ticker)?.series ?? [], board.calendar,
+            { 20: item.average20_series, 50: item.average50_series, 200: item.average_series }, item.day?.state ?? null, minimum)
+          const iv = volatility[item.ticker]?.current
+          const vsSpy = item.ticker === 'SPY' ? null : byKey.get(item.ticker)?.relative?.SPY?.['20'] ?? null
+          const day = item.day
+          const times = day?.usual_move ? Math.abs(day.move) / day.usual_move : null
+          const facts: Array<{ key: string; text: string; tone?: string; title: string }> = [
+            ...(score.cross ? [{ key: 'cross', text: `50-day ${score.cross.above ? 'above' : 'below'} 200-day${score.cross.since ? ` since ${formatSession(score.cross.since)}` : ''}`,
+              tone: score.cross.above ? 'mb-up' : 'mb-down', title: score.cross.since ? `Crossed on ${formatSession(score.cross.since, true)}` : `For all ${score.cross.sessions} sessions the stored averages cover` }] : []),
+            ...(isNumber(score.drawdown) ? [{ key: 'high', text: score.drawdown > -0.005 ? 'At its 52-week high' : `${formatShare(-score.drawdown, 1)} off its high`,
+              tone: score.drawdown > -0.005 ? 'mb-up' : undefined, title: 'Close against the highest close of the stored year' }] : []),
+            ...(score.volatility.band && isNumber(score.volatility.below) ? [{ key: 'vol', text: `Volatility ${score.volatility.band.toLowerCase()} · HV ${formatShare(score.volatility.now, 0)}`,
+              tone: score.volatility.band === 'HIGH' ? 'mb-warn' : undefined, title: `20-day historic volatility, higher than ${formatShare(score.volatility.below)} of the last ${score.volatility.count} sessions` }] : []),
+            ...(day?.state ? [{ key: 'day', text: `${live ? 'Today' : 'Session'} ${formatPercent(day.move)}${isNumber(times) ? ` · ${times.toFixed(1)}× usual` : ''}`,
+              tone: day.state === 'VOLATILE' ? 'mb-warn' : undefined, title: `${day.state === 'VOLATILE' ? 'Volatile' : 'Calm'} session: its move against the median size of its moves before it (${formatShare(day.usual_move, 2)}); ${score.volatileSessions.count} of the last ${score.volatileSessions.of} sessions were volatile` }] : []),
+            ...(iv ? [{ key: 'iv', text: `IV ${formatShare(iv.iv, 1)} · rank ${formatShare(volatility[item.ticker]?.lookback.iv_rank)}`, title: '30-day at-the-money implied volatility and its rank over 252 sessions' }] : []),
+            ...(isNumber(vsSpy) ? [{ key: 'spy', text: `${formatPoints(vsSpy, 1)} vs SPY`, tone: polarity(vsSpy), title: `${item.ticker}'s 20-session return minus SPY's` }] : []),
+          ]
+          return (
+            <button key={item.ticker} type="button" className={`mb-regime-card${item.ticker === market.ticker ? ' is-selected' : ''}`} aria-pressed={item.ticker === market.ticker} onClick={() => onShow(item.ticker)}>
+              <span className="mb-regime-card__name"><strong>{item.ticker}</strong>{item.label}</span>
+              {item.trend
+                ? <span className={`mb-regime-card__trend ${item.trend.above ? 'mb-up' : 'mb-down'}`}>{item.trend.above ? '▲' : '▼'} {formatShare(Math.abs(item.trend.distance), 1)} {item.trend.above ? 'above' : 'below'} the {average}-day
+                    <small>{item.trend.complete ? '' : 'at least '}{item.trend.sessions} session{item.trend.sessions === 1 ? '' : 's'}</small></span>
+                : <span className="mb-regime-card__trend mb-faint">{average}-day needs {average} sessions</span>}
+              <span className="mb-regime-card__facts">{facts.map(fact => <i key={fact.key} className={fact.tone} title={fact.title}>{fact.text}</i>)}</span>
+            </button>
+          )
+        })}
+      </div>
+      {averages.some(isNumber)
+        ? <TimeChart labels={labels} tick={label => formatSession(label)} describe={label => formatSession(label, true)}
+            ariaLabel={`${market.ticker} close against its 20-, 50- and ${average}-day averages over ${rangeLabel}, and the share of tracked stocks above their own ${average}-day average`}
+            panels={panels} />
+        : <p className="ov-empty">The {average}-day average needs {average} stored daily sessions ({board.daily_sessions} stored).</p>}
+      <div className="ov-chart-foot"><span>Hover a fact for its definition. A regime is context for every other read on this page, not a signal.</span></div>
+    </Section>
+  )
 }
+
 
 export default function MarketConditionsPage() {
   const [params, setParams] = useSearchParams()
@@ -394,125 +337,99 @@ export default function MarketConditionsPage() {
     next.set(name, value)
     return next
   }, { replace: true })
-  const [heatMetric, setHeatMetric] = useState<'average' | 'positive_fraction'>('average')
-  const [heatRows, setHeatRows] = useState<'market' | 'stocks'>('market')
-  const [stockSort, setStockSort] = useState<StockSort>('r20')
-  const [descending, setDescending] = useState(true)
-  const [stockScope, setStockScope] = useState<'all' | 'sector'>('all')
+  const [movePeriods, setMovePeriods] = useState<ExpectedMovePeriod[]>(['daily', 'weekly', 'monthly'])
 
-  const query = useQuery({ queryKey: ['market-board'], queryFn: getMarketBoard, staleTime: 60_000, refetchInterval: 60_000, placeholderData: keepPreviousData })
-  // Nov 26 (user): trend mix, volatility and strategy setups for the tiles, from the Stocks Research board (built once per
-  // session and kept in the API's memory; the same query All Tickers and Stocks Research use). A failed read leaves the
-  // three tiles saying so; nothing else on the page depends on it.
-  const researchQuery = useQuery({ queryKey: ['stock-research-board'], queryFn: getStockResearchBoard, staleTime: 300_000, retry: false, placeholderData: keepPreviousData })
-  const research = researchQuery.data
-  const researchStocks = useMemo(() => (research?.rows ?? []).filter(row => row.kind === 'STOCK'), [research])
+  const query = useQuery({ queryKey: ['market-board'], queryFn: getMarketBoard, staleTime: 60_000, placeholderData: keepPreviousData })
   const board = query.data
   const instruments = useMemo(() => board?.instruments ?? [], [board])
   const byKey = useMemo(() => new Map(instruments.map(item => [item.key, item])), [instruments])
   const benchmarks = board?.benchmarks ?? []
-  const benchmark = benchmarks.includes(params.get('bench') ?? '') ? params.get('bench') as string : benchmarks[0] ?? 'SPY'
+  // Dec 5 (user): one Index control (SPY / QQQ / IWM, the regime's broad indexes) drives the summary, the volatility tiles,
+  // the regime chart, expected moves and the default tides. `bench` is read for addresses made before it existed. Sector
+  // rankings need a yardstick with relative returns (SPY / QQQ), so IWM ranks sectors against the first one.
+  const indexNames = board?.regime?.markets.length ? board.regime.markets.map(item => item.ticker) : benchmarks
+  const index = [params.get('index'), params.get('bench')].find(name => name && indexNames.includes(name)) ?? indexNames[0] ?? 'SPY'
+  const tideIndexName = (pick: string | null) => (pick && indexNames.includes(pick) ? pick : index)
+  // Dec 5 (user, second look): each chart has its own SPY / QQQ / IWM picker, so a change needs no trip to the top. A chart
+  // starts on the Index (which drives the banner and the volatility tiles) and keeps its own pick until the Index changes.
+  const [regimeTicker, setRegimeTicker] = useState<string | null>(null)
+  const [moveTicker, setMoveTicker] = useState<string | null>(null)
+  const [tidePick, setTidePick] = useState<string | null>(null)
+  const [optionPick, setOptionPick] = useState<string | null>(null)
+  const moveNames = EXPECTED_MOVE_NAMES.filter(name => indexNames.includes(name))
+  const moveIndex = moveTicker ?? (moveNames.includes(index as typeof moveNames[number]) ? index : moveNames[0] ?? 'SPY')
+  const expectedMoves = useExpectedMoves(moveIndex)
   const range = RANGES.find(item => item.value === params.get('range'))?.value ?? '63'
-  const etfSectors = instruments.filter(item => item.kind === 'SECTOR_ETF')
-  const stockSectors = instruments.filter(item => item.kind === 'SECTOR')
-  // Sector ETFs are the sector rows; the average of tracked stocks stands in only when no sector ETF is tracked.
-  const sectorView = !etfSectors.length && stockSectors.length ? 'stocks' : 'etfs'
-  const sectors = sectorView === 'etfs' ? etfSectors : stockSectors
-  // The focus row is the sectors. SPY and QQQ are the yardsticks; other broad ETFs (IWM) are reference rows of the
-  // rotation map and the sector board, and can be charted from there like a stock.
-  const broad = instruments.filter(item => item.kind === 'BENCHMARK' && !benchmarks.includes(item.key))
-  const choices = [...broad, ...sectors]
-  const requested = byKey.get(params.get('focus') ?? '')
-  const focus = (requested && !benchmarks.includes(requested.key) ? requested : undefined) ?? sectors.find(item => item.series) ?? choices[0] ?? instruments[0]
-  const setFocus = (key: string) => { if (!benchmarks.includes(key)) setParam('focus', key) }
-  const shortName = (item: MarketBoardInstrument) => item.ticker ?? item.label.replace(/^IT - /, '')
-  const tideTicker = focus?.ticker ?? (focus?.proxy && byKey.get(focus.proxy)?.series ? focus.proxy : null) ?? benchmark
-  const seasonTicker = focus?.ticker && board?.seasonality[focus.ticker] ? focus.ticker
-    : focus?.proxy && board?.seasonality[focus.proxy] ? focus.proxy : benchmarks.find(name => board?.seasonality[name]) ?? null
+  // Dec 5 (user): sectors, rotation, seasonality, breadth history and the stocks table moved to Sector Performance. Both
+  // tides show the indexes only (user: no sector or stock tickers on this page).
+  const tideTicker = tideIndexName(tidePick)
+  // Dec 5 (user): implied and historic volatility of the index, with IV rank and percentile over 252 sessions. A failed
+  // read leaves the four tiles saying so; nothing else on the page depends on it.
+  const volatility = useQuery({ queryKey: ['index-volatility', index], queryFn: () => getIndexVolatility(index),
+    enabled: Boolean(board), staleTime: 300_000, retry: false, placeholderData: keepPreviousData })
+  // Dec 5 (user): the regime scorecard's implied-volatility row, one read per broad index (the tiles share the cache).
+  const regimeVolatility = useQueries({ queries: indexNames.map(name => ({ queryKey: ['index-volatility', name], queryFn: () => getIndexVolatility(name),
+    enabled: Boolean(board), staleTime: 300_000, retry: false })) })
 
   const tideTickers = [...new Set([tideTicker, ...benchmarks])]
   const intraday = useQueries({
     queries: tideTickers.map(ticker => ({
       queryKey: ['market-board-intraday', ticker], queryFn: () => getChartData(ticker, '1d', '5m'),
       // 5-minute bars change once per window, so each open page asks for them once per window, not once a minute.
-      enabled: Boolean(board), staleTime: 300_000, refetchInterval: 300_000, retry: 1,
+      enabled: Boolean(board), staleTime: 300_000, retry: 1,
     })),
   })
   const tide = useMemo(() => buildTide(
     Object.fromEntries(tideTickers.map((ticker, index) => [ticker, intraday[index]?.data])),
     Object.fromEntries(tideTickers.map(ticker => [ticker, byKey.get(ticker)])), tideTicker,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  ), [tideTickers.join(','), byKey, ...intraday.map(result => result.dataUpdatedAt)])
+  // Dec 5: one key for the bars' update times - a spread array changed size when the board's benchmarks arrived.
+  ), [tideTickers.join(','), byKey, intraday.map(result => result.dataUpdatedAt).join(',')])
 
-  // The options tide follows the focus when that ticker has stored prints, otherwise the yardstick; a pick overrides it.
-  const [optionChoice, setOptionChoice] = useState<string | null>(null)
-  const knownUnderlyers = useRef<string[]>([])
-  const optionUnderlyer = optionChoice ?? (knownUnderlyers.current.includes(tideTicker) ? tideTicker : benchmark)
+  const optionUnderlyer = tideIndexName(optionPick)
+  const setIndex = (value: string) => {
+    setRegimeTicker(null)
+    setMoveTicker(null)
+    setTidePick(null)
+    setOptionPick(null)
+    setParams(current => {
+      const next = new URLSearchParams(current)
+      next.set('index', value)
+      next.delete('bench')
+      next.delete('tide')   // an address from when the market tide had its own ticker
+      return next
+    }, { replace: true })
+  }
   const optionsTide = useQuery({
     queryKey: ['options-tide', optionUnderlyer], queryFn: () => getOptionsTide(optionUnderlyer),
-    enabled: Boolean(board), staleTime: 60_000, refetchInterval: 60_000, retry: false, placeholderData: keepPreviousData,
+    enabled: Boolean(board), staleTime: 60_000, retry: false, placeholderData: keepPreviousData,
   })
-  if (optionsTide.data?.underlyers.length) knownUnderlyers.current = optionsTide.data.underlyers
   // Nov 30 (user): SPY / QQQ only - the intraday band and the same-day call and put under the Options tide.
   const indexBand = useIndexBand(optionsTide.data?.underlyer ?? optionUnderlyer)
 
   usePublishPageContext({
-    // Nov 26 (user review): the page's lens (strength against SPY / QQQ) and its sections, in order.
-    eyebrow: 'Market · relative strength',
+    eyebrow: 'Market · conditions',
     title: 'Market Conditions',
-    detail: 'Each sector and tracked stock against SPY or QQQ: today’s tide, the trend over 1M to 1Y, sector rotation, breadth, and seasonality by month and weekday.',
+    detail: 'The backdrop for the session: SPY, QQQ and IWM against their long averages, the options-implied ranges, and today’s equity and options tide. Sectors and stocks are on Sector Performance.',
     status: [{ label: 'Session', value: board?.session ?? 'Unavailable' }],
   })
 
-  if (query.isLoading) return <div className="options-flow-page"><div className="flow-state"><Database size={20} /><div><strong>Loading market conditions</strong><span>Reading the stored daily and monthly bars of the tracked tickers.</span></div></div></div>
+  // Dec 5: links made before the split (the Market Board's sector cells, saved addresses) carried a sector focus.
+  if (params.has('focus')) return <Navigate to={`/sector-performance?${params}`} replace />
+  if (query.isLoading) return <div className="options-flow-page"><div className="flow-state"><Database size={20} /><div><strong>Loading market conditions</strong><span>Reading the stored daily bars of the tracked tickers.</span></div></div></div>
   if (!board) return <div className="options-flow-page"><div className="flow-state flow-state--warning" role="alert"><AlertTriangle size={20} /><div><strong>Market Conditions unavailable</strong>
     <span>{query.error instanceof Error ? query.error.message : 'The stored market board could not be read.'}</span>
     <button type="button" className="ov-link" onClick={() => void query.refetch()}>Try again</button></div></div></div>
-  if (!focus) return <div className="options-flow-page"><div className="flow-state" role="status"><Database size={20} /><div><strong>Awaiting the first market snapshot</strong><span>No tracked ticker has been published yet.</span></div></div></div>
 
   const sessions = Number(range)
   const rangeLabel = RANGES.find(item => item.value === range)?.label ?? ''
-  const labels = board.calendar.slice(-(sessions + 1))
-  const other = benchmarks.filter(name => name !== focus.key)
-  const lines = [focus, ...other.map(name => byKey.get(name)).filter((item): item is MarketBoardInstrument => Boolean(item))]
-    .map(item => ({ key: item.key, name: nameOf(item).replace(/^IT - /, ''), color: colorOf(item.key), values: indexed(item.series, sessions) }))
-  const against = focus.key === benchmark ? benchmarks.find(name => name !== benchmark) ?? benchmark : benchmark
-  const spreadValues = spread(lines[0].values, indexed(byKey.get(against)?.series, sessions))
-  const read = boardRead(board, benchmark, sectors)
+  const indexRow = byKey.get(index)
+  const regimeMarket = board.regime?.markets.find(item => item.ticker === index) ?? board.regime?.markets[0]
   const breadth = board.breadth
-  const stocks = instruments.filter(item => item.kind === 'STOCK' && (stockScope === 'all' || item.sector_key === focus.sector_key))
-  const sortValue = (item: MarketBoardInstrument): number | string | null => stockSort === 'ticker' ? item.key
-    : stockSort === 'return1' ? item.return1 : stockSort === 'r5' ? item.relative?.[benchmark]?.['5'] ?? null
-      : stockSort === 'r20' ? item.relative?.[benchmark]?.['20'] ?? null : stockSort === 'r60' ? item.relative?.[benchmark]?.['60'] ?? null
-        : stockSort === 'beta' ? item.statistics?.[benchmark]?.beta ?? null : stockSort === 'correlation' ? item.statistics?.[benchmark]?.correlation ?? null
-          : stockSort === 'volatility' ? item.volatility20 ?? null : stockSort === 'volume' ? item.relative_volume ?? null : item.range252?.position ?? null
-  const sortedStocks = [...stocks].sort((left, right) => {
-    const first = sortValue(left)
-    const second = sortValue(right)
-    if (first == null || second == null) return first == null && second == null ? left.key.localeCompare(right.key) : first == null ? 1 : -1
-    const order = typeof first === 'string' ? first.localeCompare(second as string) : first - (second as number)
-    return (descending ? -order : order) || left.key.localeCompare(right.key)
-  })
-  const sortHeader = (key: StockSort, label: string, title?: string) => (
-    <th scope="col" aria-sort={stockSort === key ? (descending ? 'descending' : 'ascending') : undefined} title={title}>
-      <button type="button" className={`flow-sort${stockSort === key ? ' is-active' : ''}`} onClick={() => { if (stockSort === key) setDescending(!descending); else { setStockSort(key); setDescending(key !== 'ticker') } }}>
-        {label}{stockSort === key ? (descending ? ' ↓' : ' ↑') : ''}</button>
-    </th>
-  )
-  const dayEnd = scaleEnd(choices.map(item => item.return1).filter(isNumber), 1)
-  const relativeEnd = (horizon: string) => scaleEnd(choices.map(item => item.relative?.[benchmark]?.[horizon]).filter(isNumber), 1)
-  const stockEnd = (horizon: string) => scaleEnd(stocks.map(item => item.relative?.[benchmark]?.[horizon]).filter(isNumber))
-  const heatSource = heatRows === 'market' ? instruments.filter(item => item.kind === 'BENCHMARK' || item.kind === 'SECTOR_ETF') : instruments.filter(item => item.kind === 'STOCK')
-  const season = seasonTicker ? board.seasonality[seasonTicker] : undefined
-  const weekdays = seasonTicker ? board.weekdays[seasonTicker] : undefined
-  const weekdayEnd = scaleEnd((weekdays ?? []).map(row => row.average).filter(isNumber), 1)
-  // A few buttons (the yardsticks, small caps, the focus and the one shown); every other underlying is in a list.
-  const optionNames = optionsTide.data?.underlyers ?? []
-  const optionQuick = [...new Set([...benchmarks, ...broad.map(item => item.key), tideTicker, optionsTide.data?.underlyer ?? optionUnderlyer])].filter(name => optionNames.includes(name))
-  const optionRest = optionNames.filter(name => !optionQuick.includes(name))
   const tideLoading = intraday.some(result => result.isLoading)
   const missing = Object.keys(board.unavailable)
-  const focusName = nameOf(focus).replace(/^IT - /, '')
+  const volData = volatility.data
+  const sectorLink = (focus?: string) => `/sector-performance?${new URLSearchParams({ ...(focus ? { focus } : {}), range })}`
 
   return (
     <div className="options-flow-page ov-page mb-page">
@@ -523,65 +440,55 @@ export default function MarketConditionsPage() {
         <div className="ov-brief__text">
           <p>
             {board.stale && <span className="ov-brief__stale">Not current (expected {formatSession(board.expected_session)}). </span>}
-            {read.market && <><strong>{benchmark} {formatPercent(read.market.return1)}</strong> on {formatSession(board.session)}, {formatPercent(read.market.returns?.['20'])} over 20 sessions. </>}
+            {indexRow && <><strong>{index} {formatPercent(indexRow.return1)}</strong> on {formatSession(board.session)}, {formatPercent(indexRow.returns?.['20'])} over 20 sessions. </>}
+            {regimeMarket?.trend && <>{regimeMarket.ticker} is {regimeMarket.trend.above ? 'above' : 'below'} its {board.definitions.regime_average ?? 200}-day average by {formatShare(Math.abs(regimeMarket.trend.distance), 1)}{regimeMarket.day?.state ? `, a ${regimeMarket.day.state === 'VOLATILE' ? 'volatile' : 'calm'} session for it` : ''}. </>}
             {breadth && breadth.sma50.evaluated > 0 && <>{breadth.advancing} of {breadth.stocks} tracked stocks are up; {formatShare(breadth.sma50.above / breadth.sma50.evaluated)} sit above their 50-day average. </>}
-            {read.strongest && <>Strongest against {benchmark} over 20 sessions: <strong>{nameOf(read.strongest)}</strong> ({formatPoints(read.strongest.relative?.[benchmark]?.['20'], 1)}){read.weakest && <>; weakest: <strong>{nameOf(read.weakest)}</strong> ({formatPoints(read.weakest.relative?.[benchmark]?.['20'], 1)})</>}. </>}
             <span>Observation, not a trade signal.</span>
           </p>
           <small className="ov-brief__facts">
-            {instruments.filter(item => item.ticker).length} tracked tickers · {board.daily_sessions} stored daily sessions{board.bar_date ? ` through ${formatSession(board.bar_date)}, plus today's live price` : ''} · seasonality from stored monthly bars{season?.first_month ? ` since ${season.first_month}` : ''}
+            {instruments.filter(item => item.ticker).length} tracked tickers · {board.daily_sessions} stored daily sessions{board.bar_date ? ` through ${formatSession(board.bar_date)}, plus today's live price` : ''}
             {missing.length > 0 && ` · no daily history: ${missing.join(', ')}`}
-            {board.unclassified.length > 0 && ` · not in a sector (other ETFs, or stocks with no sector mapping): ${board.unclassified.join(', ')}`}
           </small>
         </div>
       </section>
 
       <section className="ov-command" aria-label="Market Conditions controls">
-        <div className="ov-control mb-focus">
-          <span>Sector focus</span>
-          <div className="flow-segmented ov-segmented" role="group" aria-label="Sector focus">
-            {sectors.map(item => (
-              <button key={item.key} type="button" className={item.key === focus.key ? 'active' : ''} aria-pressed={item.key === focus.key}
-                title={item.ticker ? item.label : `${item.label}: average of ${item.members?.length ?? 0} tracked stocks`} onClick={() => setFocus(item.key)}>{shortName(item)}</button>
-            ))}
-            {!sectors.some(item => item.key === focus.key) && (
-              <button type="button" className="active mb-focus__stock" aria-pressed="true" title={`${focus.label} · select to return to the sectors`}
-                onClick={() => setFocus((sectors.find(item => item.key === focus.sector_key || item.key === focus.proxy) ?? sectors[0] ?? focus).key)}>{shortName(focus)} ×</button>
-            )}
-          </div>
-        </div>
-        <Segmented label="Measure against" value={benchmark} onChange={value => setParam('bench', value)} options={benchmarks.map(name => ({ value: name, label: name }))} />
-        <Segmented label="Range" value={range} onChange={value => setParam('range', value)}
-          options={RANGES.map(item => ({ ...item, disabled: board.calendar.length <= Number(item.value), title: board.calendar.length <= Number(item.value) ? 'Not enough stored daily sessions' : undefined }))} />
+        <Segmented label="Index" value={index} onChange={setIndex} options={indexNames.map(name => ({ value: name, label: name }))} />
+        <Segmented label="Chart range" value={range} onChange={value => setParam('range', value)}
+          options={RANGES.map(item => ({ ...item, disabled: board.calendar.length <= Number(item.value), title: board.calendar.length <= Number(item.value) ? 'Not enough stored daily sessions' : 'How far back the regime and expected-moves charts reach' }))} />
+        <Link className="ov-link mb-sector-link" to={sectorLink()}>Sectors and stocks → Sector Performance</Link>
       </section>
 
       {query.isError && <div className="flow-state flow-state--warning" role="status"><AlertTriangle size={20} /><div><strong>Latest read failed</strong><span>Showing the last board that loaded ({formatSession(board.session)}).</span></div></div>}
 
       <section className="flow-summary ov-summary" aria-label="Market summary tiles">
-        {/* Nov 26 (user): the SPY, QQQ and IWM tiles repeated the Market Board (the summary above still names the
-            yardstick's move); in their place, three reads of the tracked stocks no other page totals. Each links to
-            All Tickers with that filter on. */}
-        <div><span>Trend mix · tracked stocks</span>
-          <strong>{research ? <><Link className="mb-up mb-tile-link" to="/overview?chips=uptrend">▲ {researchStocks.filter(row => (row.trend ?? 0) > 0).length}</Link>{' '}
-            <Link className="mb-down mb-tile-link" to="/overview?chips=downtrend">▼ {researchStocks.filter(row => (row.trend ?? 0) < 0).length}</Link></> : '—'}</strong>
-          <small>{research ? `uptrend · downtrend · ${researchStocks.filter(row => row.trend === 0).length} with no trend` : 'Trend read unavailable'}</small></div>
-        <div><span>Volatility · tracked stocks</span>
-          <strong>{research ? <Link className="mb-tile-link" to="/overview?chips=compressed">{researchStocks.filter(row => row.volatility_state === 'Compressed').length} compressed</Link> : '—'}</strong>
-          <small>{research ? <Link className="mb-tile-link" to="/overview?chips=expanded">{researchStocks.filter(row => row.volatility_state === 'Expanded').length} expanded</Link> : 'Volatility read unavailable'}</small></div>
-        <div><span>Strategy setups</span>
-          <strong>{research ? <Link className="mb-tile-link" to="/overview?chips=setup">{researchStocks.filter(row => row.active_long + row.active_short > 0).length} stocks</Link> : '—'}</strong>
-          <small>{research ? <><Link className="mb-tile-link" to="/overview?chips=longsetup">{researchStocks.filter(row => row.active_long > 0).length} long</Link> · <Link className="mb-tile-link" to="/overview?chips=shortsetup">{researchStocks.filter(row => row.active_short > 0).length} short</Link> · <Link className="mb-tile-link" to="/overview?chips=newsetup">{researchStocks.filter(row => row.new_today.length > 0).length} new</Link>{research.facts.available ? '' : ' (no history recorded yet)'}</> : 'Strategy read unavailable'}</small></div>
+        {/* Dec 5 (user): the yardstick's implied and historic volatility with IV rank and percentile (Barchart-style strip);
+            the trend mix, volatility state and setup tiles of the tracked stocks moved to Sector Performance. */}
+        <div><span>{index} implied volatility</span>
+          <strong>{volData?.current ? formatShare(volData.current.iv, 2) : '—'}</strong>
+          <small>{volData?.current ? `30-day at the money · ${volData.current.source === 'LIVE' ? 'latest capture' : `close ${formatSession(volData.current.session)}`}` : volatility.isError ? 'Implied volatility unavailable' : 'Reading the stored chains…'}</small></div>
+        <div><span>{index} historic volatility</span>
+          <strong>{formatShare(indexRow?.volatility20, 2)}</strong>
+          <small>{board.definitions.volatility_window}-day, annualised{volData?.current && isNumber(indexRow?.volatility20) ? ` · IV ${volData.current.iv >= (indexRow?.volatility20 as number) ? 'above' : 'below'} it by ${(Math.abs(volData.current.iv - (indexRow?.volatility20 as number)) * 100).toFixed(1)} pts` : ''}</small></div>
+        <div><span>IV rank</span>
+          <strong>{formatShare(volData?.lookback.iv_rank, 2)}</strong>
+          <small>{volData?.lookback.low != null ? `${formatShare(volData.lookback.low, 1)} to ${formatShare(volData.lookback.high, 1)} over ${volData.lookback.with_value} sessions${volData.lookback.missing ? ` (${volData.lookback.missing} without a value)` : ''}` : '—'}</small></div>
+        <div><span>IV percentile</span>
+          <strong>{formatShare(volData?.lookback.iv_percentile)}</strong>
+          <small>{volData?.lookback.with_value ? `of ${volData.lookback.with_value} sessions had lower IV` : '—'}</small></div>
         <div><span>Breadth · tracked stocks</span><strong>{breadth ? `${breadth.advancing} up / ${breadth.declining} down` : '—'}</strong>
           <small>{breadth ? `${breadth.near_high} within ${formatShare(breadth.near_extreme_fraction)} of a 52-week high, ${breadth.near_low} of a low` : 'No tracked stocks'}</small></div>
         <div><span>Above moving average</span><strong>{breadth?.sma50.evaluated ? formatShare(breadth.sma50.above / breadth.sma50.evaluated) : '—'}</strong>
           <small>50-day · 20-day {breadth?.sma20.evaluated ? formatShare(breadth.sma20.above / breadth.sma20.evaluated) : '—'} · 200-day {breadth?.sma200.evaluated ? formatShare(breadth.sma200.above / breadth.sma200.evaluated) : '—'}</small></div>
-        <div><span>{focusName} vs {against}</span><strong className={polarity(focus.relative?.[against]?.['20'])}>{formatPoints(focus.relative?.[against]?.['20'], 1)}</strong>
-          <small>20 sessions · {STATE_LABELS[focus.rotation?.[against]?.state ?? ''] ?? 'rotation unavailable'}</small></div>
       </section>
+
+      <MarketRegime board={board} sessions={sessions} rangeLabel={rangeLabel} shown={regimeTicker ?? index} onShow={setRegimeTicker}
+        volatility={Object.fromEntries(indexNames.map((name, at) => [name, regimeVolatility[at]?.data]))} />
 
       <div className="mb-grid">
         <Section icon={<Waves size={17} />} title={`Market tide · ${tideTicker}${tide.session ? ` · ${formatSession(tide.session)}` : ''}`}
-          detail={`5-minute bars · change from ${tide.baseline === 'PRIOR_CLOSE' ? 'the prior close' : 'the session open'}${tideTicker !== focus.key ? ` · ${focusName} is shown by ${tideTicker}` : ''}`}>
+          detail={`5-minute bars · change from ${tide.baseline === 'PRIOR_CLOSE' ? 'the prior close' : 'the session open'}`}
+          aside={indexNames.length > 1 ? <Segmented label="Index" value={tideTicker} onChange={setTidePick} options={indexNames.map(name => ({ value: name, label: name }))} /> : undefined}>
           {tide.times.length ? <TimeChart labels={tide.times.map(String)} tick={label => formatClock(Number(label))} describe={label => `${formatClock(Number(label))} ET`}
             ariaLabel={`Intraday change of ${tideTickers.join(', ')} with ${tideTicker} cumulative up-minus-down volume`}
             panels={[
@@ -596,12 +503,7 @@ export default function MarketConditionsPage() {
 
         <Section icon={<BarChart3 size={17} />} title={`Options tide · ${optionsTide.data?.underlyer ?? optionUnderlyer}${optionsTide.data?.session_date ? ` · ${formatSession(optionsTide.data.session_date)}` : ''}`}
           detail="Premium traded at the ask minus at the bid, calls and puts, running total · stored large prints on streamed contracts"
-          aside={optionNames.length > 1 ? <div className="ov-section__tools"><Segmented label="Underlying" value={optionsTide.data?.underlyer ?? optionUnderlyer} onChange={setOptionChoice}
-            options={optionQuick.map(name => ({ value: name, label: name }))} />
-            {optionRest.length > 0 && <label className="ov-control ov-control--select"><span>Other</span>
-              <select aria-label="Other options underlyings" value="" onChange={event => { if (event.target.value) setOptionChoice(event.target.value) }}>
-                <option value="">{optionRest.length} more…</option>{optionRest.map(name => <option key={name} value={name}>{name}</option>)}
-              </select></label>}</div> : undefined}>
+          aside={indexNames.length > 1 ? <Segmented label="Index" value={optionUnderlyer} onChange={setOptionPick} options={indexNames.map(name => ({ value: name, label: name }))} /> : undefined}>
           {optionsTide.data?.available ? <TimeChart labels={optionsTide.data.buckets.map(bucket => String(bucket.time))} tick={label => formatClock(Number(label))}
             describe={label => `${formatClock(Number(label))} ET`} ariaLabel={`${optionsTide.data.underlyer} running net call and put premium, and net option volume`}
             panels={[
@@ -625,129 +527,45 @@ export default function MarketConditionsPage() {
         </Section>
       </div>
 
-      <div className="mb-grid">
-        <Section icon={<LineChart size={17} />} title={`${focusName} against ${other.join(' and ') || benchmark}`}
-          detail={`Change since ${labels.length ? formatSession(labels[0]) : '—'} · ${rangeLabel} · daily closes, split-adjusted, dividends excluded`}>
-          <TimeChart labels={labels} tick={label => formatSession(label)} describe={label => formatSession(label, true)}
-            ariaLabel={`${focusName}, ${other.join(' and ')} change over ${rangeLabel}, and ${focusName} minus ${against}`}
-            panels={[
-              { key: 'indexed', title: `Change over ${rangeLabel}`, height: 170, format: value => formatPercent(value, 1), zero: true, lines },
-              { key: 'spread', title: `${focusName} minus ${against} (pp)`, height: 84, format: value => formatPoints(value, 1).replace(' pp', ''),
-                bars: { name: `${focusName} − ${against}`, values: spreadValues } },
-            ]} />
-          <div className="mb-stats">
-            {(board.definitions.relative_horizons).map(horizon => (
-              <div key={horizon}><span>{horizon === 1 ? 'Today' : `${horizon} sessions`} vs {against}</span><b className={polarity(focus.relative?.[against]?.[String(horizon)])}>{formatPoints(focus.relative?.[against]?.[String(horizon)])}</b></div>
-            ))}
-            <div title={`Slope of ${focusName}'s daily returns against ${against}'s over ${board.definitions.statistics_window} sessions`}><span>Beta to {against}</span><b>{focus.statistics?.[against]?.beta?.toFixed(2) ?? '—'}</b></div>
-            <div><span>Correlation</span><b>{focus.statistics?.[against]?.correlation?.toFixed(2) ?? '—'}</b></div>
-            <div title={`Annualised from ${board.definitions.volatility_window} daily returns`}><span>Volatility</span><b>{formatShare(focus.volatility20, 1)}</b></div>
+      <Section icon={<Target size={17} />} title={`Expected moves · ${moveIndex}`}
+        detail={`Daily candles over ${expectedMoves.data?.bars.length && expectedMoves.data.bars.length < sessions ? `the ${expectedMoves.data.bars.length} sessions of stored raw bars (since ${formatSession(expectedMoves.data.bars[0].session)})` : rangeLabel} with the range options priced at the close before each session, week and month: that close ± the at-the-money straddle of the expiry ending the period`}
+        aside={<div className="mb-em-controls">
+          {moveNames.length > 1 && <Segmented label="Index" value={moveIndex} onChange={setMoveTicker} options={moveNames.map(name => ({ value: name, label: name }))} />}
+          <div className="ov-control"><span>Ranges</span>
+            <div className="flow-segmented ov-segmented" role="group" aria-label="Ranges">
+              {(['daily', 'weekly', 'monthly'] as ExpectedMovePeriod[]).map(period => {
+                const on = movePeriods.includes(period)
+                return <button key={period} type="button" className={on ? 'active' : ''} aria-pressed={on}
+                  onClick={() => setMovePeriods(current => on ? current.filter(item => item !== period) : [...current, period].sort((a, b) => ['daily', 'weekly', 'monthly'].indexOf(a) - ['daily', 'weekly', 'monthly'].indexOf(b)))}>
+                  {period === 'daily' ? 'Daily' : period === 'weekly' ? 'Weekly' : 'Monthly'}</button>
+              })}
+            </div>
           </div>
-        </Section>
-
-        <Section icon={<Compass size={17} />} title={`Rotation map · ${sectorView === 'etfs' ? 'sector ETFs' : 'sectors of tracked stocks'} vs ${benchmark}`}
-          detail={`Across: ${board.definitions.rotation_window}-session return minus ${benchmark}. Up: its change over ${board.definitions.rotation_step} sessions. Trail: ${focusName}, last four steps.`}>
-          <RotationMap items={[...choices, ...(choices.some(item => item.key === focus.key) ? [] : [focus])]} benchmark={benchmark} focusKey={focus.key} onFocus={setFocus} />
-        </Section>
-      </div>
-
-      <Section icon={<Layers size={17} />} title="Sector board" detail={`${sectorView === 'etfs' ? 'Sector ETFs' : 'Equal-weight average of each sector’s tracked stocks'}${broad.length ? ` and ${broad.map(item => item.key).join(', ')}` : ''} · ranked by 20 sessions vs ${benchmark} · select a row to focus`}>
-          <div className="flow-table-wrap">
-            <table className="flow-table mb-table">
-              <thead><tr><th scope="col">Sector</th><th scope="col">Today</th><th scope="col">5 vs {benchmark}</th><th scope="col">20 vs {benchmark}</th><th scope="col">60 vs {benchmark}</th>
-                <th scope="col">{sectorView === 'etfs' ? '52-week range' : 'Stocks up'}</th><th scope="col">Rotation</th></tr></thead>
-              <tbody>{[...choices].sort((left, right) => (right.relative?.[benchmark]?.['20'] ?? -Infinity) - (left.relative?.[benchmark]?.['20'] ?? -Infinity)).map(item => (
-                <tr key={item.key} className={item.key === focus.key ? 'is-selected' : ''}>
-                  <td><button type="button" className="mb-rowlink" onClick={() => setFocus(item.key)} aria-pressed={item.key === focus.key}>
-                    <strong>{item.ticker ?? item.label.replace(/^IT - /, '')}</strong><small>{item.ticker ? item.label : `${item.members?.length ?? 0} stocks${item.proxy ? ` · ETF ${item.proxy}` : ''}`}</small></button></td>
-                  <td><Diverging value={item.return1} end={dayEnd} /></td>
-                  <td className={polarity(item.relative?.[benchmark]?.['5'])}>{formatPoints(item.relative?.[benchmark]?.['5'], 1)}</td>
-                  <td><Diverging value={item.relative?.[benchmark]?.['20']} end={relativeEnd('20')} points /></td>
-                  <td className={polarity(item.relative?.[benchmark]?.['60'])}>{formatPoints(item.relative?.[benchmark]?.['60'], 1)}</td>
-                  <td>{sectorView === 'etfs' ? <Range52 item={item} /> : item.members ? `${item.advancing ?? 0} / ${item.members.length}` : '—'}</td>
-                  <td className="mb-state">{STATE_LABELS[item.rotation?.[benchmark]?.state ?? ''] ?? '—'}</td>
-                </tr>
-              ))}</tbody>
-            </table>
-          </div>
-          {!choices.length && <p className="ov-empty">No sector rows in the tracked universe.</p>}
-        </Section>
-
-      <div className="mb-grid mb-grid--season">
-        <Section icon={<CalendarRange size={17} />} title="Seasonality by month" detail={`${heatMetric === 'average' ? 'Average month return' : 'Share of years the month closed up'} · completed months only · select a ticker to focus`}
-          aside={<div className="ov-section__tools">
-            <Segmented label="Rows" value={heatRows} onChange={setHeatRows} options={[{ value: 'market', label: 'Market & sectors' }, { value: 'stocks', label: 'Stocks' }]} />
-            <Segmented label="Cells" value={heatMetric} onChange={setHeatMetric} options={[{ value: 'average', label: 'Avg return' }, { value: 'positive_fraction', label: 'Up years' }]} />
-          </div>}>
-          <SeasonHeatmap rows={heatSource} seasonality={board.seasonality} metric={heatMetric} focusTicker={seasonTicker} onFocus={setFocus} />
-        </Section>
-
-        <Section icon={<Activity size={17} />} title={`${seasonTicker ?? focusName} by month and weekday`}
-          detail={season ? `Bars: average month return · dots: each year · above: up years of total · line: ${season.current.year} ${MONTHS[season.current.month - 1]} so far` : 'No stored monthly history'}>
-          {season && seasonTicker ? <SeasonProfile ticker={seasonTicker} season={season} /> : <p className="ov-empty">No stored monthly history for {focusName}.</p>}
-          {weekdays && <div className="mb-weekdays" aria-label={`${seasonTicker} average return by weekday`}>
-            {weekdays.map(row => <div key={row.weekday}><span>{WEEKDAYS[row.weekday]}</span><Diverging value={row.average} end={weekdayEnd} /><small>up {formatShare(row.positive_fraction)} of {row.observations}</small></div>)}
-          </div>}
-          <div className="ov-chart-foot"><span>Weekdays cover the {board.daily_sessions} stored daily sessions (about a year): a short sample, shown with its counts.</span></div>
-        </Section>
-      </div>
-
-      <div className="mb-grid mb-grid--lower">
-        <Section icon={<Activity size={17} />} title="Breadth of the tracked stocks" detail={`${breadth?.stocks ?? 0} stocks · the tracked cohort, not the whole market`}>
-          {breadth?.history.length ? <TimeChart labels={breadth.history.map(row => row.session)} tick={label => formatSession(label)} describe={label => formatSession(label, true)}
-            ariaLabel="Share of tracked stocks above their 50-day average, and the advance-decline line"
-            panels={[
-              { key: 'above', title: `Above own ${board.definitions.breadth_average}-day average`, height: 120, format: value => formatShare(value),
-                lines: [{ key: 'above', name: 'Share', color: FOCUS_COLOR, values: breadth.history.map(row => row.above_average50) }] },
-              { key: 'line', title: 'Advancers minus decliners, cumulative', height: 96, format: value => value.toFixed(0),
-                lines: [{ key: 'line', name: 'A−D', color: 'var(--mb-spy)', values: breadth.history.map(row => row.advance_decline_line) }] },
-            ]} /> : <p className="ov-empty">Breadth history needs {board.definitions.breadth_average} stored daily sessions.</p>}
-        </Section>
-
-        <Section icon={<ListOrdered size={17} />} title={`Stocks against ${benchmark}`}
-          detail={`${sortedStocks.length} stocks${stockScope === 'sector' && focus.sector ? ` in ${focus.sector}` : ''} · returns minus ${benchmark}'s, in percentage points · beta and correlation over ${board.definitions.statistics_window} sessions`}
-          aside={<Segmented label="Show" value={stockScope} onChange={setStockScope} options={[{ value: 'all', label: 'All' },
-            { value: 'sector', label: focus.sector ? focus.sector.replace(/^IT - /, '') : 'Focus sector', disabled: !focus.sector_key, title: focus.sector_key ? undefined : 'Focus a stock or a sector of tracked stocks first' }]} />}>
-          <div className="flow-table-wrap mb-stock-wrap">
-            <table className="flow-table mb-table mb-table--stocks">
-              <thead><tr>{sortHeader('ticker', 'Stock')}{sortHeader('return1', 'Today')}{sortHeader('r5', `5 vs ${benchmark}`)}{sortHeader('r20', `20 vs ${benchmark}`)}{sortHeader('r60', `60 vs ${benchmark}`)}
-                {sortHeader('beta', 'Beta')}{sortHeader('correlation', 'Corr')}{sortHeader('volatility', 'Vol', 'Annualised volatility of 20 daily returns')}
-                {sortHeader('volume', 'Rel vol', 'Volume against its average')}{sortHeader('range', '52w', 'Position in the 52-week range')}<th scope="col">Rotation</th></tr></thead>
-              <tbody>{sortedStocks.map(item => (
-                <tr key={item.key} className={item.key === focus.key ? 'is-selected' : ''}>
-                  <td><span className="mb-stock"><Link to={`/ticker/${item.key}`}>{item.key}</Link>
-                    <button type="button" className="ov-link" onClick={() => setFocus(item.key)} aria-label={`Focus the page on ${item.key}`}>focus</button></span>
-                    <small>{item.sector?.replace(/^IT - /, '')}</small></td>
-                  <td className={polarity(item.return1)}>{formatPercent(item.return1)}</td>
-                  <td className={polarity(item.relative?.[benchmark]?.['5'])}>{formatPoints(item.relative?.[benchmark]?.['5'], 1).replace(' pp', '')}</td>
-                  <td><Diverging value={item.relative?.[benchmark]?.['20']} end={stockEnd('20')} points /></td>
-                  <td className={polarity(item.relative?.[benchmark]?.['60'])}>{formatPoints(item.relative?.[benchmark]?.['60'], 1).replace(' pp', '')}</td>
-                  <td>{item.statistics?.[benchmark]?.beta?.toFixed(2) ?? '—'}</td>
-                  <td>{item.statistics?.[benchmark]?.correlation?.toFixed(2) ?? '—'}</td>
-                  <td>{formatShare(item.volatility20)}</td>
-                  <td>{isNumber(item.relative_volume) ? `${item.relative_volume.toFixed(2)}×` : '—'}</td>
-                  <td><Range52 item={item} /></td>
-                  <td className="mb-state">{STATE_LABELS[item.rotation?.[benchmark]?.state ?? ''] ?? '—'}</td>
-                </tr>
-              ))}</tbody>
-            </table>
-          </div>
-          {!sortedStocks.length && <p className="ov-empty">No tracked stocks in this view.</p>}
-        </Section>
-      </div>
+        </div>}>
+        {expectedMoves.isLoading && <p className="ov-empty">Reading the stored chain captures…</p>}
+        {expectedMoves.error && <p className="ov-empty">Expected moves are unavailable: {(expectedMoves.error as Error).message}</p>}
+        {expectedMoves.data && (expectedMoves.data.bars.length
+          ? <>
+              <ExpectedMovesLegend periods={movePeriods} />
+              <ExpectedMovesChart read={expectedMoves.data} sessions={sessions} periods={movePeriods} />
+              <ExpectedMovesTable read={expectedMoves.data} />
+              <p className="mb-em-note">{expectedMoves.data.note} Ranges start with the chain capture (Nov 9 2026); a quarterly range would need a longer capture and is not shown.</p>
+            </>
+          : <p className="ov-empty">No stored daily bars for {moveIndex}{expectedMoves.data.reason ? ` (${expectedMoves.data.reason})` : ''}.</p>)}
+      </Section>
 
       <section className="flow-section ov-notes" role="note" aria-label="How to read this page">
         <header className="flow-section__header"><div><Info size={17} /><div><h2>How to read this page</h2><p>Definitions, coverage and limits</p></div></div></header>
         <ul>
           <li><strong>Research observation, not a trade signal.</strong> Nothing on this page places, suggests or ranks an order.</li>
-          <li><strong>Coverage is the tracked universe</strong> ({instruments.filter(item => item.ticker).length} tickers), not the whole market. Breadth counts its {breadth?.stocks ?? 0} stocks only. Sector ETFs shown are the ones tracked: {etfSectors.map(item => item.key).join(', ') || 'none'}.</li>
-          <li><strong>Sector focus</strong> picks the sector the charts follow. SPY and QQQ are the yardsticks and are always drawn; “Measure against” picks which one the numbers use. {broad.map(item => item.key).join(', ') || 'A broad ETF'} is a reference row in the sector board and rotation map; select it there, or “focus” in the stocks table, to chart it instead.</li>
-          <li><strong>“vs {benchmark}”</strong> is a return minus {benchmark}’s return over the same sessions, in percentage points (pp). +2 pp can mean both fell and this fell less.</li>
-          <li><strong>Rotation</strong> places each row by its {board.definitions.rotation_window}-session strength against {benchmark} (across) and how that strength changed over {board.definitions.rotation_step} sessions (up). It is this page’s own two-number reading, not a licensed relative-rotation measure.</li>
-          <li><strong>Sectors are the tracked sector ETFs.</strong> A sector without a tracked ETF is not shown; the stocks table still lists its stocks, grouped by a sector mapped from their SIC code.</li>
-          <li><strong>Seasonality</strong> uses the stored monthly bars{season?.first_month ? ` (since ${season.first_month})` : ''}: about five observations per month. Read the up-years count with the average; five years do not make a pattern reliable.</li>
+          <li><strong>Coverage is the tracked universe</strong> ({instruments.filter(item => item.ticker).length} tickers), not the whole market. Breadth counts its {breadth?.stocks ?? 0} stocks only.</li>
+          <li><strong>Index</strong> at the top picks SPY, QQQ or IWM for the summary and the volatility tiles, and is where each chart starts; each chart has its own picker, kept until the top Index changes. <strong>Chart range</strong> sets how far back the regime and expected-move charts reach; expected moves uses unadjusted bars, the prices option strikes are quoted in, and those are stored from Jun 8 2026 only, so a longer range shows what is stored.</li>
+          <li><strong>Market tide</strong> charts the picked index with SPY and QQQ from the stored 5-minute bars; the <strong>Options tide</strong> is the picked index’s stored option prints.</li>
           <li><strong>Prices</strong> are split-adjusted closes without dividends; today’s value is the latest published 5-minute window while the session runs.</li>
+          <li><strong>Implied volatility</strong> is {index}’s 30-day at-the-money IV. From Nov 9 2026 it is the provider’s IV in the stored close chain (the latest capture while the session runs); before that it is reconstructed from each option’s daily close (its last trade), labelled as such, and close to the provider’s on the days both exist (SPY within about half a vol point). <strong>IV rank</strong> places today between the lowest and highest IV of the last 252 sessions; <strong>IV percentile</strong> is the share of those sessions with lower IV. Sessions where the reconstruction had no 30-day bracket are left out and counted. <strong>Historic volatility</strong> is the annualised standard deviation of the last {board.definitions.volatility_window} daily returns. They describe how options are priced, not a direction.</li>
           <li><strong>Options tide</strong> sums premium traded at or above the ask minus at or below the bid, for calls and for puts, from the stored prints: those that passed the stream’s size or premium filter, on the streamed contracts of the options underlyings. It is not a whole-market total and will read smaller than vendor figures.</li>
+          <li><strong>Market regime</strong> gives each tracked broad index one card: which side of its {board.definitions.regime_average ?? 200}-day average it is on and for how many sessions (“at least” means the stored bars do not reach the day it crossed); the 50-day against the 200-day and the session it crossed; its distance from the stored year’s highest close; its 20-day historic volatility as low, normal or high by thirds of the stored year; the session’s move against its usual move (the median size of the moves before it, up to {board.definitions.usual_move_sessions ?? 252} and at least {board.definitions.usual_move_minimum ?? 120}: larger is a volatile session); its 30-day implied volatility and rank; and its 20 sessions against SPY. It describes the backdrop; in the lab’s tests no trade rule became reliable by filtering on it.</li>
+          <li><strong>Sectors</strong> (ranking, rotation, participation, seasonality, breadth history) are on <Link to={sectorLink()}>Sector Performance</Link>; one sector’s stocks are on <Link to="/sector-intelligence">Sector Intelligence</Link>.</li>
           <li><strong>Not on this page:</strong> a sentiment gauge; its inputs (volatility index, credit, whole-market breadth) are not stored.</li>
         </ul>
       </section>

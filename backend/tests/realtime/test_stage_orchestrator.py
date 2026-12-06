@@ -5,6 +5,7 @@ plugin; it provisions the disposable database test_realtime_v2_b1 and always dro
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -12,6 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg2.pool import PoolError
 
 from realtime.database_access_v2 import OWNER_POOL, V2AccessConfig, V2ConnectionProvider
 from realtime.orchestration_repository import (
@@ -699,6 +701,91 @@ def test_a_hung_options_stage_times_out_without_starving_equity_or_later_windows
     began = time.monotonic()
     later = harness.orchestrator({}).run_window(second.window_id)
     assert later.window_state == "COMPLETE" and time.monotonic() - began < 5
+
+
+def test_closed_pool_rejecting_a_late_timeout_receipt_logs_one_line(
+    harness,
+    caplog,
+    monkeypatch,
+):
+    harness.mark_reference_ready()
+    window = harness.window()
+    receipt = CycleReceiptSpec(
+        "OPTIONS_CYCLE",
+        NOW,
+        3,
+        "b" * 64,
+        "e" * 64,
+        "build-1",
+    )
+    exited = threading.Event()
+
+    def late_receipt(context):
+        while not context.is_cancelled():
+            time.sleep(0.01)
+        exited.set()
+        return StageOutcome.complete(receipt=receipt)
+
+    def closed_pool(*_args, **_kwargs):
+        raise PoolError("connection pool is closed")
+
+    monkeypatch.setattr(
+        harness.repository,
+        "record_receipt",
+        closed_pool,
+    )
+    with caplog.at_level(
+        logging.WARNING,
+        logger="realtime.stage_orchestrator",
+    ):
+        report = harness.orchestrator(
+            {"OPTIONS_ACQUIRE": late_receipt},
+            max_lane_seconds=0.1,
+            heartbeat_seconds=0.05,
+        ).run_window(window.window_id)
+        assert exited.wait(timeout=10)
+        for thread in threading.enumerate():
+            if thread.name == "stage-lane-options":
+                thread.join(timeout=10)
+
+    rejected = [
+        record
+        for record in caplog.records
+        if "receipt was rejected after timeout" in record.getMessage()
+    ]
+    assert report.lane_errors == {"options": "STAGE_TIMEOUT"}
+    assert len(rejected) == 1
+    assert rejected[0].exc_info is None
+    assert rejected[0].getMessage().endswith(
+        "connection pool is closed"
+    )
+
+
+def test_pool_error_on_a_live_stage_is_recorded_failed_as_r208(
+    harness,
+    monkeypatch,
+):
+    """r209 D2 touches only timed-out (cancelled) stages: a PoolError on a stage that was not cancelled (for
+    example a pool exhausted) still finishes the stage FAILED with RECEIPT_REJECTED:PoolError, as in r208."""
+    harness.mark_reference_ready()
+    window = harness.window()
+    receipt = CycleReceiptSpec(
+        "OPTIONS_CYCLE",
+        NOW,
+        3,
+        "b" * 64,
+        "e" * 64,
+        "build-1",
+    )
+
+    def exhausted(*_args, **_kwargs):
+        raise PoolError("connection pool exhausted")
+
+    monkeypatch.setattr(harness.repository, "record_receipt", exhausted)
+    harness.orchestrator(
+        {"OPTIONS_ACQUIRE": lambda _context: StageOutcome.complete(receipt=receipt)},
+    ).run_window(window.window_id)
+    assert harness.states(window.window_id)["OPTIONS_ACQUIRE"] == "FAILED"
 
 
 def test_a_stage_that_ignores_cancellation_cannot_commit_ordinary_data_after_its_timeout(database):

@@ -20,9 +20,9 @@ test('Dashboard alert, pattern and positioning reads retry transient failures', 
   }
 })
 
-test('the Dashboard datasets read polls until it has an answer', () => {
+test('the Dashboard datasets read no longer polls (Dec 5, user: manual refresh only)', () => {
   const dashboard = read('../src/pages/DashboardNext.tsx')
-  assert.match(dashboard, /refetchInterval: query => \(query\.state\.data\?\.available \? false : 30_000\)/)
+  assert.doesNotMatch(dashboard, /queryKey: \['option-detector-datasets'\][\s\S]{0,200}refetchInterval/)
 })
 
 test('Options Alerts list and run reads retry; candidate detail and preview stay single-shot', () => {

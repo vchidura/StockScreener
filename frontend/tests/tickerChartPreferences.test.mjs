@@ -42,13 +42,13 @@ test('legacy ticker links keep their interval defaults and linked pattern', () =
   assert.equal(readChartPreferences(new URLSearchParams()).period, '2y')
   for (const [interval, period] of [['1m', '1d'], ['5m', '5d'], ['15m', '1mo'], ['30m', '1mo'],
     ['1h', '3mo'], ['1d', '2y'], ['1wk', '2y'], ['1mo', '5y']]) {
-    const state = readChartPreferences(new URLSearchParams({ interval, patterns: 'on', channel: 'on', pattern: 'TRIPLE_TOP' }))
+    const state = readChartPreferences(new URLSearchParams({ interval, patterns: 'on', channel: 'on', pattern: 'FALLING_WEDGE' }))
     assert.equal(state.interval, interval)
     assert.equal(state.period, period)
     assert.equal(state.showAutoPatterns, true)
     assert.equal(state.showPriceChannel, interval !== '1m')
     assert.equal(state.patternSelection, ['30m', '1h', '1d', '1wk', '1mo'].includes(interval)
-      ? `frame|${interval}|TRIPLE_TOP` : 'best')
+      ? `frame|${interval}|FALLING_WEDGE` : 'best')
   }
 })
 
@@ -120,8 +120,8 @@ test('lookback periods, disabled toggles and show-all survive a reload; an old a
 })
 
 test('a missing selected pattern never falls back to another pattern or interval', () => {
-  const top = { type: 'TRIPLE_TOP' }, wedge = { type: 'RISING_WEDGE' }
-  const selection = 'frame|1d|TRIPLE_TOP'
+  const top = { type: 'FALLING_WEDGE' }, wedge = { type: 'RISING_WEDGE' }
+  const selection = 'frame|1d|FALLING_WEDGE'
   assert.deepEqual(selectChartPatterns([wedge, top], '1d', selection), [top])
   assert.deepEqual(selectChartPatterns([wedge], '1d', selection), [])
   assert.deepEqual(selectChartPatterns([], '1d', selection), [])

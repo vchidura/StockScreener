@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from market_events import build_public_calendar_document
-from options.model_inputs import parse_treasury_curve
+from options.model_inputs import parse_treasury_curve, parse_treasury_historical_csv
 
 from .contracts import DEVELOPER_FORWARD_UNIVERSE, canonical_sha256
 from .reference_adapters import _calendar_facts
@@ -41,6 +41,14 @@ MAXIMUM_RESPONSE_BYTES = 2_000_000
 MAXIMUM_TOTAL_BYTES = 16_000_000
 MAXIMUM_ROWS = 50_000
 MAXIMUM_APPLY_DELAY_SECONDS = 60 * 60
+# r209: per Treasury year the per-year CSV download is tried first; when it fails (request error, non-200, not
+# a parsable CSV) or serves no rate inside the window, the r208 Atom feed of that year is read instead. Each
+# fallback costs one extra request beyond the 17 of the plan (one per calendar year of the default window).
+TREASURY_SOURCE_CSV = "treasury_csv"
+TREASURY_SOURCE_ATOM = "treasury_atom"
+TREASURY_SOURCES = frozenset({TREASURY_SOURCE_CSV, TREASURY_SOURCE_ATOM})
+TREASURY_HOST = "home.treasury.gov"
+MAXIMUM_TREASURY_FALLBACK_REQUESTS = 2
 
 
 def _utc(value: datetime, name: str) -> datetime:
@@ -102,7 +110,11 @@ class HistoricalProviderReceipt:
         if (
             not self.host
             or not self.path.startswith("/")
-            or self.status_code != 200
+            # r209: only a Treasury CSV answer may be non-200 (it is then replaced by the Atom fallback)
+            or not (
+                self.status_code == 200
+                or (self.host == TREASURY_HOST and 100 <= self.status_code <= 599)
+            )
             or not 0 <= self.response_bytes <= MAXIMUM_RESPONSE_BYTES
             or len(self.response_sha256) != 64
         ):
@@ -116,9 +128,24 @@ class HistoricalReferenceBackfillResult:
     acquired_at: datetime
     receipts: tuple[HistoricalProviderReceipt, ...]
     facts: tuple[ReferenceFact, ...]
+    # r209: (year, source, CSV failure or "") per Treasury year; () for an r208 artifact (Atom only, no record)
+    treasury_sources: tuple[tuple[int, str, str], ...] = ()
 
     def __post_init__(self) -> None:
         acquired = _utc(self.acquired_at, "acquired_at")
+        sources = tuple(
+            (int(year), str(source), str(note))
+            for year, source, note in self.treasury_sources
+        )
+        years = tuple(range(self.plan.start_date.year, self.plan.end_date.year + 1))
+        if sources and (
+            tuple(row[0] for row in sources) != years
+            or any(row[1] not in TREASURY_SOURCES for row in sources)
+            or any((row[1] == TREASURY_SOURCE_ATOM) != bool(row[2]) for row in sources)
+        ):
+            raise ValueError("historical Treasury source record is invalid")
+        fallbacks = sum(row[1] == TREASURY_SOURCE_ATOM for row in sources)
+        failed_receipts = sum(row.status_code != 200 for row in self.receipts)
         validate_reference_facts(self.facts)
         relations = {fact.relation for fact in self.facts}
         expected = {
@@ -127,7 +154,13 @@ class HistoricalReferenceBackfillResult:
             ReferenceFactRelation.RATE_OBSERVATION,
         }
         if (
-            len(self.receipts) != self.plan.maximum_provider_requests
+            not (
+                self.plan.maximum_provider_requests
+                <= len(self.receipts)
+                <= self.plan.maximum_provider_requests + fallbacks
+            )
+            or fallbacks > MAXIMUM_TREASURY_FALLBACK_REQUESTS
+            or failed_receipts > fallbacks
             or sum(row.response_bytes for row in self.receipts) > self.plan.maximum_total_bytes
             or len(self.facts) > self.plan.maximum_rows
             or not relations <= expected
@@ -136,6 +169,7 @@ class HistoricalReferenceBackfillResult:
         ):
             raise ValueError("historical reference result changed authorized bounds")
         object.__setattr__(self, "acquired_at", acquired)
+        object.__setattr__(self, "treasury_sources", sources)
 
     @property
     def provider_requests(self) -> int:
@@ -158,7 +192,7 @@ class RecordingReferenceHttpTransport:
         params: Mapping[str, str],
         headers: Mapping[str, str],
     ) -> ReferenceHttpResponse:
-        if len(self.receipts) >= MAXIMUM_PROVIDER_REQUESTS:
+        if len(self.receipts) >= MAXIMUM_PROVIDER_REQUESTS + MAXIMUM_TREASURY_FALLBACK_REQUESTS:
             raise ValueError("historical reference request ceiling exhausted")
         if any(key.lower() in {"apikey", "api_key", "token", "authorization"} for key in params):
             raise ValueError("historical reference request parameters contain a credential")
@@ -219,11 +253,20 @@ def _etf_earnings_coverage_fact(
     )
 
 
-def _rate_facts(xml_documents, *, plan, acquired_at) -> tuple[ReferenceFact, ...]:
+def _parse_treasury_year(source: str, year: int, document: str, *, received_at):
+    if source == TREASURY_SOURCE_CSV:
+        return parse_treasury_historical_csv(document, year=year, received_at=received_at)
+    if source == TREASURY_SOURCE_ATOM:
+        return parse_treasury_curve(document, received_at=received_at)
+    raise ValueError("historical Treasury source is unknown")
+
+
+def _rate_facts(documents, *, plan, acquired_at) -> tuple[ReferenceFact, ...]:
+    """documents: (year, source, text) per Treasury year, source TREASURY_SOURCE_CSV or TREASURY_SOURCE_ATOM."""
     observations = tuple(
         row
-        for xml in xml_documents
-        for row in parse_treasury_curve(xml, received_at=acquired_at)
+        for year, source, document in documents
+        for row in _parse_treasury_year(source, year, document, received_at=acquired_at)
         if plan.start_date <= row.rate_date <= plan.end_date
     )
     facts = tuple(
@@ -248,6 +291,32 @@ def _rate_facts(xml_documents, *, plan, acquired_at) -> tuple[ReferenceFact, ...
     if max(dict(row.values)["rate_date"] for row in facts) < plan.end_date:
         raise ValueError("historical Treasury coverage does not reach the requested end")
     return facts
+
+
+def _treasury_failure(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"[:300]
+
+
+def _fetch_treasury_year(treasury, year: int, *, plan, clock) -> tuple[int, str, str, str]:
+    """(year, source, document, CSV failure) for one Treasury year: the per-year CSV when it downloads, parses
+    and serves at least one rate inside the window, else the r208 Atom feed of that year. An Atom failure
+    propagates as in r208 (chained to the CSV failure)."""
+    try:
+        document = treasury.fetch_historical_csv(year)
+        rows = parse_treasury_historical_csv(
+            document,
+            year=year,
+            received_at=_utc(clock(), "Treasury CSV received_at"),
+        )
+        if not any(plan.start_date <= row.rate_date <= plan.end_date for row in rows):
+            raise ValueError("Treasury historical CSV serves no rate inside the window")
+        return year, TREASURY_SOURCE_CSV, document, ""
+    except Exception as csv_error:  # noqa: BLE001 - any CSV failure falls back to the Atom feed
+        failure = _treasury_failure(csv_error)
+        try:
+            return year, TREASURY_SOURCE_ATOM, treasury.fetch_xml(year), failure
+        except Exception as atom_error:
+            raise atom_error from csv_error
 
 
 def acquire_historical_reference_backfill(
@@ -285,9 +354,13 @@ def acquire_historical_reference_backfill(
 
     earnings_rows = finnhub.fetch(plan.start_date, plan.end_date)
     fomc = federal_reserve.fetch()
-    treasury_xml = tuple(
-        treasury.fetch_xml(year)
+    treasury_years = tuple(
+        _fetch_treasury_year(treasury, year, plan=plan, clock=clock)
         for year in range(plan.start_date.year, plan.end_date.year + 1)
+    )
+    treasury_documents = tuple(
+        (year, source, document)
+        for year, source, document, _failure in treasury_years
     )
     acquired_at = _utc(clock(), "acquired_at")
     request = ReferenceSeedRequest(
@@ -332,13 +405,21 @@ def acquire_historical_reference_backfill(
             source="federal_reserve",
             member_kind=ReferenceKind.FOMC_COVERAGE,
         ),
-        *_rate_facts(treasury_xml, plan=plan, acquired_at=acquired_at),
+        *_rate_facts(
+            treasury_documents,
+            plan=plan,
+            acquired_at=acquired_at,
+        ),
     ))
     return HistoricalReferenceBackfillResult(
         plan,
         acquired_at,
         tuple(recorder.receipts),
         facts,
+        tuple(
+            (year, source, failure)
+            for year, source, _document, failure in treasury_years
+        ),
     )
 
 
@@ -414,6 +495,8 @@ def encode_historical_reference_artifact(result: HistoricalReferenceBackfillResu
             for fact in result.facts
         ],
     }
+    if result.treasury_sources:
+        payload["treasury_sources"] = _encode_value(result.treasury_sources)
     payload_sha256 = canonical_sha256(payload)
     return json.dumps(
         {"payload": payload, "payload_sha256": payload_sha256},
@@ -452,6 +535,15 @@ def decode_historical_reference_artifact(text: str) -> HistoricalReferenceBackfi
         _decode_value(payload["acquired_at"]),
         receipts,
         facts,
+        _decode_value(payload.get("treasury_sources", {"tuple": []})),
+    )
+
+
+def historical_treasury_sources(result: HistoricalReferenceBackfillResult) -> tuple[dict, ...]:
+    """Evidence rows: which Treasury source served each year (and why the CSV did not, when it did not)."""
+    return tuple(
+        {"year": year, "source": source, "csv_failure": failure or None}
+        for year, source, failure in result.treasury_sources
     )
 
 

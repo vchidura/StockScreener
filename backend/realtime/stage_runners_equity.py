@@ -71,7 +71,8 @@ from .reference_continuity import (
 )
 from .stage_database_v2 import V2StageDatabase
 from .stage_orchestrator import StageCancelled, StageContext, StageOutcome, StageRunner
-from .stage_runners_advanced_equity import advanced_input_gate_identity
+from .equity_ticker_set_aside import EQUITY_TICKER_SET_ASIDE_DEGRADED, MEMBER_MINUTE_SET_ASIDE
+from .stage_runners_advanced_equity import advanced_input_gate_identity, five_minute_set_aside_instruments
 from .ticker_projection import (
     bind_pattern_watch_build_id,
     pattern_watch_light,
@@ -121,6 +122,29 @@ def _is_session_close(context: StageContext) -> bool:
     calendar = exchange_calendars.get_calendar("XNYS")
     close = calendar.session_close(str(context.plan.session_date)).to_pydatetime()
     return context.window.cutoff == close
+
+
+def _session_close_work(
+    context: StageContext,
+    environment: RunnerEnvironment,
+) -> bool:
+    if environment.session_close_work is not None:
+        return environment.session_close_work
+    return _is_session_close(context)
+
+
+def _session_close_projection_scope(
+    environment: RunnerEnvironment,
+) -> dict[str, bool]:
+    return (
+        {}
+        if environment.session_close_work is None
+        else {
+            "complete_session_history": (
+                environment.session_close_work
+            )
+        }
+    )
 
 
 def _is_sha256(value: object) -> bool:
@@ -446,6 +470,7 @@ def finalize_five_minute_inputs(
     context: StageContext,
     *,
     build_id: str,
+    session_close_work: bool | None = None,
 ) -> tuple[str, tuple[str, ...]]:
     plan, window = context.plan, context.window
     if context.is_cancelled():
@@ -462,6 +487,17 @@ def finalize_five_minute_inputs(
         instrument_ids = tuple(int(row[0]) for row in cursor.fetchall())
     if not instrument_ids:
         raise ValueError("five-minute finalization requires exact equity members")
+    # r207 iso2 E3 (REALTIME_V2_TICKER_SET_ASIDE; OFF / nothing set aside: the list as before): the members the input
+    # gate set aside for this window get no 5m bar from it (their missing minute is unconfirmed). The later sweep keeps
+    # r208's gap-free/WAIVED policy and may derive a sparse final LATE bar; the published member row is marked.
+    all_instrument_ids = instrument_ids
+    set_aside = five_minute_set_aside_instruments(
+        database,
+        context,
+        session_close_work=session_close_work,
+    )
+    if set_aside:
+        instrument_ids = tuple(value for value in instrument_ids if value not in set_aside) or instrument_ids
     checked_at = max(context.started_at, window.cutoff).astimezone(timezone.utc)
     barrier_id = uuid5(
         NAMESPACE_URL,
@@ -507,7 +543,7 @@ def finalize_five_minute_inputs(
         verdict = evaluate_job_barrier_cursor(cursor, barrier_id)
     swept = sweep_missed_five_minute_windows(
         database, cohort_id=plan.cohort_id, cutoff=window.cutoff,
-        instrument_ids=instrument_ids, checked_at=checked_at, build_id=build_id,
+        instrument_ids=all_instrument_ids, checked_at=checked_at, build_id=build_id,
     )
     if swept:
         reasons.append(MISSED_FIVE_MINUTE_BARS_REQUEUED)
@@ -761,6 +797,7 @@ def equity_materialize_runner(environment: RunnerEnvironment) -> StageRunner:
                 compute,
                 context,
                 build_id=environment.build_id,
+                session_close_work=_session_close_work(context, environment),
             )
             if finalizer_state == "PENDING":
                 return StageOutcome.blocked(*finalizer_reasons)
@@ -790,7 +827,7 @@ def equity_materialize_runner(environment: RunnerEnvironment) -> StageRunner:
                 == ProviderTier.MASSIVE_ADVANCED.value
             ):
                 if (
-                    _is_session_close(context)
+                    _session_close_work(context, environment)
                     and not closing_daily_inputs_visible(
                         compute,
                         context,
@@ -799,7 +836,10 @@ def equity_materialize_runner(environment: RunnerEnvironment) -> StageRunner:
                 ):
                     return StageOutcome.blocked(CLOSING_DAILY_INPUTS_PENDING)
                 rollover_gate = close_rollover_gate_mode()
-                if rollover_gate != "OFF" and _is_session_close(context):
+                if (
+                    rollover_gate != "OFF"
+                    and _session_close_work(context, environment)
+                ):
                     missing_periods = closing_period_inputs_missing(
                         compute,
                         context,
@@ -823,7 +863,20 @@ def equity_materialize_runner(environment: RunnerEnvironment) -> StageRunner:
                     "stages_v1",
                 )
                 != "stages_v3"
-                else advanced_input_gate_identity(compute, context)
+                else advanced_input_gate_identity(
+                    compute,
+                    context,
+                    session_close_work=_session_close_work(context, environment),
+                )
+            )
+            ticker_set_aside = (
+                five_minute_set_aside_instruments(
+                    compute,
+                    context,
+                    session_close_work=_session_close_work(context, environment),
+                )
+                if gate_digest is not None
+                else ()
             )
             universe_sha256, input_sha256 = input_ready_identity(
                 compute,
@@ -839,6 +892,7 @@ def equity_materialize_runner(environment: RunnerEnvironment) -> StageRunner:
             *bars.degraded_reasons(),
             *finalizer_reasons,
             *derivation_reasons,
+            *((EQUITY_TICKER_SET_ASIDE_DEGRADED,) if ticker_set_aside else ()),
         ), receipt=CycleReceiptSpec(
             INPUT_READY,
             window.cutoff,
@@ -1057,6 +1111,11 @@ def equity_projection_runner(environment: RunnerEnvironment) -> StageRunner:
             if context.is_cancelled():
                 return StageOutcome.failed(STAGE_CANCELLED)
             light = pattern_watch_light()  # review P2-2: recorded on the receipt, used by recovery
+            ticker_set_aside = five_minute_set_aside_instruments(
+                compute,
+                context,
+                session_close_work=_session_close_work(context, environment),
+            )
             with pattern_watch_mode(light):
                 cycle = compute_realtime_ticker_cycle(
                     compute,
@@ -1067,10 +1126,26 @@ def equity_projection_runner(environment: RunnerEnvironment) -> StageRunner:
                     cutoff=window.cutoff,
                     known_by=receipt.known_by,
                     source_generation=receipt.reference_generation,
+                    **(
+                        {
+                            "screening_quality_by_instrument": {
+                                instrument_id: (MEMBER_MINUTE_SET_ASIDE,)
+                                for instrument_id in ticker_set_aside
+                            }
+                        }
+                        if ticker_set_aside
+                        else {}
+                    ),
                     allow_late_identity_continuity=(
                         environment.allow_late_identity_continuity
                     ),
                     should_stop=context.is_cancelled,
+                    **(
+                        {"persist": False}
+                        if environment.record_only
+                        else {}
+                    ),
+                    **_session_close_projection_scope(environment),
                 )
         except (
             StageCancelled,
@@ -1198,6 +1273,11 @@ def portal_publish_runner(
                 logger.warning("portal publish: cycle hand-off missing for window %s, rehydrating", window.window_id)
                 try:
                     # Review P2-2: in the Pattern Watch mode the cycle was projected in, not the current switch's.
+                    rehydrated_set_aside = five_minute_set_aside_instruments(
+                        publication,
+                        context,
+                        session_close_work=_session_close_work(context, environment),
+                    )
                     with pattern_watch_mode(split_pattern_watch_build_id(projection_receipt.build_id)[1]):
                         cycle = rehydrate_realtime_ticker_cycle(
                             publication, input_sha256=projection_receipt.input_sha256,
@@ -1205,10 +1285,21 @@ def portal_publish_runner(
                             session=plan.session_date, cutoff=window.cutoff,
                             known_by=projection_receipt.known_by,
                             source_generation=projection_receipt.reference_generation,
+                            **(
+                                {
+                                    "screening_quality_by_instrument": {
+                                        instrument_id: (MEMBER_MINUTE_SET_ASIDE,)
+                                        for instrument_id in rehydrated_set_aside
+                                    }
+                                }
+                                if rehydrated_set_aside
+                                else {}
+                            ),
                             allow_late_identity_continuity=(
                                 environment.allow_late_identity_continuity
                             ),
                             should_stop=context.is_cancelled,
+                            **_session_close_projection_scope(environment),
                         )
                 except CycleRehydrationMismatch:
                     logger.error("portal publish: the rehydrated cycle does not match the receipt of window %s",
@@ -1218,7 +1309,7 @@ def portal_publish_runner(
                     return StageOutcome.failed(STAGE_CANCELLED)
                 if context.is_cancelled():
                     return StageOutcome.failed(STAGE_CANCELLED)
-            session_close = _is_session_close(context)
+            session_close = _session_close_work(context, environment)
             # R78 (Nov 14): with REALTIME_V2_DAILY_PRODUCTS=JOB the daily products job builds the Dashboard; the window
             # never does (not even at the close), so its second loader slot is never created.
             dashboard = (

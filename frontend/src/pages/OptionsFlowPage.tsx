@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import {
   Activity,
   AlertTriangle,
@@ -19,7 +19,7 @@ import {
   type OptionFlowStrike,
   type OptionFlowSummary,
 } from '../services/api'
-import { msUntilWindowRead, OPTIONS_FIRST_CHECK_MS, windowTimeMs } from '../utils/refreshTiming'
+import { windowTimeMs } from '../utils/refreshTiming'
 import { SinceOpenLabel } from './optionsSinceOpen'
 import './OptionsFlowPage.css'
 
@@ -292,8 +292,6 @@ export default function OptionsFlowPage() {
   const flow = useQuery({
     queryKey: ['options', 'flow', ticker, sessionDate],
     queryFn: () => getOptionFlow(ticker, sessionDate || undefined),
-    refetchInterval: current => msUntilWindowRead(Date.now(), flowWindowMs(current.state.data), OPTIONS_FIRST_CHECK_MS,
-      60_000),
   })
   const data = flow.data?.data
   const selected = data?.selected_summary
@@ -325,6 +323,8 @@ export default function OptionsFlowPage() {
           next.set('underlyer', event.target.value)
           return next
         })}>{data.underlyers.map(row => <option key={row.underlying} value={row.underlying}>{row.underlying} · {row.asset_type}</option>)}</select></label>
+        {/* Dec 6 (user): the underlying's stock overview (chart, trade setup, levels), one click away. */}
+        <Link className="flow-command__out" to={`/ticker/${data.selected}`} title={`Open ${data.selected} in Stocks Overview`}>{data.selected} overview →</Link>
         <div className="flow-command__measure"><span>Chart measure</span><ProfileToggle value={profileMetric} onChange={setProfileMetric} /></div>
         <div className="flow-command__context"><Radio size={15} /><span><strong>{data.session_date ? formatDate(data.session_date) : 'Latest session'}</strong>{data.coverage_source === 'BREADTH' ? `Full listed chain (0-60 DTE, strikes within 20% of spot) · provider day volume and open interest · captured ${formatDateTime(data.breadth?.breadth_observed_at)}` : 'Selected ticker · latest complete matrix in this exchange session'}</span></div>
       </section>

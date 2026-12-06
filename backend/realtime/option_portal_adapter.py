@@ -275,6 +275,11 @@ class RealtimeOptionPackageMark:
         legs = []
         for leg in self.package.legs:
             evidence = by_instrument[leg.instrument_id]
+            mark_source = (
+                evidence.mark_source.value
+                if hasattr(evidence.mark_source, "value")
+                else str(evidence.mark_source)
+            )
             legs.append({
                 "leg_index": leg.leg_index,
                 "contract_id": leg.contract_id,
@@ -288,9 +293,9 @@ class RealtimeOptionPackageMark:
                 "entry_mark": leg.entry_mark,
                 "entry_valuation_policy_sha256": leg.valuation_policy_sha256,
                 "snapshot_multiplier": leg.multiplier,
-                "entry_mark_source": evidence.mark_source.value,
+                "entry_mark_source": mark_source,
                 "exit_mark": evidence.mark,
-                "exit_mark_source": evidence.mark_source.value,
+                "exit_mark_source": mark_source,
                 "valuation_policy_sha256": self.outcome.valuation_policy_sha256,
                 "snapshot_id": evidence.evidence_id,
                 "batch_id": self.evidence_batch_id,

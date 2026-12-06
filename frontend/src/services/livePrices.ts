@@ -163,7 +163,6 @@ export function useRunningSession(): string | null {
     queryKey: ['running-session'],
     queryFn: getAllTickersClosingSessions,
     staleTime: QUOTE_POLL_MS,
-    refetchInterval: QUOTE_POLL_MS,
     enabled: import.meta.env.VITE_REALTIME_ONLY === 'true',
   })
   return runningSessionOf(data)
@@ -214,7 +213,6 @@ export function useLivePrices(tickers: string[], session: string | null) {
     queryKey: ['live-quotes', session, scope],
     queryFn: () => batched(tickers, getLatestQuotesBatch, ticker => getLatestQuote(ticker)),
     enabled: active,
-    refetchInterval: QUOTE_POLL_MS,
     placeholderData: previous => previous,
   })
   // Quotes are cheap and tell us when a window has published; bars are read only then.

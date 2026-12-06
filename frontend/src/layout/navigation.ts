@@ -8,6 +8,7 @@ import {
   Layers,
   LayoutGrid,
   LayoutDashboard,
+  LineChart,
   Radar,
   Route,
   ScanSearch,
@@ -85,8 +86,9 @@ export const NAV_GROUPS: NavGroup[] = [
       // Nov 27 (user): named Market Universe (was All Tickers); the address is unchanged.
       { to: '/overview', label: 'Market Universe', icon: Table2 },
       { to: '/market-conditions', label: 'Market Conditions', icon: Activity },
+      // Dec 5 (user): the sector and stock reads of Market Conditions (rotation, sector board, seasonality, breadth, stocks).
+      { to: '/sector-performance', label: 'Sector Performance', icon: LineChart },
       { to: '/sector-intelligence', label: 'Sector Intelligence', icon: Layers },
-      { to: '/pattern-watch', label: 'Pattern Watch', icon: Radar },
     ],
   },
   {
@@ -112,6 +114,8 @@ export const NAV_GROUPS: NavGroup[] = [
       { to: '/momentum-pullback', label: 'Momentum Pullback', icon: Activity },
       { to: '/bearish-bounce', label: 'Bearish Bounce', icon: TrendingDown },
       { to: '/fibonacci', label: 'Fibonacci', icon: Sigma },
+      // Dec 5 (user): a per-ticker setup scan, so it sits with the strategies (was under Market); the address is unchanged.
+      { to: '/pattern-watch', label: 'Pattern Watch', icon: Radar },
     ],
   },
   {

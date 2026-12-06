@@ -116,6 +116,6 @@ test('the page states its limits and never offers a trade', () => {
   assert.match(page, /ov-bar--hatch/)
   assert.match(page, /Show as table/)
   assert.doesNotMatch(page, /\b(Buy|Sell|Order now|Trade this)\b/)
-  // Reads follow the 5-minute chain capture like the other Options pages.
-  assert.match(page, /msUntilWindowRead\(Date\.now\(\), windowTimeMs\(current\.state\.data\?\.observed_at\), OPTIONS_FIRST_CHECK_MS/)
+  // Dec 5 (user): no automatic re-read; the header's refresh reads the latest capture.
+  assert.doesNotMatch(page, /refetchInterval/)
 })

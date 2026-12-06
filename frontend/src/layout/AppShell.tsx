@@ -210,9 +210,11 @@ function HeaderMarketPanel({ context, realtimeOnly }: { context: PageContextValu
   const sessionClose = useMarketSessionClose(realtimeOnly)
   const open = realtimeOnly && marketSessionOpen(publication, new Date(), sessionClose)
   const closed = historical || (realtimeOnly && !open)
-  const mode = context.mode ?? (closed ? 'Session close' : realtimeOnly ? 'Real-Time' : 'Research')
+  const closingPending = !optionsPage && publication?.status === 'CLOSING_PENDING' && !historical
+  const mode = context.mode ?? (closingPending ? 'Closing pending' : closed ? 'Session close' : realtimeOnly ? 'Real-Time' : 'Research')
   const modeTitle = context.modeTitle ?? (historical
     ? 'A past session is selected: its closing data is shown.'
+    : closingPending ? 'The 4:00 PM Equity window is current; daily, weekly and monthly closing views are still publishing.'
     : closed ? 'Market closed: the last session\'s closing data is shown. Real-Time from 9:30 AM to 4:00 PM ET on trading days (to 1:00 PM ET on an early-close day).'
       : realtimeOnly ? 'Market open: the newest published data, updated as each window publishes.' : undefined)
   return (

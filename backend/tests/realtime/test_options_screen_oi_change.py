@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from options.discovery import (
-    CONTRACT_FILTERS, OI_CHANGE_CONTRACT_FILTERS, OPTIONS_SCREEN_OI_CHANGE_SWITCH as SWITCH, ContractRange,
+    CONTRACT_FILTERS, OI_CHANGE_CONTRACT_FILTERS, OPTIONS_SCREEN_OI_CHANGE_SWITCH as SWITCH, SCREENER_EXTRA_FILTERS, ContractRange,
     EligibleChainQuery, OiChangeEligibleChainQuery, contract_filter_sql, contract_filters,
     options_screen_oi_change_enabled,
 )
@@ -101,10 +101,15 @@ def test_off_the_catalog_fields_and_screens_are_as_before():
     with TestClient(_app()) as client:
         served = client.get("/api/options/discovery-catalog", params={"cohort_id": str(COHORT)})
     assert served.status_code == 200
-    assert served.json() == {
-        **build_discovery_catalog(), "contract_filters": CONTRACT_FILTERS, "screens": builtin_screen_catalog(),
+    body = served.json()
+    # Dec 6: the realtime Screener's catalog adds its own fields (spread, IV rank, IV percentile) after the contract
+    # filters; with the switch off it still has no open interest change field or screen.
+    assert {key: value for key, value in body.items() if key != "contract_filters"} == {
+        **build_discovery_catalog(), "screens": builtin_screen_catalog(),
     }
-    assert list(served.json()["contract_filters"]) == list(CONTRACT_FILTERS)
+    assert list(body["contract_filters"]) == [*CONTRACT_FILTERS, *SCREENER_EXTRA_FILTERS]
+    assert all(body["contract_filters"][key] == value for key, value in CONTRACT_FILTERS.items())
+    assert list(served.json()["contract_filters"]) == [*CONTRACT_FILTERS, *SCREENER_EXTRA_FILTERS]
 
 
 @pytest.mark.parametrize("value", (None, "", "OFF", "off"))
@@ -243,7 +248,7 @@ def test_on_the_catalog_lists_the_fields_and_the_two_screens(monkeypatch):
         unknown = client.post("/api/options/eligible-chain/query", params={"cohort_id": str(COHORT)},
                               json={"sort": "not_a_field"})
     assert accepted.status_code == 503 and unknown.status_code == 422  # accepted: past validation, no repository here
-    assert list(served["contract_filters"]) == [*CONTRACT_FILTERS, *OI_CHANGE_CONTRACT_FILTERS]
+    assert list(served["contract_filters"]) == [*CONTRACT_FILTERS, *SCREENER_EXTRA_FILTERS, *OI_CHANGE_CONTRACT_FILTERS]
     assert served["contract_filters"]["open_interest_change"] == {
         "label": "OI change", "unit": "contracts", "integer": True}
     assert served["contract_filters"]["open_interest_change_fraction"]["unit"] == "fraction"

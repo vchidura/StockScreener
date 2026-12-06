@@ -262,6 +262,63 @@ def test_advanced_window_is_unpublished_by_default(tmp_path, monkeypatch):
     assert not args.publish
 
 
+def test_close_split_window_modes_keep_off_exact_and_separate_record_on(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    off = script.parse_args(BASE)
+    assert off.session_close_run is None
+    assert not off.ordinary_close_window
+    assert off.enabled_stages == script.BASE_STAGES
+    close_base = [
+        "2026-10-16T20:00:00+00:00"
+        if value == "2026-10-16T16:30:00+00:00"
+        else value
+        for value in BASE
+    ]
+
+    record = script.parse_args([
+        *close_base,
+        "--window-key-suffix=-retry0",
+        "--retry-release-now",
+        "--completed-session-recovery",
+        "--session-close-run",
+        "RECORD",
+    ])
+    assert record.session_close_run == "RECORD"
+    assert record.enabled_stages == script.BASE_STAGES
+    ordinary = script.parse_args([
+        *close_base,
+        "--ordinary-close-window",
+        "--continuous-publication",
+    ])
+    assert ordinary.ordinary_close_window
+    assert ordinary.session_close_run is None
+    assert "PORTAL_PUBLISH" in ordinary.enabled_stages
+
+    on = script.parse_args([
+        *close_base,
+        "--window-key-suffix=-retry0",
+        "--retry-release-now",
+        "--completed-session-recovery",
+        "--session-close-run",
+        "ON",
+        "--continuous-publication",
+    ])
+    assert on.session_close_run == "ON"
+    assert "PORTAL_PUBLISH" in on.enabled_stages
+    with pytest.raises(SystemExit):
+        script.parse_args([
+            *close_base,
+            "--window-key-suffix=-retry0",
+            "--retry-release-now",
+            "--completed-session-recovery",
+            "--session-close-run",
+            "ON",
+        ])
+
+
 def test_development_diagnostic_equity_stops_at_projection():
     environment = {
         "REALTIME_V3_VALIDATION_MODE": "DEVELOPMENT_DIAGNOSTIC",
@@ -450,6 +507,54 @@ def test_retry_execution_deadline_is_explicit_and_timezone_aware():
             "--retry-release-now",
             "--execution-deadline",
             "2026-10-16T16:34:30",
+        ])
+
+
+def test_only_completed_session_recovery_can_raise_the_window_budget():
+    retry = [
+        "--window-key-suffix=-retry5",
+        "--retry-release-now",
+    ]
+    with pytest.raises(SystemExit):
+        script.parse_args([
+            *BASE,
+            *retry,
+            "--completion-budget-seconds",
+            "900",
+        ])
+    with pytest.raises(SystemExit):
+        script.parse_args([
+            *BASE,
+            "--completed-session-recovery",
+            "--completion-budget-seconds",
+            "900",
+        ])
+
+    args = script.parse_args([
+        *BASE,
+        *retry,
+        "--completed-session-recovery",
+        "--completion-budget-seconds",
+        "900",
+    ])
+
+    assert args.completed_session_recovery
+    assert args.completion_budget_seconds == 900
+    assert script._deadline_offset_overrides(args) == {
+        "EQUITY_PROJECTION": 900,
+        "PORTAL_PUBLISH": 900,
+        "STRATEGY_PUBLISH": 900,
+    }
+    ordinary = script.parse_args(BASE)
+    assert script._deadline_offset_overrides(ordinary) == {}
+
+    with pytest.raises(SystemExit):
+        script.parse_args([
+            *BASE,
+            *retry,
+            "--completed-session-recovery",
+            "--completion-budget-seconds",
+            "901",
         ])
 
 

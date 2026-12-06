@@ -8,6 +8,15 @@ import type { PatternWatchResponse, PatternWatchRow, PatternWatchState } from '.
 
 export const LONG_FRAMES = new Set(['1d', '1wk', '1mo'])
 
+/** Dec 5 2026 (user): head and shoulders, inverse head and shoulders, triple top and triple bottom were removed from the
+    detector (on 2018-2025 daily bars none beat random entries with the same target and stop, and on the portal they
+    took a third of the rows). Publications made before that still carry them, so every reader drops them here. */
+export const RETIRED_PATTERN_TYPES: ReadonlySet<string> = new Set([
+  'HEAD_AND_SHOULDERS', 'INVERSE_HEAD_AND_SHOULDERS', 'TRIPLE_TOP', 'TRIPLE_BOTTOM',
+])
+
+export const isShownPattern = (pattern: { type: string }) => !RETIRED_PATTERN_TYPES.has(pattern.type)
+
 /** Pattern Watch reads the running session's latest window (not a saved close) when today is the selected date. */
 export const readsRunningSession = (realtimeOnly: boolean, runningSession: string | null | undefined, sessionDate: string) => (
   realtimeOnly && !!runningSession && sessionDate === runningSession
@@ -102,7 +111,8 @@ export function watchView(row: PatternWatchRow): { status: PatternWatchState['st
 export function patternRows(data: PatternWatchResponse | undefined, useFormingBar: boolean): PatternWatchRow[] {
   if (!data) return []
   const detected = useFormingBar && data.forming_bar_view ? data.forming_bar_view.results : data.results
-  return useFormingBar ? detected : [...detected, ...(data.held_results ?? [])]
+  const rows = useFormingBar ? detected : [...detected, ...(data.held_results ?? [])]
+  return rows.filter(row => isShownPattern(row.pattern))
 }
 
 export const matchesWatchFilter = (row: PatternWatchRow, filter: string) => (

@@ -14,6 +14,7 @@ import {
   tickerBreakdown,
 } from './marketBoardModel'
 import { INDEX_BAND_NOTE, IndexBandCells, useIndexBand } from './IndexBand'
+import { patternTickerPath } from './patternWatchNavigation'
 import './OptionsFlowPage.css'
 import './OptionsOverviewPage.css'
 import './MarketConditionsPage.css'
@@ -121,25 +122,24 @@ const TRANSIENT_RETRY = { retry: 2, retryDelay: (attempt: number) => Math.min(2_
 export default function DashboardNext() {
   const identity = usePortalIdentity()
   const [moverView, setMoverView] = useState<'gainers' | 'losers' | 'volume'>('gainers')
-  const boardQuery = useQuery({ queryKey: ['market-board'], queryFn: getMarketBoard, staleTime: 60_000, refetchInterval: 60_000, placeholderData: keepPreviousData })
+  const boardQuery = useQuery({ queryKey: ['market-board'], queryFn: getMarketBoard, staleTime: 60_000, placeholderData: keepPreviousData })
   const board = boardQuery.data
-  const stockAlerts = useQuery({ queryKey: ['dashboard-stock-alerts'], queryFn: () => getAlertView({ view: 'latest', offset: 0, limit: LIST_ROWS }), refetchInterval: 60_000, ...TRANSIENT_RETRY })
+  const stockAlerts = useQuery({ queryKey: ['dashboard-stock-alerts'], queryFn: () => getAlertView({ view: 'latest', offset: 0, limit: LIST_ROWS }), ...TRANSIENT_RETRY })
   const datasets = useQuery({
     queryKey: ['option-detector-datasets'], queryFn: getOptionDetectorDatasets, staleTime: 300_000, ...TRANSIENT_RETRY,
-    refetchInterval: query => (query.state.data?.available ? false : 30_000),
   })
   const dataset = datasets.data?.available ? datasets.data.data?.default_dataset_id ?? '' : ''
   const optionAlerts = useQuery({
     queryKey: ['dashboard-option-alerts', dataset], queryFn: () => getOptionDetectorAlerts({ dataset_id: dataset, scope: 'LATEST', limit: LIST_ROWS }),
-    enabled: Boolean(dataset), refetchInterval: 60_000, ...TRANSIENT_RETRY,
+    enabled: Boolean(dataset), ...TRANSIENT_RETRY,
   })
-  const patterns = useQuery({ queryKey: ['dashboard-patterns'], queryFn: () => scanChartPatterns('1d'), staleTime: 300_000, refetchInterval: 300_000, ...TRANSIENT_RETRY })
+  const patterns = useQuery({ queryKey: ['dashboard-patterns'], queryFn: () => scanChartPatterns('1d'), staleTime: 300_000, ...TRANSIENT_RETRY })
   const exposures = useQueries({ queries: POSITIONING.map(underlyer => ({
     queryKey: ['dashboard-exposure', underlyer], queryFn: () => getOptionExposureLevels(underlyer),
-    staleTime: 300_000, refetchInterval: 300_000, ...TRANSIENT_RETRY,
+    staleTime: 300_000, ...TRANSIENT_RETRY,
   })) })
   const tides = useQueries({ queries: POSITIONING.map(underlyer => ({
-    queryKey: ['options-tide', underlyer], queryFn: () => getOptionsTide(underlyer), staleTime: 60_000, refetchInterval: 60_000, ...TRANSIENT_RETRY,
+    queryKey: ['options-tide', underlyer], queryFn: () => getOptionsTide(underlyer), staleTime: 60_000, ...TRANSIENT_RETRY,
   })) })
   // Nov 26 (user): today's exchange hours for the status strip; the same query (key, reader, timing) as the header's
   // `useMarketSessionClose`, so it adds no request.
@@ -176,6 +176,17 @@ export default function DashboardNext() {
   const optionReview = optionAlerts.data?.available ? optionAlerts.data.data : undefined
   const optionRows = optionReview?.rows?.slice(0, LIST_ROWS) ?? []
   const readiness = { AT_EDGE: 0, NEAR_EDGE: 1, FORMING: 2 } as const
+  // Dec 5 (user): a setup opens the ticker chart with its pattern drawn, the same address Pattern Watch builds (pattern,
+  // frame, channel and the publication's cohort and workspace snapshot), not the bare ticker page.
+  const patternLink = (row: NonNullable<typeof patterns.data>['results'][number]) => {
+    const publication = patterns.data?.publication
+    const query = new URLSearchParams()
+    if (publication) query.set('cohort_id', publication.cohort_id)
+    return patternTickerPath({
+      ticker: row.ticker, interval: row.interval ?? '1d', patternType: row.pattern.type, hasChannel: row.channel != null,
+      snapshotId: publication?.workspaces.find(item => item.ticker === row.ticker)?.snapshot_id,
+    }, query.toString())
+  }
   const setups = [...(patterns.data?.results ?? [])].filter(row => row.pattern.readiness !== 'FORMING')
     .sort((left, right) => readiness[left.pattern.readiness] - readiness[right.pattern.readiness] || (left.pattern.edge_distance_atr ?? Infinity) - (right.pattern.edge_distance_atr ?? Infinity))
     .slice(0, LIST_ROWS)
@@ -230,7 +241,7 @@ export default function DashboardNext() {
         {[...sectors].sort((left, right) => (right.return1 ?? -Infinity) - (left.return1 ?? -Infinity)).map(item => {
           const strength = isNumber(item.return1) && sectorEnd > 0 ? Math.min(1, Math.abs(item.return1) / sectorEnd) : 0
           const style: CSSProperties = { background: `color-mix(in srgb, var(${(item.return1 ?? 0) >= 0 ? '--tm-pos' : '--tm-neg'}) ${Math.round(8 + 46 * strength)}%, var(--tm-surface))` }
-          return <Link key={item.key} to={`/market-conditions?focus=${item.key}`} className="db-heat__cell" style={style}
+          return <Link key={item.key} to={`/sector-performance?focus=${item.key}`} className="db-heat__cell" style={style}
             title={`${item.label}: ${formatPercent(item.return1)} today, ${formatPoints(item.relative?.SPY?.['20'], 1)} vs SPY over 20 sessions`}>
             <strong>{item.key}</strong><span>{formatPercent(item.return1)}</span><small>{item.label}</small></Link>
         })}
@@ -286,7 +297,8 @@ export default function DashboardNext() {
           {setups.length ? <div className="flow-table-wrap"><table className="flow-table mb-table">
             <thead><tr><th scope="col">Stock</th><th scope="col">Pattern</th><th scope="col">Bias</th><th scope="col">Where</th><th scope="col">Boundary</th><th scope="col">Distance</th></tr></thead>
             <tbody>{setups.map(row => <tr key={`${row.ticker}-${row.pattern.type}`}>
-              <td><Link className="db-ticker" to={`/ticker/${row.ticker}`}>{row.ticker}</Link></td><td>{row.pattern.name}</td>
+              <td><Link className="db-ticker" to={patternLink(row)} title={`Open ${row.ticker} with its ${row.pattern.name} drawn`}>{row.ticker}</Link></td>
+              <td><Link className="db-pattern" to={patternLink(row)} title={`Open ${row.ticker} with its ${row.pattern.name} drawn`}>{row.pattern.name}</Link></td>
               <td className={row.pattern.bias === 'BULLISH' ? 'mb-up' : row.pattern.bias === 'BEARISH' ? 'mb-down' : ''}>{words(row.pattern.bias)}</td>
               <td>{row.pattern.readiness === 'AT_EDGE' ? 'At' : 'Near'} {row.pattern.boundary_role}</td>
               <td>{formatPrice(row.pattern.boundary_price)}</td><td>{isNumber(row.pattern.edge_distance_atr) ? `${row.pattern.edge_distance_atr.toFixed(2)} ATR` : '—'}</td>
@@ -302,7 +314,7 @@ export default function DashboardNext() {
         </div>
       </Section>
 
-      <p className="db-foot"><Activity size={13} /> Research observations, not trade signals. Coverage is the tracked universe; sector and stock detail is on <Link to="/market-conditions">Market Conditions</Link>.</p>
+      <p className="db-foot"><Activity size={13} /> Research observations, not trade signals. Coverage is the tracked universe; sector and stock detail is on <Link to="/sector-performance">Sector Performance</Link>, the market backdrop on <Link to="/market-conditions">Market Conditions</Link>.</p>
     </div>
   )
 }

@@ -52,6 +52,37 @@ function compile(file, overrides = {}) {
   return module.exports
 }
 
+test('session-close publication refreshes active reads without changing cohort', async () => {
+  globalThis.__regressionEnvironment = {}
+  let status = 'CLOSING_PENDING'
+  const identity = {
+    equity: {
+      cohort_id: 'same-cohort', session_date: '2026-12-04', status,
+      latest_session_date: '2026-12-04', release_id: 'ordinary-close',
+      cutoff: '2026-12-04T21:00:00+00:00',
+    },
+    options: null,
+    options_reads_enabled: false,
+    session_cohorts: { '2026-12-04': 'same-cohort' },
+    options_session_cohorts: {},
+  }
+  try {
+    const service = compile('services/portalIdentity.ts', {
+      react: { useSyncExternalStore: () => null },
+      axios: { default: { get: async () => ({ data: {
+        ...identity,
+        equity: { ...identity.equity, status },
+      } }) } },
+    })
+
+    assert.equal(await service.refreshPortalIdentity(), false)
+    status = 'CURRENT'
+    assert.equal(await service.refreshPortalIdentity(), true)
+  } finally {
+    delete globalThis.__regressionEnvironment
+  }
+})
+
 test('portal identity recovery refetches active queries without a cohort change', async () => {
   const originalWindow = globalThis.window
   let effect, poll, refreshes = 0, invalidations = 0

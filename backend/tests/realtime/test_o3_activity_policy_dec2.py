@@ -126,11 +126,14 @@ def _records(build):
 # ---- switches and policy -------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("reader,setting", [(rest_activity_mode, REST_SETTING), (dte_review_mode, REVIEW_SETTING)])
-def test_the_switches_parse_off_and_record_and_refuse_on_and_anything_else(reader, setting):
+def test_the_switches_parse_off_and_record_and_refuse_invalid_values(reader, setting):
     assert reader({}) is RecordMode.OFF and reader({setting: " "}) is RecordMode.OFF
     assert reader({setting: " record "}) is RecordMode.RECORD
-    with pytest.raises(ValueError, match="RECORD only"):
-        reader({setting: "ON"})
+    if setting == REST_SETTING:
+        assert reader({setting: "ON"}) is RecordMode.ON
+    else:
+        with pytest.raises(ValueError, match="RECORD only"):
+            reader({setting: "ON"})
     for raw in ("YES", "1", "RECORDED"):
         with pytest.raises(ValueError, match=setting):
             reader({setting: raw})
@@ -144,13 +147,23 @@ def test_the_start_check_needs_the_shadow_and_rb5_for_w2_and_nothing_for_w5():
     with pytest.raises(ValueError, match=RB5):
         prepare_o3_activity_policy({REST_SETTING: "RECORD", SHADOW: "RECORD"})
     assert prepare_o3_activity_policy({REST_SETTING: "RECORD", SHADOW: "RECORD", RB5: "ON"})[0] is RecordMode.RECORD
+    with pytest.raises(ValueError, match=SHADOW):
+        prepare_o3_activity_policy({REST_SETTING: "ON", SHADOW: "RECORD", RB5: "ON", x5.SETTING: "RECORD"})
+    with pytest.raises(ValueError, match=x5.SETTING):
+        prepare_o3_activity_policy({REST_SETTING: "ON", SHADOW: "ON", RB5: "ON"})
+    assert prepare_o3_activity_policy(
+        {REST_SETTING: "ON", SHADOW: "ON", RB5: "ON", x5.SETTING: "RECORD"}
+    )[0] is RecordMode.ON
 
 
-def test_the_shadow_on_is_built_but_refused_at_start():
+def test_the_shadow_on_is_accepted_only_with_w2_on():
     assert shadow.o1_o3_activity_shadow_mode({SHADOW: "on"}) is shadow.O1O3ActivityShadowMode.ON
     assert shadow.o1_o3_activity_shadow_on({SHADOW: "ON"}) and not shadow.o1_o3_activity_shadow_on({SHADOW: "RECORD"})
-    with pytest.raises(ValueError, match="refused until W2 is accepted"):
+    with pytest.raises(ValueError, match=REST_SETTING):
         shadow.prepare_o1_o3_activity_shadow({SHADOW: "ON"})
+    assert shadow.prepare_o1_o3_activity_shadow(
+        {SHADOW: "ON", REST_SETTING: "ON"}
+    ) is shadow.O1O3ActivityShadowMode.ON
 
 
 def test_the_window_service_runs_the_start_check_and_logs_the_setting():
@@ -166,6 +179,9 @@ def test_the_window_service_runs_the_start_check_and_logs_the_setting():
     policy_module.log_o3_activity_policy_setting(RecordMode.OFF, RecordMode.RECORD, emit=lambda *a: lines.append(a))
     ((event, document),) = lines
     assert event == policy_module.SETTING_EVENT and document["dte_review"] == "RECORD" and document["applied"] is False
+    lines.clear()
+    policy_module.log_o3_activity_policy_setting(RecordMode.ON, RecordMode.OFF, emit=lambda *a: lines.append(a))
+    assert lines[0][1]["rest_activity"] == "ON" and lines[0][1]["applied"] is True
 
 
 def test_the_policy_is_record_only_and_validated():
@@ -645,8 +661,22 @@ def test_rb5bs_non_bound_contracts_can_feed_w1_as_promotion_requests():
             {"short": "S", "long": "L", "not_bound": ["O:AAPL261016P00095000"]}]}})
     try:
         requests, state = policy_module.activity_promotion_requests(cohort, CUTOFF)
+        assert x5.w2_activity_promotion_requests(
+            cohort, CUTOFF, environ={REST_SETTING: "RECORD"}
+        ) == ((), {"status": "OFF"})
+        wired, wired_state = x5.w2_activity_promotion_requests(
+            cohort, CUTOFF, environ={REST_SETTING: "ON"}
+        )
     finally:
         shadow._STATE.update(key=None, read=None, reads=0, assemblies=0, document=None)
     assert state == {"status": "OK", "requests": 2}
+    assert wired == requests and wired_state == state
     assert [(request.source, request.legs, request.ratio) for request in requests] == [
         ("ACTIVITY_PROMOTION", (BROAD_HOT,), 6.0), ("ACTIVITY_PROMOTION", ("O:AAPL261016P00095000",), None)]
+    promoted = x5.build_promotion_set(
+        wired,
+        bound=(),
+        cap=3,
+        priority=(*x5.SOURCES, "ACTIVITY_PROMOTION"),
+    )
+    assert promoted.contracts == (BROAD_HOT, "O:AAPL261016P00095000")

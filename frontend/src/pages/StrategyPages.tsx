@@ -155,14 +155,14 @@ function StrategyPage<Scanners extends Record<string, StrategyBoardScanner<{ tic
   }, { replace: true })
   const query = useQuery({
     queryKey: ['strategy-board', spec.page, interval], queryFn: () => getStrategyBoard<Scanners>(spec.page, interval),
-    placeholderData: keepPreviousData, refetchInterval: 60_000, retry: false,
+    placeholderData: keepPreviousData, retry: false,
   })
   /* P1-2 (Nov 28): the Hourly button follows the data. While the API has no 1h release for the cohort (Nov 27: no live
      job publishes one) it is disabled with a note; once a release exists the same read succeeds and the button turns on
      by itself. The check shares the hourly board's cache entry, so choosing Hourly then needs no second read. */
   const hourly = useQuery({
     queryKey: ['strategy-board', spec.page, '1h'], queryFn: () => getStrategyBoard<Scanners>(spec.page, '1h'),
-    enabled: interval === '1d', staleTime: 300_000, refetchInterval: interval === '1d' ? 300_000 : false, retry: false,
+    enabled: interval === '1d', staleTime: 300_000, retry: false,
   })
   const hourlyUnpublished = interval === '1d' && hourlyReleaseMissing(hourly.error)
   const board = query.data && query.data.interval === interval ? query.data : undefined

@@ -575,6 +575,26 @@ def rb5_promotion_requests(cohort_id, cutoff: datetime) -> tuple[tuple[Promotion
         return (), {"status": f"FAILED:{type(error).__name__}"}
 
 
+def w2_activity_promotion_requests(
+    cohort_id,
+    cutoff: datetime,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[tuple[PromotionRequest, ...], dict]:
+    """W2 ON only: the shadow's non-bound O1/O3 legs join X5. OFF/RECORD make no request."""
+    try:
+        from .advanced_options_o3_activity_policy import (
+            activity_promotion_requests,
+            rest_activity_applied,
+        )
+
+        if not rest_activity_applied(environ):
+            return (), {"status": "OFF"}
+        return activity_promotion_requests(cohort_id, cutoff)
+    except Exception as error:  # noqa: BLE001 - W2 never removes X5's existing requests
+        return (), {"status": f"FAILED:{type(error).__name__}"}
+
+
 def chain_only_requests(plan) -> tuple[tuple[PromotionRequest, ...], dict]:
     """The CHAIN_ONLY source (Nov 30 2026): the contracts the window's OS lanes asked a price for
     (`advanced_options_os_chain_price`, REALTIME_V3_OS_CHAIN_PRICE=RECORD): for a live OS signal without a streamed
@@ -1251,17 +1271,29 @@ class _WindowStep:
         monitored_state["requests"] = len(monitored)
         promotion, rb5_state = rb5_promotion_requests(self.cohort_id, self.cutoff)
         chain_only, chain_state = chain_only_requests(self.plan)
+        activity, activity_state = w2_activity_promotion_requests(
+            self.cohort_id,
+            self.cutoff,
+            environ=self.environ,
+        )
         # G106 W1 (Dec 2): REALTIME_V3_REST_CUTOFF_MARK=RECORD adds the contracts that block packages (OS / O1 debit
         # vertical legs, the stock-only chain picks, the RB9 route's kept-signal contracts) after X5's own sources,
         # within X5's caps, and skips only legs with a fresh streamed mark (a bound contract with a stale quote needs a
         # mark too). OFF (no context): exactly the set as before.
-        documents = {"monitored": monitored_state, "rb5": rb5_state, "chain_only": chain_state}
+        documents = {
+            "monitored": monitored_state,
+            "rb5": rb5_state,
+            "chain_only": chain_state,
+            **({} if activity_state["status"] == "OFF" else {"w2_activity": activity_state}),
+        }
         extra, set_bound, priority, cap = (), bound, self.policy.priority, self.policy.max_unique_contracts
         if self.mark_context is not None:
             extra, documents["rest_cutoff_mark"] = self.mark_context.feed_requests()
             set_bound, priority = tuple(self.mark_context.marked), self.mark_context.policy.priority
             cap = min(self.mark_context.policy.max_unique_contracts, self.policy.max_requests_per_window)
-        promotion_set = build_promotion_set((*monitored, *promotion, *chain_only, *extra), bound=set_bound,
+        if activity:
+            priority = tuple(dict.fromkeys((*priority, "ACTIVITY_PROMOTION")))
+        promotion_set = build_promotion_set((*monitored, *promotion, *chain_only, *extra, *activity), bound=set_bound,
                                             cap=cap, priority=priority)
         provider_budget = self.plan.control_plane.provider_budget
         ceiling = session_request_ceiling(self.policy, self.environ)
@@ -1501,16 +1533,14 @@ class _WindowStep:
 
 
 def _rest_cutoff_mark_context(provider, plan, preflight, environ, clock):
-    """G106 W1 (Dec 2): the REST cutoff mark's window context when REALTIME_V3_REST_CUTOFF_MARK is RECORD; None
-    otherwise (OFF, ON refused at start, an invalid value refused at start) and before the cutoff (the step reads
-    nothing then). Never raises."""
+    """W1 RECORD/ON feed context. OFF and before-cutoff return without reading."""
     try:
         from .options_rest_cutoff_mark import (
             FeedMode, RestCutoffMarkMode, feed_mode_or_off, rest_cutoff_mark_mode, window_context,
         )
 
         mark_mode = rest_cutoff_mark_mode(environ)
-        if mark_mode is not RestCutoffMarkMode.RECORD or clock() < plan.cutoff:
+        if mark_mode is RestCutoffMarkMode.OFF or clock() < plan.cutoff:
             return None
         # r207 route: REALTIME_V3_REST_CUTOFF_MARK_FEED=RECORD orders the feed by tier (OFF: the call as before).
         feed = feed_mode_or_off(environ)
@@ -1582,6 +1612,6 @@ __all__ = [
     "parse_quote_body", "parse_rest_cutoff_quotes_mode", "policy_from_document", "prepare_rest_cutoff_quotes",
     "quote_age_seconds", "quotes_request", "rb5_promotion_requests", "read_pinned_cutoff_quotes_cursor",
     "rest_cutoff_mark", "rest_cutoff_quotes_mode", "rest_mark_publication_hold", "run_window_rest_cutoff_quotes",
-    "selection_sha256", "session_request_ceiling",
+    "selection_sha256", "session_request_ceiling", "w2_activity_promotion_requests",
     "TAIL_SETTING", "TAIL_SECONDS_ENV", "TailMode", "tail_document", "tail_mode", "tail_seconds",
 ]

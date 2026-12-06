@@ -21,7 +21,7 @@ from typing import Literal, Mapping, Sequence, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from options.discovery import CONTRACT_FILTERS, OI_CHANGE_CONTRACT_FILTERS
+from options.discovery import CONTRACT_FILTERS, OI_CHANGE_CONTRACT_FILTERS, SCREENER_EXTRA_FILTERS
 
 SCREEN_SCHEMA_VERSION = "options-screen-v1"
 BUILTIN_SCREENS_PATH = Path(__file__).resolve().parent / "policies" / "option_screens_v1.json"
@@ -31,8 +31,9 @@ OI_CHANGE_SCREENS_PATH = Path(__file__).resolve().parent / "policies" / "option_
 # Fields a rule may read: the published contract fields plus the values the evaluator derives for every row.
 DERIVED_FIELDS = {
     "day_premium": "Day volume x option mark x 100 (USD); unavailable without both",
+    "spread_fraction": "(ask - bid) / midpoint of the retained quote; unavailable without a two-sided quote",
 }
-_FIELD_SPECIFICATIONS = {**CONTRACT_FILTERS, **OI_CHANGE_CONTRACT_FILTERS}
+_FIELD_SPECIFICATIONS = {**CONTRACT_FILTERS, **SCREENER_EXTRA_FILTERS, **OI_CHANGE_CONTRACT_FILTERS}
 SCREEN_FIELDS = tuple(sorted(set(_FIELD_SPECIFICATIONS) | set(DERIVED_FIELDS)))
 ScreenField = Literal[SCREEN_FIELDS]  # type: ignore[valid-type]
 ScreenOperator = Literal[">=", ">", "<=", "<", "==", "!=", "in", "not_in"]
@@ -80,8 +81,16 @@ AnyOf.model_rebuild()
 NotOf.model_rebuild()
 
 
+# Dec 6 2026 (user): an underlying the tier map does not list gets the middle tier, as the O1 flow policy (O-3, Nov 15,
+# `advanced_options_flow_policy.DEFAULT_FLOW_UNDERLYING_TIER`) and the U-SCAN lane already do. The tier maps name the
+# October / November names; excluding the rest left 16 of 25 underlyings out of the Unusual-activity screens and 9 out
+# of the U-scan screens on Dec 4. The policy file and its hashes are unchanged (the U-SCAN policy hash is built from
+# them); `untiered` keeps its stored value and the evaluation below applies the default.
+DEFAULT_UNDERLYING_TIER = "CORE_MEGA_CAP"
+
+
 class TierParameters(_Strict):
-    """Per-tier values a rule refers to by name; an underlying outside the tier map is excluded, never guessed."""
+    """Per-tier values a rule refers to by name; an underlying outside the tier map gets DEFAULT_UNDERLYING_TIER."""
     underlying_tiers: dict[str, str] = Field(min_length=1)
     values: dict[str, dict[str, float]] = Field(min_length=1)
     untiered: Literal["EXCLUDE"] = "EXCLUDE"
@@ -154,7 +163,12 @@ def derive_screen_fields(row: Mapping[str, object]) -> dict[str, object]:
     volume = _number(row.get("day_volume"))
     mark = _number(row.get("mark")) or _number(row.get("model_mark"))
     premium = volume * mark * 100 if volume is not None and mark is not None and mark > 0 else None
-    return {"day_premium": None if premium is None else format(premium.quantize(Decimal("0.01")), "f")}
+    bid, ask = _number(row.get("bid")), _number(row.get("ask"))
+    # Dec 6: the quoted spread as a share of the midpoint; a one-sided, crossed or zero quote has none.
+    midpoint = (bid + ask) / 2 if bid is not None and ask is not None and bid >= 0 and ask >= bid else None
+    spread = (ask - bid) / midpoint if midpoint is not None and midpoint > 0 else None
+    return {"day_premium": None if premium is None else format(premium.quantize(Decimal("0.01")), "f"),
+            "spread_fraction": None if spread is None else round(float(spread), 6)}
 
 
 def open_interest_change_fields(row: Mapping[str, object], previous: Mapping[str, object]) -> dict[str, object]:
@@ -196,7 +210,7 @@ def evaluate_screen(
     definition: ScreenDefinition, rows: Sequence[Mapping[str, object]],
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     """The rows the screen selects, in its order and within its caps, and what it did (for the page's notes)."""
-    selected, untiered = [], set()
+    selected, untiered, defaulted = [], set(), set()
     for row in rows:
         if definition.contract_type and row.get("contract_type") != definition.contract_type:
             continue
@@ -205,12 +219,15 @@ def evaluate_screen(
         if definition.parameters is not None:
             tier = definition.parameters.underlying_tiers.get(underlying)
             if tier is None:
-                untiered.add(underlying)
-                continue
+                if DEFAULT_UNDERLYING_TIER not in definition.parameters.values:
+                    untiered.add(underlying)  # a screen without the middle tier cannot default; it says so
+                    continue
+                tier = DEFAULT_UNDERLYING_TIER
+                defaulted.add(underlying)
             parameters = definition.parameters.values[tier]
         enriched = {**row, **derive_screen_fields(row)}
         if definition.parameters is not None:
-            enriched["screen_tier"] = definition.parameters.underlying_tiers[underlying]
+            enriched["screen_tier"] = tier
         if _holds(definition.rule, enriched, parameters):
             selected.append(enriched)
     present = [row for row in selected if _number(row.get(definition.sort)) is not None]
@@ -229,6 +246,7 @@ def evaluate_screen(
     return ordered, {
         "id": definition.id, "version": definition.version, "sha256": definition.sha256,
         "matched": len(selected), "shown": len(ordered), "untiered_underlyings": sorted(untiered),
+        "default_tier_underlyings": sorted(defaulted),
         "caps": definition.caps.model_dump(),
     }
 

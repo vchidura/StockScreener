@@ -255,9 +255,10 @@ def earnings_calendar_refresh_due_cursor(
     now: datetime,
     calendar: OptionExchangeCalendar,
     companies: Sequence[str] | None = None,
+    coverage_only: bool = False,
 ) -> bool:
-    """Due when nothing was fetched since the last close, or (`companies` given) when one of them has no valid
-    coverage now. The caller applies the retry backoff."""
+    """Due when nothing was fetched since the last close (not with `coverage_only`, r209 pre-open check), or when the
+    coverage, or (`companies` given) one company's, ends before the coming close. The caller applies the retry backoff."""
     cursor.execute(
         "SELECT MAX(checked_at),MAX(valid_until) "
         "FROM ref.market_event_coverage "
@@ -271,7 +272,7 @@ def earnings_calendar_refresh_due_cursor(
     coming_close = coming_session_close(now, calendar)
     if checked_at is None or valid_until is None or valid_until <= coming_close:
         return True
-    if checked_at < latest_completed_session_close(now, calendar):
+    if not coverage_only and checked_at < latest_completed_session_close(now, calendar):
         return True
     if not companies:
         return False
@@ -295,6 +296,7 @@ def refresh_earnings_calendar(
     calendar: OptionExchangeCalendar | None = None,
     per_symbol: bool = True,
     v2_mode: str | None = None,
+    coverage_only: bool = False,
 ) -> dict[str, object]:
     exchange = calendar or OptionExchangeCalendar("XNYS")
     mode = earnings_calendar_v2_mode() if v2_mode is None else earnings_calendar_v2_mode({
@@ -308,6 +310,7 @@ def refresh_earnings_calendar(
             now=now,
             calendar=exchange,
             companies=companies,
+            coverage_only=coverage_only,
         )
     if not due:
         return {"earnings_calendar": "CURRENT"}
@@ -384,6 +387,7 @@ def run_earnings_calendar_refresh(
     key_file: Path = FINNHUB_KEY_FILE,
     fetch: Callable[..., Sequence[Mapping[str, object]]] | None = None,
     v2_mode: str | None = None,
+    coverage_only: bool = False,
 ) -> dict[str, object]:
     """The maintenance slot's entry. Nothing here can stop the role, and only an error's
     type is reported, so the key cannot reach a log."""
@@ -399,9 +403,10 @@ def run_earnings_calendar_refresh(
                 RequestsReferenceHttpTransport(),
                 limits=ReferenceTransportLimits(maximum_requests=EARNINGS_MAXIMUM_REQUESTS),
             ).fetch
+        extra = {"coverage_only": True} if coverage_only else {}
         if v2_mode is None:
-            return refresh_earnings_calendar(provider, clock=clock, fetch=fetch)
-        return refresh_earnings_calendar(provider, clock=clock, fetch=fetch, v2_mode=v2_mode)
+            return refresh_earnings_calendar(provider, clock=clock, fetch=fetch, **extra)
+        return refresh_earnings_calendar(provider, clock=clock, fetch=fetch, v2_mode=v2_mode, **extra)
     except Exception as error:  # noqa: BLE001 - see above
         return {
             "earnings_calendar": "FAILED",

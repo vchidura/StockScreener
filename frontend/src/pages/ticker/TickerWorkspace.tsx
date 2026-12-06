@@ -105,6 +105,11 @@ export default function TickerWorkspace() {
             {item.label}
           </Link>
         ))}
+        {/* Dec 6 (user): the same stock's daily research read, one click away. */}
+        <Link className="ticker-tabs__out" to={`/stocks/research?${new URLSearchParams({ ticker: symbol.toUpperCase() })}`}
+          title={`Open ${symbol.toUpperCase()} in Stocks Research: trend, strategy history, volatility and levels by session`}>
+          Stocks Research →
+        </Link>
       </nav>
 
       <div className={active === 'overview' ? 'ticker-body ticker-body--with-rail' : 'ticker-body'}>

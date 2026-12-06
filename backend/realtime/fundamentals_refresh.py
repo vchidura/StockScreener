@@ -29,7 +29,12 @@ from .contracts import canonical_sha256
 from research.gics_sectors import effective_sector
 from .database_access_v2 import APP_ROLE
 from .earnings_calendar_refresh import _universe, desired_equity_members_cursor
-from .fed_calendar_refresh import coming_session_close, coverage_valid_until, latest_completed_session_close
+from .fed_calendar_refresh import (
+    before_session_open,
+    coming_session_close,
+    coverage_valid_until,
+    latest_completed_session_close,
+)
 from .reference_adapters import _fundamental_report_fact
 from .reference_facts import ReferenceFact, ReferenceFactRelation
 from .reference_repository import persist_reference_facts_cursor
@@ -38,6 +43,9 @@ from .reference_seed import ReferenceKind
 FUNDAMENTALS_VALIDITY = timedelta(days=3)
 FUNDAMENTALS_LOOKBACK = timedelta(days=366 * 5)
 FUNDAMENTALS_RETRY_BACKOFF = timedelta(hours=1)
+# r209 item 10: when coverage would end before the coming close, a failed fetch is retried after this instead of the hour
+# (the hour pushed a failed pre-open attempt past the open).
+FUNDAMENTALS_COVERAGE_RETRY_BACKOFF = timedelta(minutes=5)
 PROVIDER_KEY_FILE = Path("/run/secrets/realtime_v2_provider_key")
 # R60 (Nov 13): one batched request per endpoint for every company passed the transport's 2 MB per-response cap once the
 # list grew to 35 companies (income statements; ValueError at 07:26). Companies are fetched in groups of
@@ -136,11 +144,11 @@ def collect_fundamental_facts(
     return facts, counts
 
 
-def fundamentals_refresh_due_cursor(cursor, *, now: datetime, calendar: OptionExchangeCalendar,
-                                    securities: Mapping[str, SecurityReferenceRevision]) -> bool:
-    """Due when a company has no valid coverage, or the newest check predates the last close."""
+def fundamentals_due_reasons_cursor(cursor, *, now: datetime, calendar: OptionExchangeCalendar,
+                                    securities: Mapping[str, SecurityReferenceRevision]) -> tuple[bool, bool]:
+    """(coverage ends before the coming close for some company, newest check predates the last close)."""
     if not securities:
-        return False
+        return False, False
     cursor.execute(
         "SELECT security_id::text AS security_id,max(checked_at) AS checked_at,max(valid_until) AS valid_until "
         "FROM ref.fundamental_report_coverage WHERE security_id=ANY(%s::uuid[]) AND checked_at<=%s GROUP BY 1",
@@ -155,27 +163,43 @@ def fundamentals_refresh_due_cursor(cursor, *, now: datetime, calendar: OptionEx
     # Nov 30: due also when the coverage ends before the coming close (an early-close Friday's 3-day coverage ran out
     # at 18:12 on Monday, inside the session, where the idle-slot refresh cannot renew it).
     coming_close = coming_session_close(now, calendar)
+    expiring = stale = False
     for security in securities.values():
         row = rows.get(str(security.security_id)) or {}
         checked, valid = row.get("checked_at"), row.get("valid_until")
-        if checked is None or valid is None or valid <= coming_close or checked < last_close:
-            return True
-    return False
+        if checked is None or valid is None or valid <= coming_close:
+            expiring = True
+        elif checked < last_close:
+            stale = True
+    return expiring, stale
+
+
+def fundamentals_refresh_due_cursor(cursor, *, now: datetime, calendar: OptionExchangeCalendar,
+                                    securities: Mapping[str, SecurityReferenceRevision],
+                                    coverage_only: bool = False) -> bool:
+    """Due when a company has no coverage valid through the coming close, or (unless `coverage_only`, the r209
+    pre-open check) the newest check predates the last close."""
+    expiring, stale = fundamentals_due_reasons_cursor(cursor, now=now, calendar=calendar, securities=securities)
+    return expiring or (stale and not coverage_only)
 
 
 def refresh_fundamentals(provider, *, clock: Callable[[], datetime], transport,
-                         calendar: OptionExchangeCalendar | None = None) -> dict[str, object]:
+                         calendar: OptionExchangeCalendar | None = None,
+                         coverage_only: bool = False) -> dict[str, object]:
     exchange = calendar or OptionExchangeCalendar("XNYS")
     now = clock()
     with provider.transaction(APP_ROLE, read_only=True) as unit:
         universe, etfs = _universe(desired_equity_members_cursor(unit.cursor))
         companies = tuple(ticker for ticker in universe.equity_tickers if ticker not in etfs)
         securities = stored_security_revisions_cursor(unit.cursor, companies)
-        due = fundamentals_refresh_due_cursor(unit.cursor, now=now, calendar=exchange, securities=securities)
-    if not due:
+        expiring, stale = fundamentals_due_reasons_cursor(
+            unit.cursor, now=now, calendar=exchange, securities=securities,
+        )
+    if not (expiring or (stale and not coverage_only)):
         return {"fundamentals": "CURRENT"}
+    backoff = FUNDAMENTALS_COVERAGE_RETRY_BACKOFF if expiring else FUNDAMENTALS_RETRY_BACKOFF
     previous = _last_attempt.get("massive")
-    if previous is not None and now - previous < FUNDAMENTALS_RETRY_BACKOFF:
+    if previous is not None and now - previous < backoff:
         return {"fundamentals": "BACKOFF"}
     _last_attempt["massive"] = now
     facts, counts = collect_fundamental_facts(
@@ -190,6 +214,7 @@ def refresh_fundamentals(provider, *, clock: Callable[[], datetime], transport,
         persist_reference_facts_cursor(unit.cursor, facts)
     return {
         "fundamentals": "REFRESHED",
+        "coverage_expiring": expiring,
         "companies": len(securities),
         "missing_identity": sorted(set(companies) - set(securities)),
         "reports": sum(counts.values()),
@@ -198,7 +223,8 @@ def refresh_fundamentals(provider, *, clock: Callable[[], datetime], transport,
 
 
 def run_fundamentals_refresh(provider, *, clock: Callable[[], datetime], api_key: str | None = None,
-                             key_file: Path = PROVIDER_KEY_FILE, transport=None) -> dict[str, object]:
+                             key_file: Path = PROVIDER_KEY_FILE, transport=None,
+                             coverage_only: bool = False) -> dict[str, object]:
     """The maintenance slot's entry: never raises, and only an error's type is reported (the key never reaches a
     log). `api_key` is the role's own Massive key; `key_file` is the fallback."""
     try:
@@ -218,9 +244,50 @@ def run_fundamentals_refresh(provider, *, clock: Callable[[], datetime], api_key
                 maximum_requests=FUNDAMENTALS_MAXIMUM_REQUESTS, maximum_total_bytes=FUNDAMENTALS_MAXIMUM_TOTAL_BYTES,
                 maximum_rows=FUNDAMENTALS_MAXIMUM_ROWS,
             ))
+        if coverage_only:
+            return refresh_fundamentals(provider, clock=clock, transport=transport, coverage_only=True)
         return refresh_fundamentals(provider, clock=clock, transport=transport)
     except Exception as error:  # noqa: BLE001 - the Financials tab never blocks the role
         return {"fundamentals": "FAILED", "error_type": type(error).__name__}
+
+
+def run_pre_open_coverage_refresh(
+    provider,
+    *,
+    clock: Callable[[], datetime],
+    api_key: str | None = None,
+    earnings_v2: str | None = None,
+    calendar: OptionExchangeCalendar | None = None,
+    fundamentals=None,
+    fed_calendar=None,
+    earnings_calendar=None,
+) -> dict[str, object]:
+    """r209 item 10: the pre-open coverage check. Before a session's open, whatever the preparation role is doing (the
+    maintenance slot needs an IDLE pass, which a Monday / post-holiday start may not get before the open), renew every
+    reference coverage the session reads that would end before its close: fundamentals first (expired coverage drops
+    the ticker workspaces), then the Fed and earnings calendars. Each refresh fetches only when its coverage ends before
+    the coming close (`coverage_only`), so on an ordinary morning this is three read-only checks. Never raises.
+    `fundamentals` / `fed_calendar` / `earnings_calendar` replace the run_* entries in tests."""
+    try:
+        exchange = calendar or OptionExchangeCalendar("XNYS")
+        if not before_session_open(clock(), exchange):
+            return {"pre_open_coverage": "NOT_PRE_OPEN"}
+        from .earnings_calendar_refresh import run_earnings_calendar_refresh
+        from .fed_calendar_refresh import run_fed_calendar_refresh
+
+        fundamentals = fundamentals or (lambda: run_fundamentals_refresh(
+            provider, clock=clock, api_key=api_key, coverage_only=True))
+        fed_calendar = fed_calendar or (lambda: run_fed_calendar_refresh(provider, clock=clock, coverage_only=True))
+        earnings_calendar = earnings_calendar or (lambda: run_earnings_calendar_refresh(
+            provider, clock=clock, v2_mode=earnings_v2, coverage_only=True))
+        return {
+            "pre_open_coverage": "CHECKED",
+            **fundamentals(),
+            **fed_calendar(),
+            **earnings_calendar(),
+        }
+    except Exception as error:  # noqa: BLE001 - never stops the role
+        return {"pre_open_coverage": "FAILED", "error_type": type(error).__name__}
 
 
 def summary_json(result: Mapping[str, object]) -> str:

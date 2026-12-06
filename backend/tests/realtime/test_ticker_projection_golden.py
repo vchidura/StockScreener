@@ -24,7 +24,7 @@ from realtime.ticker_projection import (  # noqa: E402
 from tests.realtime.test_ticker_vertical_slice import ticker_fixture, ticker_projection  # noqa: E402
 
 GOLDEN = {
-    "pattern_watch": "432b0026d4478a13aa0e741f13117a0bb19a33c86c46cdec3cfb49ee301ba3e4",
+    "pattern_watch": "44e26eb2f17189c6789900b5cda51a0fda18e03bf14b9c3723dba60fddb11770",
     "screening": {
         "hourly_lineage": "aab9ac46d1949935175b55add8cd9cf9cefd691bd081a52a4455a45d0c063bc8",
         "input_sha256": "22b4fb44f175e03b2dd1a4b3a3fcc98e60b448e92f47dd9a82d57be9dd5cc4e0",
@@ -35,49 +35,49 @@ GOLDEN = {
     "summary_charts": "b915396d4c175aa1bade66211327b530ecba96362fe89cd445d4b7ec5cb748c7",
     "workspaces": {
         "AAPL": {
-            "evidence": "e23a8007d5148572b5f0cd73dbc0b5a6d8f1325caa89da948c88a6d26d8fa39e",
+            "evidence": "e48265cb460608ab67502bee4d04100c37a1e55f1539b3a2f122b888ba70888b",
             "manifest": "2cf04ddda27d807f851d8baa9ae612ce2034d248836a8840d585e164ad858ea7",
-            "payload": "9ee4cbd9d76f7f8d721f1408051b8e2c5a28abed4f84a3afd554ea2bee42ec1b"
+            "payload": "58760e6f15904b39f1995ac374c8bed285bad89de6d6e66a5d90c107ec8ccef9"
         },
         "AMZN": {
-            "evidence": "f4d8900734c365888a1981d3f66a467639c92569fc8ec58e51acb317fa4bc74d",
+            "evidence": "02d7a2cfcba888ae610c4b2fe5edf14b290247e2d8137ad729022be3e6853c7c",
             "manifest": "d6f72685d00ebfe107de3d19df0fef51c25e8cd466c80dd89946158033adb00f",
-            "payload": "bbc1f638b489b334e8d99606625d684bc8be1c689b4bc47aa8ba73d79408e999"
+            "payload": "c4968b977b3bbec9f63238ac2194b71bbdfaef148b5fc6f071033393735a718f"
         },
         "IWM": {
-            "evidence": "0cc8cf94a9b81c979df85eccd98c582de6c967e2cae89f82bb6d247ae953f13a",
+            "evidence": "520630f361a96a63c0750792cb089fafca67f15e810df19107694fb549b42b4b",
             "manifest": "0b1bb5f8960a70a8f1103c9aac8151a5cca3708b0b61484e2c9b358fd2c3686b",
-            "payload": "980c743e36cef7ab85dc5f6c60cac1d0569e363f26b86b14639066feff764c40"
+            "payload": "20433cd3a56b21c6d7e510c7a1f37dd286d1a1dfa269e83670f62ce756909cbc"
         },
         "MSFT": {
-            "evidence": "e1be1b51a24613400c117bf4612fdc094446e3c78eddbf602c3f6f14bd2becdc",
+            "evidence": "c3984ff124a6a938cd69ac42e823e2b4d31eb11106da59ed11d7dcb66b67f59f",
             "manifest": "8348fd6bc19b7f6f9f5a67433dbdf5788f671a4d1208735c6145e31cfb7ee808",
-            "payload": "bc6a51324cf3e6d9b2133628119302288a228960a28c2fe0b7b2c3efd848cc15"
+            "payload": "cd102e495fc8fc728bdb754990e718605b7fa79a9a8b5cb7c19a4b3df3b8409a"
         },
         "NFLX": {
-            "evidence": "1f73059292fea3d9d906494c6df16798f2d3aec96f9578ed5b5d4020c7d09583",
+            "evidence": "3e18c29001eaab77e2f4043ce90573aa14e180f2b4d8a844cdc932d48e8ec56e",
             "manifest": "92b5a33fc536895eefa0c91178f0eecc07478c9ec1058576ab3d00e72da4e8d5",
-            "payload": "534d34db558d854a77e96fbb79ae685f05be0d9cf719e7a54f7da66488896d89"
+            "payload": "cbbb3b970a2f6e024427681e55391fcf1cf783a38e3c7c7549de2334cfc92cbf"
         },
         "NVDA": {
-            "evidence": "24c11eb03301c16b464df3da997b475e5dd1a8033df14a7b5f3b5ee70de13c11",
+            "evidence": "a693efc0851881e1f93fe51959249be56ff36f926f2fe296919e4714f7578529",
             "manifest": "316b8796b997539fadd35cf8e85edab6fa1cb80abf034abe9681aea1da1e2b94",
-            "payload": "9fd1e678b1182998794d4d3410c66b3ad167a4b1b4055305f8f10c74fb579a7f"
+            "payload": "095b360695f43df99efc7332d68bc7b08d878e454d76005f22f7e156d8a68151"
         },
         "QQQ": {
-            "evidence": "33f4d44736a26669075f6b27f03e7e2c650b6cd004d38ce1453ce1550741864a",
+            "evidence": "944cad7fb7b06677b1094d30a8f0dbb6e575c0facbb80dcb0ad76c1eafbab5dd",
             "manifest": "aa5b0c7b6544559d19ed898eee18c1ab3286ae7f99753feff3c3d84c299ef090",
-            "payload": "3d08c82fa6ac517cd72d32cfc815c2b487e7a78f9438770048b7833c5e9f46d8"
+            "payload": "2a54afb2757f04fac1c8a9994008eb68d08dc22813edd7b08e3bffb1b6d47068"
         },
         "SPY": {
-            "evidence": "b2ba69dece872159c4c783d04a922170ba6210d37f5c2e7b131eb3d8883a250a",
+            "evidence": "6c72dedc01976e537919635ca5517f3468cfb314de9ff0861250f855e12374a7",
             "manifest": "65558d1354cb43af63a239bf38a7d6b78c864588f69e866c9fb33b80a9bd11ee",
-            "payload": "81ab0f2b5a04bcf713cea14f551cc48be4bcee79840df1c50a373d517c33da09"
+            "payload": "65a5b766d21c7b6ae125b2741faaa11f3bac95e3294b82d9abf181cfa14f9007"
         },
         "TSLA": {
-            "evidence": "ee7e500360b472413a03b9087e33dd71593fe2733e4ca8893a45d453f7fa710c",
+            "evidence": "32250cfbc93826f0b3c2324540433118a085df0f38f6b2e26421ab4292ee4792",
             "manifest": "0b0a1e659b22e376c3fa77e74390233b80f18903fee08de89f9bf60213bc8447",
-            "payload": "5f693c61262a379a0f629666056b2ee01ff3ea0e057a5218e769301e512b1271"
+            "payload": "2183f8760ce345f0845ac9bfa141dc8aff51bac4e718598ea275c50c31ea9ce2"
         }
     }
 }

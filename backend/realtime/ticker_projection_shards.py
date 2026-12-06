@@ -157,7 +157,14 @@ class ShardWorker:
         loader, state, warm = self.pair.take(scope["cohort_id"], scope["cutoff"])
         self._cycle = dict(cohort_id=scope["cohort_id"], cutoff=scope["cutoff"], loader=loader, state=state,
                            warm=warm, sequence=sequence,
-                           depth={key: scope[key] for key in ("intraday_depth",) if key in scope})  # R83-0
+                           depth={
+                               key: scope[key]
+                               for key in (
+                                   "intraday_depth",
+                                   "complete_session_history",
+                               )
+                               if key in scope
+                           })
         try:
             if self._database is None:
                 self._database = self._database_factory()
@@ -315,7 +322,7 @@ class TickerProjectionShardPool:
         except (EOFError, OSError) as error:
             raise ShardWorkerFailed(f"ticker shard {index} connection lost: {error}") from error
 
-    def project(self, inputs, *, state, should_stop=None, **depth):
+    def project(self, inputs, *, state, should_stop=None, screening_quality_by_instrument=None, **depth):
         """The cycle's projection: the coordinator's prologue and screening, then every group's workspaces.
         `depth` (R83-0): the cycle's `intraday_depth`, when set."""
         with self._lock:
@@ -324,7 +331,13 @@ class TickerProjectionShardPool:
             self._prepared = False
             self._drained = False
             try:
-                return self._project(inputs, state=state, should_stop=should_stop, **depth)
+                return self._project(
+                    inputs,
+                    state=state,
+                    should_stop=should_stop,
+                    screening_quality_by_instrument=screening_quality_by_instrument,
+                    **depth,
+                )
             except BaseException:
                 # A cancelled or broken cycle leaves replies in flight: start over (the workers start cold). After
                 # every reply was read (a worker raised, or no member is available) the workers are idle and keep
@@ -333,10 +346,20 @@ class TickerProjectionShardPool:
                     self.reset()
                 raise
 
-    def _project(self, inputs, *, state, should_stop, **depth):
+    def _project(self, inputs, *, state, should_stop, screening_quality_by_instrument=None, **depth):
         started = time.perf_counter()
-        base = project_realtime_ticker_workspace(inputs, state=state, should_stop=should_stop,
-                                                 member_filter=frozenset(), **depth)
+        base = project_realtime_ticker_workspace(
+            inputs,
+            state=state,
+            should_stop=should_stop,
+            member_filter=frozenset(),
+            **(
+                {"screening_quality_by_instrument": screening_quality_by_instrument}
+                if screening_quality_by_instrument
+                else {}
+            ),
+            **depth,
+        )
         screened = time.perf_counter()
         tickers = [member["ticker"] for member in inputs.members]
         expected = [shard_tickers(tickers, index, self.count) for index in range(self.count)]

@@ -39,7 +39,10 @@ test('portal render failures keep the shell available and reset on navigation', 
   const boundary = read('../src/layout/PortalViewBoundary.tsx')
   assert.equal(app.match(/<PortalViewBoundary>/g)?.length, 2)
   assert.match(boundary, /const resetKey = `\$\{location\.pathname\}\$\{location\.search\}`/)
-  assert.match(boundary, /key=\{location\.pathname\.startsWith\('\/ticker\/'\) \? location\.pathname : resetKey\} resetKey=\{resetKey\}/)
+  // Dec 6 (screeners): the screeners keep state across query changes like /ticker/; every other page still resets.
+  assert.match(boundary, /const keepState = location\.pathname\.startsWith\('\/ticker\/'\) \|\| SCREENER_PATHS\.has\(location\.pathname\)/)
+  assert.match(boundary, /const SCREENER_PATHS = new Set\(\['\/options\/screener', '\/stocks\/screener'\]\)/)
+  assert.match(boundary, /key=\{keepState \? location\.pathname : resetKey\} resetKey=\{resetKey\}/)
   assert.match(boundary, /This page could not be displayed/)
   assert.match(boundary, /The rest of the portal is still available/)
   assert.match(boundary, />\s*Retry\s*</)
@@ -184,4 +187,13 @@ test('shell freshness status pins the realtime cohort and Dashboard publication'
     delete globalThis.__dashboardStatusApi
     delete globalThis.__dashboardStatusEnvironment
   }
+})
+
+test('Dec 5: a Market Board setup opens its ticker chart with the pattern drawn, the address Pattern Watch builds', () => {
+  assert.match(dashboard, /import \{ patternTickerPath \} from '\.\/patternWatchNavigation'/)
+  assert.match(dashboard, /patternTickerPath\(\{\s*ticker: row\.ticker, interval: row\.interval \?\? '1d', patternType: row\.pattern\.type, hasChannel: row\.channel != null,/)
+  assert.match(dashboard, /snapshotId: publication\?\.workspaces\.find\(item => item\.ticker === row\.ticker\)\?\.snapshot_id/)
+  assert.match(dashboard, /<Link className="db-ticker" to=\{patternLink\(row\)\}/)
+  assert.match(dashboard, /<Link className="db-pattern" to=\{patternLink\(row\)\}/)
+  assert.doesNotMatch(dashboard, /to=\{`\/ticker\/\$\{row\.ticker\}`\}>\{row\.ticker\}<\/Link><\/td><td>\{row\.pattern\.name\}/, 'not the bare ticker page')
 })

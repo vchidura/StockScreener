@@ -4,8 +4,7 @@ import { AlertTriangle, Database } from 'lucide-react'
 import { usePublishPageContext } from '../layout/pageContext'
 import { useSessionDate } from '../layout/sessionDate'
 import { getOptionFlow, optionsDataTierLabel } from '../services/api'
-import { flowWindowMs, OptionSessionNotice, optionFlowUnavailableReason, TickerBoard } from './OptionsFlowPage'
-import { msUntilWindowRead, OPTIONS_FIRST_CHECK_MS } from '../utils/refreshTiming'
+import { OptionSessionNotice, optionFlowUnavailableReason, TickerBoard } from './OptionsFlowPage'
 import { SinceOpenLabel } from './optionsSinceOpen'
 import './OptionsFlowPage.css'
 
@@ -16,9 +15,6 @@ export default function OptionsActivityPage() {
   const activity = useQuery({
     queryKey: ['options', 'activity', sessionDate],
     queryFn: () => getOptionFlow(undefined, sessionDate || undefined),
-    // Nov 12 (user, RF1 for Activity): read when the next window's release and chain capture land, as Options Flow does.
-    refetchInterval: current => msUntilWindowRead(Date.now(), flowWindowMs(current.state.data), OPTIONS_FIRST_CHECK_MS,
-      60_000),
   })
   const data = activity.data?.data
 

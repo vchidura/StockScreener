@@ -62,11 +62,13 @@ underlying line also lists the protected legs (and why) and the v2 picks it diff
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from enum import Enum
 from types import MappingProxyType
 from typing import Callable, Iterable, Mapping
 
@@ -82,6 +84,12 @@ from .contracts import canonical_sha256
 
 SLOT_SELECTION_RECORD_EVENT = "OPTIONS_SLOT_SELECTION_RECORD"
 SLOT_SELECTION_RECORD_FAILED_EVENT = "OPTIONS_SLOT_SELECTION_RECORD_FAILED"
+ZERO_DTE_SELECTION_ANCHOR_SETTING = "REALTIME_V3_0DTE_SELECTION_ANCHOR"
+ZERO_DTE_SELECTION_ANCHOR_SETTING_EVENT = "OPTIONS_0DTE_SELECTION_ANCHOR_SETTING"
+ZERO_DTE_SELECTION_ANCHOR_RECORD_EVENT = "OPTIONS_0DTE_SELECTION_ANCHOR_RECORD"
+ZERO_DTE_SELECTION_ANCHOR_RECORD_FAILED_EVENT = "OPTIONS_0DTE_SELECTION_ANCHOR_RECORD_FAILED"
+ZERO_DTE_SELECTION_ANCHOR_VERSION = "options-0dte-selection-anchor-v1"
+ZERO_DTE_SELECTION_ANCHOR_TARGET = Decimal("0.40")
 SLOT_SELECTION_POLICY = MappingProxyType({
     "version": "options-slot-selection-v2",
     "score": "PREVIOUS_SESSION_VOLUME_THEN_PRIOR_OI_THEN_TICKER",
@@ -120,6 +128,52 @@ _MINIMUM_ABS_DELTA = Decimal(SLOT_SELECTION_POLICY["minimum_abs_delta"])
 _MAXIMUM_ABS_DELTA = Decimal(SLOT_SELECTION_POLICY["maximum_abs_delta"])
 # Docker splits a log line over 16 KiB: one line per underlying (24 contracts each way at most).
 _CONTRACT_LIST_LIMIT = 30
+
+
+class ZeroDTESelectionAnchorMode(str, Enum):
+    OFF = "OFF"
+    RECORD = "RECORD"
+    ON = "ON"
+
+
+def zero_dte_selection_anchor_mode(
+    environ: Mapping[str, str] | None = None,
+) -> ZeroDTESelectionAnchorMode:
+    """The r209 OP12 step-1 switch. ON remains refused until RECORD evidence is accepted."""
+    raw = (os.environ if environ is None else environ).get(ZERO_DTE_SELECTION_ANCHOR_SETTING)
+    value = (raw or "").strip().upper() or ZeroDTESelectionAnchorMode.OFF.value
+    try:
+        return ZeroDTESelectionAnchorMode(value)
+    except ValueError:
+        raise ValueError(
+            f"{ZERO_DTE_SELECTION_ANCHOR_SETTING} must be OFF, RECORD or ON, not {raw!r}"
+        ) from None
+
+
+def prepare_zero_dte_selection_anchor(
+    environ: Mapping[str, str] | None = None,
+) -> ZeroDTESelectionAnchorMode:
+    mode = zero_dte_selection_anchor_mode(environ)
+    if mode is ZeroDTESelectionAnchorMode.ON:
+        raise ValueError(
+            f"{ZERO_DTE_SELECTION_ANCHOR_SETTING}=ON is not accepted: OP12 step 1 ships RECORD first"
+        )
+    return mode
+
+
+def log_zero_dte_selection_anchor_setting(
+    mode: ZeroDTESelectionAnchorMode,
+    emit: Callable[[str, Mapping[str, object]], None] = None,
+) -> None:
+    if mode is ZeroDTESelectionAnchorMode.OFF:
+        return
+    (emit or _print_line)(ZERO_DTE_SELECTION_ANCHOR_SETTING_EVENT, {
+        "setting": ZERO_DTE_SELECTION_ANCHOR_SETTING,
+        "mode": mode.value,
+        "version": ZERO_DTE_SELECTION_ANCHOR_VERSION,
+        "applied": False,
+        "target_abs_delta": str(ZERO_DTE_SELECTION_ANCHOR_TARGET),
+    })
 
 
 def _print_line(event: str, document: Mapping[str, object]) -> None:
@@ -392,6 +446,135 @@ def _selected_rows(allocation: ActivityMomentumAllocation) -> dict[str, Activity
         for row in group.candidates
         if row.contract_ticker in tickers
     }
+
+
+def zero_dte_selection_anchor_documents(
+    *,
+    selected: ActivityMomentumAllocation,
+    candidates: Iterable[ActivityMomentumCandidate],
+    resolution,
+    session_date: date,
+) -> list[dict[str, object]]:
+    """OP12 step 1 RECORD: today's 0DTE candidates nearest |delta| 0.40 per side beside AL11's current picks."""
+    current_by_ticker = _selected_rows(selected)
+    all_candidates = {row.contract_ticker: row for row in candidates}
+    admitted = {
+        row.contract_ticker: all_candidates.get(row.contract_ticker, row)
+        for group in getattr(resolution, "groups", ()) or ()
+        for row in group.candidates
+        if row.dte_for(session_date) == 0 and row.delta is not None
+    }
+    lines: list[dict[str, object]] = []
+    current_all: list[str] = []
+    anchored_all: list[str] = []
+    for underlying in sorted({row.underlying for row in current_by_ticker.values()}):
+        current = sorted(
+            (row for row in current_by_ticker.values()
+             if row.underlying == underlying and row.dte_for(session_date) == 0),
+            key=lambda row: row.contract_ticker,
+        )
+        if not current:
+            continue
+        anchored: list[ActivityMomentumCandidate] = []
+        reasons: list[str] = []
+        for side in (OptionSide.CALL, OptionSide.PUT):
+            quota = sum(row.option_side is side for row in current)
+            if not quota:
+                continue
+            ranked = sorted(
+                (row for row in admitted.values()
+                 if row.underlying == underlying and row.option_side is side),
+                key=lambda row: (
+                    abs(abs(row.delta) - ZERO_DTE_SELECTION_ANCHOR_TARGET),
+                    -int(row.prior_open_interest or 0),
+                    row.contract_ticker,
+                ),
+            )
+            chosen = ranked[:quota]
+            if len(chosen) < quota:
+                kept = [row for row in current if row.option_side is side
+                        and row.contract_ticker not in {pick.contract_ticker for pick in chosen}]
+                chosen.extend(kept[: quota - len(chosen)])
+                reasons.append(f"{side.value}_CANDIDATES_SHORT")
+            anchored.extend(chosen)
+        current_names = tuple(row.contract_ticker for row in current)
+        anchored_names = tuple(row.contract_ticker for row in anchored)
+        current_all.extend(current_names)
+        anchored_all.extend(anchored_names)
+
+        def brief(ticker: str) -> dict[str, object]:
+            row = admitted.get(ticker) or current_by_ticker.get(ticker) or all_candidates[ticker]
+            return {
+                "contract": ticker,
+                "side": row.option_side.value,
+                "abs_delta": None if row.delta is None else str(abs(row.delta).quantize(Decimal("0.001"))),
+            }
+
+        lines.append({
+            "setting": ZERO_DTE_SELECTION_ANCHOR_SETTING,
+            "mode": ZeroDTESelectionAnchorMode.RECORD.value,
+            "version": ZERO_DTE_SELECTION_ANCHOR_VERSION,
+            "applied": False,
+            "part": "underlying",
+            "session_date": str(session_date),
+            "underlying": underlying,
+            "target_abs_delta": str(ZERO_DTE_SELECTION_ANCHOR_TARGET),
+            "count": len(current_names),
+            "current": [brief(ticker) for ticker in current_names],
+            "delta_anchored": [brief(ticker) for ticker in anchored_names],
+            "changed": set(current_names) != set(anchored_names),
+            "reasons": reasons,
+        })
+    summary = {
+        "setting": ZERO_DTE_SELECTION_ANCHOR_SETTING,
+        "mode": ZeroDTESelectionAnchorMode.RECORD.value,
+        "version": ZERO_DTE_SELECTION_ANCHOR_VERSION,
+        "applied": False,
+        "part": "summary",
+        "session_date": str(session_date),
+        "target_abs_delta": str(ZERO_DTE_SELECTION_ANCHOR_TARGET),
+        "underlyings": len(lines),
+        "current_count": len(current_all),
+        "delta_anchored_count": len(anchored_all),
+        "changed": set(current_all) != set(anchored_all),
+        "current_sha256": canonical_sha256(tuple(current_all)),
+        "delta_anchored_sha256": canonical_sha256(tuple(anchored_all)),
+    }
+    return [summary, *lines]
+
+
+def record_zero_dte_selection_anchor(
+    mode: ZeroDTESelectionAnchorMode,
+    *,
+    selected: ActivityMomentumAllocation,
+    candidates: Iterable[ActivityMomentumCandidate],
+    resolution,
+    session_date: date,
+    emit: Callable[[str, Mapping[str, object]], None] = _print_line,
+) -> None:
+    if mode is ZeroDTESelectionAnchorMode.OFF:
+        return
+    if mode is ZeroDTESelectionAnchorMode.ON:
+        raise ValueError(f"{ZERO_DTE_SELECTION_ANCHOR_SETTING}=ON is not accepted")
+    try:
+        documents = tuple(zero_dte_selection_anchor_documents(
+            selected=selected,
+            candidates=candidates,
+            resolution=resolution,
+            session_date=session_date,
+        ))
+        for document in documents:
+            emit(ZERO_DTE_SELECTION_ANCHOR_RECORD_EVENT, document)
+    except Exception as error:  # noqa: BLE001 - a RECORD line never fails CAPACITY_SHARDS
+        try:
+            emit(ZERO_DTE_SELECTION_ANCHOR_RECORD_FAILED_EVENT, {
+                "mode": "RECORD",
+                "session_date": str(session_date),
+                "kept": "TODAY",
+                "error": f"{type(error).__name__}: {error}"[:500],
+            })
+        except Exception:  # noqa: BLE001 - nor does its failure line
+            pass
 
 
 def plan_slot_selection(

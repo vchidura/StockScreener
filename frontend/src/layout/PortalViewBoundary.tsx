@@ -39,11 +39,16 @@ class PortalRenderBoundary extends Component<BoundaryProps, { failed: boolean }>
   }
 }
 
+const SCREENER_PATHS = new Set(['/options/screener', '/stocks/screener'])
+
 export function PortalViewBoundary({ children }: { children: ReactNode }) {
   const location = useLocation()
   const resetKey = `${location.pathname}${location.search}`
+  // Dec 6 (user, screeners): the screeners keep their filters in the query string; remounting on every query change
+  // closed the filter panel and dropped drafts at each Apply. They keep their state across query changes.
+  const keepState = location.pathname.startsWith('/ticker/') || SCREENER_PATHS.has(location.pathname)
   return (
-    <PortalRenderBoundary key={location.pathname.startsWith('/ticker/') ? location.pathname : resetKey} resetKey={resetKey}>
+    <PortalRenderBoundary key={keepState ? location.pathname : resetKey} resetKey={resetKey}>
       {children}
     </PortalRenderBoundary>
   )

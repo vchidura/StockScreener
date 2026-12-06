@@ -38,7 +38,10 @@ from realtime.advanced_equity_bootstrap import (  # noqa: E402
 from realtime.advanced_equity_rollover import (  # noqa: E402
     AdvancedEquityRolloverResident,
 )
-from realtime.fundamentals_refresh import run_fundamentals_refresh  # noqa: E402
+from realtime.fundamentals_refresh import (  # noqa: E402
+    run_fundamentals_refresh,
+    run_pre_open_coverage_refresh,
+)
 from realtime.earnings_calendar_refresh import (  # noqa: E402
     EARNINGS_CALENDAR_V2_SETTING,
     earnings_calendar_v2_mode,
@@ -46,6 +49,7 @@ from realtime.earnings_calendar_refresh import (  # noqa: E402
 )
 from realtime.fed_calendar_refresh import (  # noqa: E402
     FED_CALENDAR_CHECK_INTERVAL,
+    PRE_OPEN_COVERAGE_CHECK_INTERVAL,
     run_fed_calendar_refresh,
 )
 from realtime.database_access_v2 import (  # noqa: E402
@@ -471,6 +475,7 @@ def main(argv=None):
     )
     next_rollover_at = _now()
     next_fed_calendar_at = _now()
+    next_pre_open_coverage_at = _now()
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_args: stop.set())
     signal.signal(signal.SIGTERM, lambda *_args: stop.set())
@@ -522,6 +527,16 @@ def main(argv=None):
                     sort_keys=True,
                 ), flush=True)
                 next_fed_calendar_at = _now() + FED_CALENDAR_CHECK_INTERVAL
+            # r209 item 10: the pre-open coverage check, whatever the resident's status (LIVE_PRIORITY once the stocks
+            # stream connects, PROGRESSED while preparing members): renews only coverage ending before the coming
+            # close, so a Monday / post-holiday start never opens with expired fundamentals (fundamentals_refresh.py).
+            if _now() >= next_pre_open_coverage_at:
+                coverage = run_pre_open_coverage_refresh(
+                    provider, clock=_now, api_key=config.massive_api_key, earnings_v2=earnings_v2,
+                )
+                if coverage.get("pre_open_coverage") != "NOT_PRE_OPEN":
+                    print(json.dumps(coverage, sort_keys=True, default=str), flush=True)
+                next_pre_open_coverage_at = _now() + PRE_OPEN_COVERAGE_CHECK_INTERVAL
             stop.wait(wait_seconds)
     finally:
         pool.closeall()

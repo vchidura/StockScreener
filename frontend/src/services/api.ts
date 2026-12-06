@@ -311,7 +311,25 @@ export interface MarketBoardBreadth {
   near_high: number
   near_low: number
   near_extreme_fraction: number
-  history: Array<{ session: string; above_average50: number | null; advancing: number; declining: number; advance_decline_line: number }>
+  /** `above_average200` (Dec 2): the share above their own 200-session average; absent from an API before that. */
+  history: Array<{ session: string; above_average50: number | null; above_average200?: number | null; advancing: number; declining: number; advance_decline_line: number }>
+}
+
+/** Dec 2: one broad index of the market regime block. */
+export interface MarketBoardRegimeMarket {
+  ticker: string
+  label: string
+  /** Against its own 200-session average; `complete` false = the run reaches the first session the average is known for. */
+  trend: { above: boolean; average: number; distance: number; sessions: number; since: string; complete: boolean } | null
+  /** The session's move against the median size of the moves before it; `state` null until enough sessions are stored. */
+  day: { move: number; usual_move: number | null; sessions: number; state: 'CALM' | 'VOLATILE' | null } | null
+  /** Its average move on the reference index's calm and volatile sessions. */
+  typical_move: { calm: number | null; volatile: number | null; calm_sessions: number; volatile_sessions: number }
+  /** The 200-session average, aligned with `calendar`. */
+  average_series: Array<number | null>
+  /** Dec 5: the 20- and 50-session averages, aligned the same way (absent from an older API). */
+  average20_series?: Array<number | null>
+  average50_series?: Array<number | null>
 }
 
 export interface MarketBoardResponse {
@@ -330,9 +348,11 @@ export interface MarketBoardResponse {
   daily_sessions: number
   instruments: MarketBoardInstrument[]
   breadth: MarketBoardBreadth | null
+  /** Dec 2: the market regime; absent from an API before that. */
+  regime?: { reference: string; markets: MarketBoardRegimeMarket[] } | null
   seasonality: Record<string, MarketBoardSeasonality>
   weekdays: Record<string, Array<{ weekday: number; observations: number; average: number | null; positive_fraction: number | null }>>
-  definitions: { horizons: number[]; relative_horizons: number[]; rotation_window: number; rotation_step: number; statistics_window: number; volatility_window: number; breadth_average: number }
+  definitions: { horizons: number[]; relative_horizons: number[]; rotation_window: number; rotation_step: number; statistics_window: number; volatility_window: number; breadth_average: number; regime_average?: number; usual_move_sessions?: number; usual_move_minimum?: number }
   unavailable: Record<string, string>
   unclassified: string[]
 }
@@ -340,6 +360,25 @@ export interface MarketBoardResponse {
 /** Nov 24: the Market Conditions board, computed by the API from stored daily and monthly bars. */
 export const getMarketBoard = async (): Promise<MarketBoardResponse> => {
   const response = await api.get('/stocks/market-board', { params: tickerParams() })
+    .catch(error => { throw storedReadError(error) })
+  return response.data
+}
+
+/** Dec 5 (user, Sector Intelligence): the earnings dates of one sector's stocks from their published ticker calendars
+ * (backend `sector_earnings`). A member's `state`: SCHEDULED (a date in the window), NONE_IN_WINDOW (earnings coverage,
+ * no date), NO_COVERAGE (the provider did not answer: unknown, not "no earnings"), NOT_PUBLISHED (no workspace). Past
+ * events are reports of the last week. */
+export interface SectorEarningsEvent { ticker: string; date: string; time_precision: string; status: string; past: boolean }
+export interface SectorEarningsRead {
+  contract: 'sector-earnings-v1'; source: string; as_of: string
+  window: { start: string; today: string; end: string }
+  events: SectorEarningsEvent[]
+  members: Record<string, { state: 'SCHEDULED' | 'NONE_IN_WINDOW' | 'NO_COVERAGE' | 'NOT_PUBLISHED'; coverage_end: string | null }>
+  truncated: boolean
+}
+
+export const getSectorEarnings = async (tickers: string[], daysForward = 30): Promise<SectorEarningsRead> => {
+  const response = await api.get('/stocks/earnings-calendar', { params: tickerParams({ tickers: tickers.join(','), days_forward: daysForward }) })
     .catch(error => { throw storedReadError(error) })
   return response.data
 }
@@ -530,6 +569,44 @@ export interface IndexBandRead {
   upper?: number; lower?: number; position?: 'ABOVE' | 'BELOW' | 'INSIDE'
   signal?: { side: 1 | -1; close: number; bar_end: string; move_since_fraction: number } | null
   same_day: { observed_at: string; call: IndexBandLeg | null; put: IndexBandLeg | null } | null
+}
+
+/** Dec 5 (user): the options-implied range of each next session, week and month for SPY / QQQ. */
+export type ExpectedMovePeriod = 'daily' | 'weekly' | 'monthly'
+export interface ExpectedMoveBand {
+  anchor_session: string; close: number; start: string; end: string; expiry: string | null; strike: number | null
+  move: number | null; move_fraction: number | null; upper: number | null; lower: number | null; wide: boolean | null
+  quote_at: string | null; reason: string | null
+  outcome: { complete: boolean; sessions: number; high: number; low: number; last_close: number; touched_upper: boolean
+    touched_lower: boolean; closed: 'ABOVE' | 'BELOW' | 'INSIDE' } | null
+}
+export interface ExpectedMovesRead {
+  contract: string; underlyer: string; periods: ExpectedMovePeriod[]; note: string; reason: string | null
+  bars: Array<{ session: string; open: number; high: number; low: number; close: number }>
+  bands: Record<ExpectedMovePeriod, ExpectedMoveBand[]>
+}
+
+export const getExpectedMoves = async (underlyer: string): Promise<ExpectedMovesRead> => {
+  const response = await api.get('/stocks/expected-moves', { params: { underlyer } })
+    .catch(error => { throw storedReadError(error) })
+  return response.data
+}
+
+/** Dec 5 (user, Market Conditions): 30-day at-the-money IV with its rank and percentile over 252 sessions. */
+export interface IndexVolatilityRead {
+  contract: string; underlyer: string; tenor_days: number; available: boolean; reason: string | null; note: string
+  history_label: string
+  current: { session: string; iv: number; source: 'RECONSTRUCTED' | 'CHAIN' | 'LIVE' } | null
+  lookback: { sessions: number; with_value: number; missing: number; start: string | null; end: string | null
+    low: number | null; high: number | null; iv_rank: number | null; iv_percentile: number | null }
+  sources: string[]
+  series: Array<{ session: string; iv: number | null; source: string }>
+}
+
+export const getIndexVolatility = async (underlyer: string): Promise<IndexVolatilityRead> => {
+  const response = await api.get('/options/index-volatility', { params: { underlyer } })
+    .catch(error => { throw storedReadError(error) })
+  return response.data
 }
 
 /** Nov 30: only SPY and QQQ have this read. */
@@ -1156,7 +1233,6 @@ export interface FormingChartPattern {
   type: 'ASCENDING_TRIANGLE' | 'DESCENDING_TRIANGLE' | 'SYMMETRICAL_TRIANGLE'
     | 'RISING_WEDGE' | 'FALLING_WEDGE' | 'BULL_PENNANT' | 'BEAR_PENNANT'
     | 'BULL_FLAG' | 'BEAR_FLAG' | 'CUP_AND_HANDLE'
-    | 'HEAD_AND_SHOULDERS' | 'INVERSE_HEAD_AND_SHOULDERS' | 'TRIPLE_TOP' | 'TRIPLE_BOTTOM'
   name: string
   status: 'FORMING'
   bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL'
@@ -3412,7 +3488,9 @@ export const getOptionDetectorAlerts = async (params: {
 
 export interface OptionDiscoveryCatalog {
   version: string
-  contract_filters?: Record<string, { label: string; unit: string; minimum?: number; maximum?: number; integer?: boolean }>
+  contract_filters?: Record<string, { label: string; unit: string; minimum?: number; maximum?: number; integer?: boolean; scope?: 'UNDERLYING'
+    /** Dec 6: IV rank / percentile - the underlyings that carry a value now (none: the filter is greyed). */
+    availability?: { underlyings: string[]; lookback_sessions: number; source: string; reason: string | null } }>
   categories: { id: OptionCandidatePersona; label: string }[]
   models: {
     id: string
@@ -3509,6 +3587,13 @@ export interface EligibleChainRow {
   valuation_basis?: 'EXACT_EXPIRY' | 'NEAREST_EXPIRY' | null
   day_premium?: string | null
   screen_tier?: string | null
+  /** Dec 6: (ask - bid) / midpoint of the retained quote. */
+  spread_fraction?: number | null
+  /** Dec 6: the underlying's 30-day IV rank / percentile over 252 sessions; null where it has no IV history. */
+  iv_rank?: number | null
+  iv_percentile?: number | null
+  iv_rank_session?: string | null
+  iv_rank_reason?: string | null
   last_trade_price?: string | null
   last_trade_at?: string | null
   risk_free_rate?: number | null
@@ -3564,7 +3649,9 @@ export interface EligibleChainData {
   coverage_status?: 'MISSING' | 'PARTIAL' | 'COVERED'
   selection_basis?: 'LATEST_COMPLETE_MATRIX_PER_UNDERLYING'
   serving_mode?: 'CURRENT_POLICY'
-  screen?: { id: string; version: number; sha256: string; matched: number; shown: number; untiered_underlyings: string[] }
+  screen?: { id: string; version: number; sha256: string; matched: number; shown: number; untiered_underlyings: string[]; default_tier_underlyings?: string[]; caps?: { per_underlying: number | null; total: number | null } }
+  /** Dec 6: contracts with and without an open interest change (no previous close value) in the requested scope. */
+  open_interest_change_coverage?: { computed: number; not_computed: number }
 }
 
 export interface OptionScenarioResult {

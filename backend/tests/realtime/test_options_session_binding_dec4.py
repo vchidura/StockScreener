@@ -1,6 +1,6 @@
-"""r207 bind (Dec 4 2026): the Options session-level binding at activation, phase A of
-rollout/r206/SESSION_BINDING_DESIGN.md. REALTIME_V3_OPTIONS_SESSION_BINDING = OFF (unset) / RECORD / ON on p8-ingress,
-p8-market-state, p8-flow and the Options scheduler.
+"""r207 bind (Dec 4 2026), accepted for ON by r209 item 7: the Options session-level binding at activation, phase A
+of rollout/r206/SESSION_BINDING_DESIGN.md. REALTIME_V3_OPTIONS_SESSION_BINDING = OFF (unset) / RECORD / ON on
+p8-ingress, p8-market-state, p8-flow and the Options scheduler.
 
 Covers: the switch (and the refusal at start), the template builder on fakes (and every refusal), the parts / compare,
 the RECORD hooks of `run_p8_role` (no behaviour change; OFF runs nothing new), the ON drills (R4: refused -> today's
@@ -98,11 +98,9 @@ def test_on_is_accepted_on_the_built_services(service):
     assert options_session_binding_mode({KEY: "on"}, service=service) == "ON"
 
 
-def test_on_is_refused_on_a_service_that_is_not_built(monkeypatch):
+def test_on_has_no_phase_a_service_allowlist_refusal(monkeypatch):
     monkeypatch.setattr(binding_module, "SESSION_BINDING_ON_SERVICES", frozenset({"INGRESS"}))
-    with pytest.raises(ValueError, match=f"{KEY}=ON is refused on FLOW"):
-        options_session_binding_mode({KEY: "ON"}, service="FLOW")
-    assert options_session_binding_mode({KEY: "ON"}, service="INGRESS") == "ON"
+    assert options_session_binding_mode({KEY: "ON"}, service="FLOW") == "ON"
     assert options_session_binding_mode({KEY: "RECORD"}, service="FLOW") == "RECORD"
 
 
@@ -887,6 +885,73 @@ def test_flow_context_cutoff():
     assert roles_module._flow_context_cutoff(template) == START
     per_e, _universe = _per_e_like(template)
     assert roles_module._flow_context_cutoff(per_e) == START  # the receipts cutoff of the fake
+
+
+# --- r209 item 7 acceptance --------------------------------------------------------------------------------------------
+
+def test_r209_on_binds_flow_at_activation_and_replays_from_the_first_frame(
+        monkeypatch, tmp_path):
+    run = _run_role(monkeypatch, tmp_path, FLOW, {KEY: "ON"})
+    assert run.error is None
+    assert run.ran[0][0] is run.session_template
+    assert run.state.calls == [
+        "load_preopen_session_binding",
+        "load_latest_downstream_binding",
+    ]
+    assert run.observed[0][0] == "BOUND_TO_SESSION"
+
+    path = r67b._journal(
+        tmp_path / "r209-first-frame.sqlite",
+        timedelta(minutes=3),
+        frame_age=timedelta(minutes=3),
+    )
+    started, raw_offset, event_offset = options_session_journal_start_point(
+        path, environment={KEY: "ON"},
+    )
+    assert started is not None
+    assert (raw_offset, event_offset) == (0, 0)
+
+
+@pytest.mark.parametrize(("mode", "builds"), ((None, 0), ("RECORD", 1)))
+def test_r209_off_and_record_keep_the_per_e_binding_and_do_not_enable_replay(
+        monkeypatch, tmp_path, mode, builds):
+    environment = {} if mode is None else {KEY: mode}
+    run = _run_role(monkeypatch, tmp_path, FLOW, environment)
+    assert run.error is None
+    assert run.ran[0][0] is run.template
+    assert run.builds == builds
+    assert run.faults == []
+    assert options_session_journal_start_point(
+        object(), environment=environment,
+    ) is None
+
+
+def test_r209_on_refusal_and_old_journal_guards_keep_the_r208_fallback(
+        monkeypatch, tmp_path):
+    from realtime.journal import RawJournalReader
+
+    run = _run_role(
+        monkeypatch,
+        tmp_path,
+        FLOW,
+        {KEY: "ON"},
+        build=SessionTemplateRefused("SLOT_SET_NOT_CONTRACTS"),
+    )
+    assert run.error is None
+    assert run.ran[0][0] is run.template
+    assert run.faults[0]["action"] == "TODAYS_PATH"
+
+    path = r67b._journal(
+        tmp_path / "r209-old.sqlite",
+        timedelta(minutes=3),
+        frame_age=timedelta(minutes=3),
+    )
+    started = RawJournalReader(path).started_at()
+    assert options_session_journal_start_point(
+        path,
+        environment={KEY: "ON"},
+        now=started + timedelta(minutes=10, seconds=1),
+    ) is None
 
 
 # --- the role status / health --------------------------------------------------------------------------------------

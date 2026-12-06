@@ -32,8 +32,10 @@ from .advanced_options_control_plane import (
 )
 from .advanced_options_equity_input import (
     AdvancedOptionsEquityContextRequirement,
+    E_CONTEXT_SET_ASIDE,
     advanced_options_equity_context_requirements_payload,
     load_advanced_options_equity_context_cursor,
+    set_aside_incomplete_tickers,
 )
 from .advanced_options_native_adapters import (
     AdvancedO1Invocation,
@@ -97,6 +99,7 @@ from .advanced_options_reference_set_aside import (  # r205 iso
     ITEM_ERRORS,
     OS_STOCK_SIGNAL_INPUT_INVALID,
     lane_item_set_aside,
+    options_iso2_mode,
     reference_set_aside_mode,
     systemic_limit,
 )
@@ -258,6 +261,8 @@ class AdvancedOptionsNativeInputPreflight:
     evidence: tuple[AdvancedOptionsNativeInputEvidence, ...]
     # P0-4 (Nov 28): the keys of the live Equity context rows this assembly read (RECORD / ON; None under OFF).
     equity_context_pin: tuple | None = field(default=None, compare=False, repr=False)
+    # r209 W1 ON: pinned REST cutoff marks applied to this assembly; empty under OFF / RECORD.
+    rest_cutoff_marks: tuple = field(default=(), compare=False, repr=False)
 
     @property
     def reason_codes(self) -> tuple[str, ...]:
@@ -933,6 +938,7 @@ def _load_o1(
     plan: AdvancedOptionsNativeInputPlan,
     evidence: list[AdvancedOptionsNativeInputEvidence],
     vertical_out: dict | None = None,
+    rest_marks: Mapping[int, object] | None = None,
 ) -> tuple[AdvancedOptionsLaneInputs, object]:
     cursor.execute(
         "SELECT event.event_id::text,event.event_time,contract.contract_id,"
@@ -1004,6 +1010,15 @@ def _load_o1(
     if vertical_mode is not O1DebitVerticalMode.OFF and rows:
         vertical_policy = o1_debit_vertical_policy()
         vertical_inputs, vertical_inputs_reason = load_o1_vertical_inputs_guarded(cursor, plan)
+        if vertical_inputs is not None and rest_marks:
+            from .advanced_options_o3_producer import leg_quotes_from_plan
+
+            merged_marks = {**vertical_inputs.marks, **rest_marks}
+            vertical_inputs = replace(
+                vertical_inputs,
+                marks=merged_marks,
+                quotes=leg_quotes_from_plan(plan, vertical_inputs.contracts, merged_marks),
+            )
         if vertical_out is not None and vertical_inputs is not None:
             # G106 D7 (RECORD only): the OS debit-vertical record reuses these inputs instead of reading them again.
             vertical_out["inputs"] = vertical_inputs
@@ -1301,6 +1316,8 @@ def _load_o3(
     cursor,
     plan: AdvancedOptionsNativeInputPlan,
     evidence: list[AdvancedOptionsNativeInputEvidence],
+    *,
+    rest_marks: Mapping[int, object] | None = None,
 ) -> tuple[AdvancedOptionsLaneInputs, object, bool]:
     if o3_inputs_enabled():
         instrument_ids = _o3_judged_instrument_ids(cursor, plan)
@@ -1322,6 +1339,9 @@ def _load_o3(
     latest_marks = {}
     for row in mark_rows:
         latest_marks.setdefault(int(row["instrument_id"]), row)
+    for instrument_id, mark in (rest_marks or {}).items():
+        if int(instrument_id) in instrument_ids:
+            latest_marks.setdefault(int(instrument_id), mark)
     # G102 R106 degrade (REALTIME_V3_UNDERLYING_DEGRADE=ON only; empty for every other window): the contracts of a name
     # this window set aside have no mark of this window. They are not judged here, so neither a missing mark nor an
     # older session's stored mark of such a contract can block the lane or raise below; the accepted inputs with such
@@ -1350,11 +1370,10 @@ def _load_o3(
     # the raw offset of the flow checkpoint, so they cannot be compared. The mark
     # producer already bounds each head by the market-state barrier.
     if any(
-        str(row["journal_generation"])
-        != str(plan.source_flow.journal_generation)
-        or UUID(str(row["stream_session_id"]))
-        not in plan.source_flow.stream_session_ids
+        str(row["journal_generation"]) != str(plan.source_flow.journal_generation)
+        or UUID(str(row["stream_session_id"])) not in plan.source_flow.stream_session_ids
         for row in latest_marks.values()
+        if isinstance(row, Mapping)
     ):
         raise ValueError("native O3 mark source generation changed")
     cursor.execute(
@@ -1456,6 +1475,10 @@ def _load_equity_context(
     object,
     tuple,
 ]:
+    # r209 review fix: the O9 set-aside runs only with the iso2 gate not OFF (`options_iso2_mode`: REFERENCE_SET_ASIDE
+    # not OFF and REALTIME_V2_TICKER_SET_ASIDE RECORD / ON). OFF: r208 exactly (nothing collected, contexts as read).
+    # RECORD: `set_aside_incomplete_tickers` writes what ON would set aside and returns the contexts unchanged.
+    incomplete = None if options_iso2_mode() == "OFF" else {}
     contexts = load_advanced_options_equity_context_cursor(
         cursor,
         equity_plan=plan.enrollment.equity_plan,
@@ -1470,7 +1493,15 @@ def _load_equity_context(
             if live_rows_pin is None and live_rows_out is None
             else {"live_rows_pin": live_rows_pin, "live_rows_out": live_rows_out}
         ),
+        **({} if incomplete is None else {"incomplete_out": incomplete}),
     )
+    if incomplete is not None:
+        contexts = set_aside_incomplete_tickers(
+            contexts,
+            underlyings=plan.control_plane.universe.option_underlyings,
+            cutoff=plan.cutoff,
+            incomplete=incomplete,
+        )
     reasons_by_lane = {}
     identities = []
     for context in contexts:
@@ -1491,6 +1522,7 @@ def _load_equity_context(
                 )
                 for row in context.members
             ),
+            **({"set_aside": tuple(context.set_aside)} if getattr(context, "set_aside", ()) else {}),
         }
         identities.append(identity)
         evidence.append(_evidence(
@@ -1500,6 +1532,28 @@ def _load_equity_context(
             reasons=context.reason_codes,
         ))
     return reasons_by_lane, tuple(identities), contexts
+
+
+def _drop_o3_context_set_aside(o3: AdvancedOptionsLaneInputs, identity, contexts):
+    """Remove O3 invocations for names whose Equity context was set aside in this window."""
+    context = next((row for row in contexts or () if row.lane is DetectorFamily.O3), None)
+    aside = {str(ticker) for ticker, _detail in getattr(context, "set_aside", ())}
+    if not aside or o3.blocked_reason_codes or not o3.invocations:
+        return o3, identity
+    kept = [
+        index
+        for index, row in enumerate(o3.invocations)
+        if str(getattr(getattr(row, "candidate", None), "underlyer", "")) not in aside
+    ]
+    if len(kept) == len(o3.invocations):
+        return o3, identity
+    if not isinstance(identity, tuple) or len(identity) != len(o3.invocations):
+        reasons = tuple(sorted(f"O3_{ticker}_E_CONTEXT_INCOMPLETE" for ticker in aside))
+        return AdvancedOptionsLaneInputs(blocked_reason_codes=reasons), {"blocked_reason_codes": reasons}
+    return (
+        replace(o3, invocations=tuple(o3.invocations[index] for index in kept)),
+        tuple(identity[index] for index in kept),
+    )
 
 
 def _equity_bar(row) -> EquityBarRevision:
@@ -1676,6 +1730,7 @@ def _load_os(
     # with REALTIME_V3_REFERENCE_SET_ASIDE=OFF, the first error raises as before. Nothing changes when none raises.
     set_aside_on = reference_set_aside_mode() != "OFF"
     aside: dict[str, BaseException] = {}
+    context_aside = {str(ticker) for ticker, _detail in getattr(context, "set_aside", ())}
     by_ticker = {}
     for row in rows:
         try:
@@ -1694,7 +1749,7 @@ def _load_os(
     calendar = OptionExchangeCalendar()
     signals = []
     for ticker in plan.control_plane.universe.option_underlyings:
-        if ticker in aside:
+        if ticker in aside or ticker in context_aside:
             continue
         try:
             found = detect_canonical_stock_signals(
@@ -1715,6 +1770,8 @@ def _load_os(
             continue
         signals.extend(found)
     if aside:
+        # Context and signal failures have separate valves. Mixing causes must not turn the base context BLOCK into
+        # a signal exception (r208 review fix 3).
         if len(aside) > systemic_limit(len(plan.control_plane.universe.option_underlyings)):
             raise next(iter(aside.values()))
         for ticker, error in sorted(aside.items()):
@@ -1724,6 +1781,8 @@ def _load_os(
         # G106 AL5 (REALTIME_V3_OS_PARTICIPATION RECORD/ON): the context bars (15 daily + the last 5m) and this
         # window's own signals, for the v2 evaluation. Read nothing more here; OFF passes None.
         bars_out.update(by_ticker=by_ticker, signals=tuple(signals), known_by=known_by)
+        if context_aside:
+            bars_out["set_aside"] = tuple(sorted(context_aside))
     invocations = []
     for signal in signals:
         if signal.detector_id != detector.value:
@@ -1773,6 +1832,11 @@ def _load_os(
                     for ticker, error in sorted(aside.items())
                 ),)
                 if aside
+                else ()
+            ),
+            *(
+                ((E_CONTEXT_SET_ASIDE, tuple(sorted(context_aside))),)
+                if context_aside
                 else ()
             ),
         ),
@@ -1908,6 +1972,16 @@ def _os_participation_inputs(cursor, plan, captured):
     from .advanced_options_os_setup_quality import apply_setup_rule
 
     signals = apply_setup_rule(cursor, plan, captured, signals)
+    aside_by_lane = {
+        getattr(detector, "value", str(detector)): frozenset(value.get("set_aside", ()))
+        for detector, value in captured.items()
+        if value.get("set_aside")
+    }
+    if aside_by_lane:
+        signals = {
+            lane: [item for item in items if item[0].underlyer not in aside_by_lane.get(lane, ())]
+            for lane, items in signals.items()
+        }
     live_underlyings = sorted({signal.underlyer for items in signals.values() for signal, _ in items})
     prints = ()
     if live_underlyings:
@@ -2161,6 +2235,21 @@ def assemble_advanced_options_native_inputs_cursor(
     _validate_plan(plan)
     evidence: list[AdvancedOptionsNativeInputEvidence] = []
     _verify_scope(cursor, plan, evidence)
+    # r209 W1 ON: the second assembly (after X5 pins) binds REST marks to selected instruments. OFF / RECORD return
+    # before the pin read and keep r208's plan, identity and lanes exactly.
+    from .options_rest_cutoff_mark import read_native_rest_marks_cursor
+
+    native_rest = read_native_rest_marks_cursor(cursor, plan)
+    if native_rest is not None:
+        evidence.append(_evidence("REST_CUTOFF_MARK", "PIN", native_rest.identity))
+        plan = replace(
+            plan,
+            unmarked_instrument_ids=tuple(
+                instrument_id
+                for instrument_id in plan.unmarked_instrument_ids
+                if int(instrument_id) not in native_rest.marked_instrument_ids
+            ),
+        )
     # --- P0-4 (Nov 28): REALTIME_V3_NATIVE_REPLAY_PIN (OFF = today: nothing kept, the known-by read). RECORD / ON keep
     # the keys of the live Equity context rows read; ON: a replay of a frozen PLAN that carries them reads those rows
     # by key (advanced_options_native_replay_pin); RECORD: the replay reads as today and one line names any difference.
@@ -2195,10 +2284,21 @@ def assemble_advanced_options_native_inputs_cursor(
     os_vertical_mode = os_debit_vertical_mode()
     o1_vertical: dict | None = None
     if os_vertical_mode is OSDebitVerticalMode.OFF:
-        o1, o1_identity = _load_o1(cursor, plan, evidence)
+        o1, o1_identity = _load_o1(
+            cursor,
+            plan,
+            evidence,
+            rest_marks=None if native_rest is None else native_rest.marks,
+        )
     else:
         o1_vertical = {}
-        o1, o1_identity = _load_o1(cursor, plan, evidence, vertical_out=o1_vertical)
+        o1, o1_identity = _load_o1(
+            cursor,
+            plan,
+            evidence,
+            vertical_out=o1_vertical,
+            rest_marks=None if native_rest is None else native_rest.marks,
+        )
     # G106 O1 identity split (Nov 19): REALTIME_V3_O1_IDENTITY (OFF = the lane as it is, nothing read); RECORD = one
     # guarded read of the O1 names' 5m bars attached to the lane (never in an identity). Never raises.
     from .advanced_options_o1_identity import attach_o1_identity_inputs
@@ -2276,19 +2376,25 @@ def assemble_advanced_options_native_inputs_cursor(
         cursor,
         plan,
         evidence,
+        rest_marks=None if native_rest is None else native_rest.marks,
     )
     # --- G106 RB5b BEGIN (Nov 25): REALTIME_V3_O1_O3_ACTIVITY_SHADOW (OFF = returns at once: nothing read, nothing
     # kept). RECORD: one guarded read of the window's activity rows by RB5's stored selection (savepoint, own timeout;
     # once per cohort and cutoff), O1 participation and the O3 leg-activity gate (on the O3 producer's inputs of the
     # cutoff) re-run with them for the window's O1_O3_ACTIVITY_SHADOW_RECORD line. No lane, evidence row or identity
     # changes; never raises.
-    from .advanced_options_o1_o3_activity_shadow import attach_o1_o3_activity_shadow
+    from .advanced_options_o1_o3_activity_shadow import (
+        apply_o1_rest_activity,
+        attach_o1_o3_activity_shadow,
+    )
 
     attach_o1_o3_activity_shadow(cursor, plan, o1)
+    o1, o1_identity = apply_o1_rest_activity(o1, o1_identity)
     # --- G106 RB5b END
     o3_context_reasons = equity_context.get(DetectorFamily.O3, ())
     if o3_context_reasons:
         o3 = _block_lane_on_context(o3, o3_context_reasons)
+    o3, o3_identity = _drop_o3_context_set_aside(o3, o3_identity, equity_contexts)
     input_identity = {
         "contract": NATIVE_INPUT_PLAN_VERSION,
         "scope": {
@@ -2307,6 +2413,7 @@ def assemble_advanced_options_native_inputs_cursor(
         "OS2": os2_identity,
         "equity_context": equity_context_identity,
         "O2": {"state": "UNAVAILABLE", "reason": "O2_MODEL_NOT_ACCEPTED"},
+        **({} if native_rest is None else {"REST_CUTOFF_MARK": native_rest.identity}),
     }
     input_sha256 = canonical_sha256(input_identity)
     membership = {
@@ -2361,6 +2468,7 @@ def assemble_advanced_options_native_inputs_cursor(
         bundle=bundle,
         evidence=tuple(evidence),
         equity_context_pin=frozen_pin(live_rows_out),  # P0-4: None under OFF
+        rest_cutoff_marks=() if native_rest is None else tuple(native_rest.marks_by_ticker.values()),
     )
     if (
         plan.expected_input_sha256 is not None

@@ -59,10 +59,6 @@ const patternLabels: Record<FormingChartPattern['type'], string> = {
   BULL_FLAG: 'Bull flag',
   BEAR_FLAG: 'Bear flag',
   CUP_AND_HANDLE: 'Cup and handle',
-  HEAD_AND_SHOULDERS: 'Head and shoulders',
-  INVERSE_HEAD_AND_SHOULDERS: 'Inverse head and shoulders',
-  TRIPLE_TOP: 'Triple top',
-  TRIPLE_BOTTOM: 'Triple bottom',
 }
 
 const watchTone: Record<string, { color: string; background: string }> = {
@@ -185,8 +181,6 @@ export default function PatternWatch() {
     queryFn: () => loadPatterns(),
     enabled: !awaitingTicker && !awaitingSession && !retiredInterval,
     staleTime: readingLive ? 60_000 : interval === '1d' || interval === '1wk' || interval === '1mo' ? 300_000 : 60_000,
-    // A window publishes every 5 minutes; while the session runs the page follows it.
-    refetchInterval: readingLive ? 60_000 : false,
   })
   const formingAvailable = !!patterns.data?.forming_bar_view
   const showFormingBar = useFormingBar && formingAvailable
@@ -407,13 +401,14 @@ export default function PatternWatch() {
                       </Link>
                     </td>}
                     {show('sector') && <td style={{ padding: '8px 9px', color: colors.muted, maxWidth: 180 }}>{row.sector ?? 'Unclassified / ETF'}</td>}
-                    {show('pattern') && <td style={{ padding: '8px 9px', fontWeight: 700 }}>{pattern.name}</td>}
+                    {/* Dec 5 (user): Pattern and Bias get room so their words do not break mid-word; Status gives some back. */}
+                    {show('pattern') && <td style={{ padding: '8px 9px', fontWeight: 700, minWidth: 132 }}>{pattern.name}</td>}
                     {show('frame') && <td style={{ padding: '8px 9px', color: colors.blue, fontWeight: 700, whiteSpace: 'nowrap' }}>
                       {intervalLabels[row.interval] ?? row.interval}
                       {analyzedAsOf(row) && <div style={{ color: colors.muted, fontSize: 10.5, fontWeight: 400 }}>{analyzedAsOf(row)}</div>}
                       {row.analysis === 'FORMING_BAR' && <div style={{ color: colors.amber, fontSize: 10.5, fontWeight: 400 }}>with today's bar</div>}
                     </td>}
-                    {show('bias') && <td style={{ padding: '8px 9px', color: biasTone(pattern.bias), fontWeight: 700 }}>{pattern.bias.toLowerCase()}</td>}
+                    {show('bias') && <td style={{ padding: '8px 9px', color: biasTone(pattern.bias), fontWeight: 700, minWidth: 64, whiteSpace: 'nowrap' }}>{pattern.bias.toLowerCase()}</td>}
                     {show('readiness') && <td style={{ padding: '8px 9px', minWidth: 175 }}>
                       <span style={{ padding: '2px 5px', borderRadius: 4, color: readiness.color, background: readiness.background, fontWeight: 700 }}>
                         {readiness.label}
@@ -445,8 +440,8 @@ export default function PatternWatch() {
                     {show('touches') && <td style={{ padding: '8px 9px', textAlign: 'right' }}>{pattern.upper_touches + pattern.lower_touches}</td>}
                     {show('contraction') && <td style={{ padding: '8px 9px', textAlign: 'right' }}>{numberOrDash(pattern.contraction_pct, '%')}</td>}
                     {show('apex') && <td style={{ padding: '8px 9px', textAlign: 'right' }}>{numberOrDash(pattern.apex_bars_ahead, ' bars')}</td>}
-                    {show('age') && <td style={{ padding: '8px 9px', textAlign: 'right' }}>{pattern.formation_bars} bars</td>}
-                    {show('watch') && <td style={{ padding: '8px 9px', minWidth: 150, lineHeight: 1.35 }}>
+                    {show('age') && <td style={{ padding: '8px 9px', textAlign: 'right', whiteSpace: 'nowrap' }}>{pattern.formation_bars} bars</td>}
+                    {show('watch') && <td style={{ padding: '8px 9px', minWidth: 130, maxWidth: 190, lineHeight: 1.35 }}>
                       {(() => {
                         const view = watchView(row)
                         if (!view) return <span style={{ color: colors.muted }}>—</span>
@@ -462,7 +457,7 @@ export default function PatternWatch() {
                     {show('close') && (() => {
                       const price = priceCell(row)
                       return (
-                        <td title={price.title} style={{ padding: '8px 9px', textAlign: 'right', whiteSpace: 'nowrap', lineHeight: 1.35 }}>
+                        <td title={price.title} style={{ padding: '8px 9px', textAlign: 'right', minWidth: 92, maxWidth: 116, lineHeight: 1.35 }}>
                           <div style={{ color: price.now ? colors.muted : colors.ink, fontWeight: price.now ? 400 : 700, fontSize: price.now ? 11 : 12 }}>{price.analyzed}</div>
                           {price.now && <div style={{ fontWeight: 700 }}>{price.now}</div>}
                         </td>

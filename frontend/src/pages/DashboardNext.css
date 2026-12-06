@@ -69,3 +69,7 @@
   .db-pulse__card { border-right: 0; border-bottom: 1px solid var(--tm-line); }
   .db-position dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Dec 5 (user): a setup's pattern name opens its chart with the pattern drawn. */
+.db-pattern { color: inherit; text-decoration: none; }
+.db-pattern:hover, .db-pattern:focus-visible { color: var(--tm-accent); text-decoration: underline; }

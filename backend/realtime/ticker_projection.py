@@ -580,7 +580,11 @@ def materialize_ticker_interval(
     return identity, result
 
 
-def completed_ticker_decision_windows(session):
+def completed_ticker_decision_windows(
+    session,
+    *,
+    include_session_close: bool = True,
+):
     calendar = exchange_calendars.get_calendar("XNYS")
     if not calendar.is_session(str(session)):
         raise ValueError("Ticker evidence history requires an XNYS session")
@@ -594,12 +598,13 @@ def completed_ticker_decision_windows(session):
             if end == closed:
                 break
             end = min(end + timedelta(minutes=width), closed)
-    windows.append(("1d", closed))
-    following = calendar.next_session(str(session)).date()
-    if following.isocalendar()[:2] != session.isocalendar()[:2]:
-        windows.append(("1wk", closed))
-    if (following.year, following.month) != (session.year, session.month):
-        windows.append(("1mo", closed))
+    if include_session_close:
+        windows.append(("1d", closed))
+        following = calendar.next_session(str(session)).date()
+        if following.isocalendar()[:2] != session.isocalendar()[:2]:
+            windows.append(("1wk", closed))
+        if (following.year, following.month) != (session.year, session.month):
+            windows.append(("1mo", closed))
     return tuple(sorted(windows, key=lambda row: (row[1], SETUP_INTERVALS.index(row[0]))))
 
 
@@ -948,7 +953,8 @@ def project_realtime_ticker_workspace(
     inputs: RealtimeScreeningInput, *, market_events=(), market_event_coverage=(),
     fundamental_reports=(), fundamental_coverage=(), state: TickerProjectionState | None = None,
     should_stop: Callable[[], bool] | None = None, member_filter=None, screening_override=None,
-    intraday_depth=None,
+    intraday_depth=None, screening_quality_by_instrument=None,
+    complete_session_history: bool | None = None,
 ):
     """Pass a long-lived `state` to reuse unchanged facts, derivation checks and interval
     materializations across cycles. The result is identical with or without it.
@@ -967,22 +973,45 @@ def project_realtime_ticker_workspace(
             fundamental_reports=fundamental_reports, fundamental_coverage=fundamental_coverage,
             state=state, should_stop=should_stop, member_filter=member_filter,
             screening_override=screening_override, intraday_depth=intraday_depth,
+            screening_quality_by_instrument=screening_quality_by_instrument,
+            complete_session_history=complete_session_history,
         )
 
 
 def _project_realtime_ticker_workspace(
     inputs, *, market_events, market_event_coverage, fundamental_reports, fundamental_coverage, state,
     should_stop, member_filter=None, screening_override=None, intraday_depth=None,
+    screening_quality_by_instrument=None,
+    complete_session_history=None,
 ):
     _check_cancelled(should_stop)
     calendar = exchange_calendars.get_calendar("XNYS")
-    partial_session = (
-        inputs.cutoff
-        < calendar.session_close(str(inputs.session)).to_pydatetime()
+    if (
+        complete_session_history is not None
+        and type(complete_session_history) is not bool
+    ):
+        raise TypeError(
+            "complete_session_history must be bool or None"
+        )
+    close = calendar.session_close(str(inputs.session)).to_pydatetime()
+    if (
+        complete_session_history is True
+        and inputs.cutoff < close
+    ):
+        raise ValueError(
+            "completed ticker history requires the session close"
+        )
+    before_session_close = inputs.cutoff < close
+    exclude_session_close_decisions = (
+        complete_session_history is False
+        or (
+            complete_session_history is None
+            and before_session_close
+        )
     )
     history_session = (
         calendar.previous_session(str(inputs.session)).date()
-        if partial_session
+        if exclude_session_close_decisions
         else inputs.session
     )
     plan = build_realtime_equity_portal_history_plan(
@@ -994,7 +1023,7 @@ def _project_realtime_ticker_workspace(
             inputs.session,
             equity_ticker_count=len(inputs.members),
         )
-        if partial_session
+        if exclude_session_close_decisions
         else plan
     )
     # R83-0: the bounded 1m/5m/15m sessions and their expected counts (None: the plan's, unchanged).
@@ -1030,9 +1059,14 @@ def _project_realtime_ticker_workspace(
                 selected.add(key)
                 pending.append(key)
     # Reuse the established exact-reference, action, split, scale and daily-cohort gates.
-    screening = screening_override if screening_override is not None else produce_realtime_screening(replace(
-        inputs, bars=tuple(row for key, row in zip(keys, inputs.bars) if key in selected),
-    ))
+    screening = screening_override if screening_override is not None else produce_realtime_screening(
+        replace(inputs, bars=tuple(row for key, row in zip(keys, inputs.bars) if key in selected)),
+        **(
+            {"quality_by_instrument": screening_quality_by_instrument}
+            if screening_quality_by_instrument
+            else {}
+        ),
+    )
     _check_cancelled(should_stop)
     code_sha256 = _ticker_code_sha256()
     adjusted_session_set = frozenset(plan.adjusted_sessions)
@@ -1054,7 +1088,7 @@ def _project_realtime_ticker_workspace(
     pattern_materializations = []
     summary_charts = {}
     pattern_forming = {}
-    forming_mode = forming_bar_mode() if partial_session else "OFF"
+    forming_mode = forming_bar_mode() if before_session_close else "OFF"
     # Grouped once per cycle: each ticker reads only its own rows (see _RowsBySecurity).
     actions_by_security = _RowsBySecurity(inputs.actions)
     coverage_by_security = _RowsBySecurity(inputs.coverage)
@@ -1263,7 +1297,7 @@ def _project_realtime_ticker_workspace(
                     "5m:session",
                     stream_five,
                 )
-            complete_raw_sessions = len(five_sessions) - int(partial_session)
+            complete_raw_sessions = len(five_sessions) - int(before_session_close)
             if (
                 "5m" in available
                 and verifier.windows("1d", "5m", available["5m"]) != complete_raw_sessions

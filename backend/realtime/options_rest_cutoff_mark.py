@@ -43,10 +43,9 @@ What the window does (RECORD)
 `REALTIME_V3_REST_CUTOFF_MARK` (Options window role):
 | OFF (default, unset, blank) | nothing: X5 runs exactly as before (its sources, its bound set, its line), no read |
 | RECORD | the above; needs REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES=RECORD (the quotes) |
-| ON | refused at the window service's start: NOT BUILT. Remaining: the REST mark in the native input identity (the
-       pin read by the freezing assembly), lane admission and package evidence with `mark_source=REST_CUTOFF`,
-       publication freshness and monitoring for REST-marked legs (`rest_mark_publication_hold`), and the replay
-       acceptance of W1 |
+| ON | r209: after X5 pins, a second native assembly names the pin and marks in its identity, admits packages whose
+       missing streamed legs have those marks, and carries `mark_source=REST_CUTOFF` in package evidence. Publication
+       remains held by `rest_mark_publication_hold` until freshness and monitoring exist. |
 Anything else stops the window service at start.
 
 r206 (D7, Dec 3 2026): while D7's v2 legs run (REALTIME_V3_OS_DEBIT_VERTICAL=RECORD and
@@ -68,7 +67,7 @@ at RECORD):
            not judged in time stays tier 3), 2 = the other route contracts, 3 = the other O1 legs by event count. Same
            cap (25), same request caps. The line adds `feed.feed_v2` (tiers offered, the detection) and
            `unlocked.feed_v2` (rank-0 route coverage and the detected O1 legs quoted / marked / unlocked) |
-| ON | refused at start: the feed has no decision to apply (W1 is RECORD) |
+| ON | refused at start: the feed has no separate decision to apply; use RECORD with either W1 RECORD or ON |
 What changes under RECORD: which contracts X5 quotes (its rows, pin and ledger rows, and the RECORD consumers that read
 the pin: this line, D7 v2's and O3's REST marks, the trade-side and alert-outcome evidence); no lane input, package,
 alert or identity.
@@ -112,12 +111,6 @@ FEED_SOURCES = (SOURCE_OS_LEG, SOURCE_ROUTE, SOURCE_O1_LEG)
 # The vertical rule's reasons a REST mark or a chain strike can lift.
 UNLOCKABLE = frozenset({"O1DV_LONG_LEG_UNMARKED", "O1DV_SHORT_LEG_UNMARKED", "O1DV_NO_FURTHER_OTM_WATCHED_CONTRACT",
                         "O1DV_LONG_LEG_NOT_WATCHED"})
-
-ON_NOT_BUILT = (
-    f"{SETTING}=ON is not built (G106 W1): the REST cutoff mark is not yet in the native input identity, lane "
-    "admission, package evidence, publication freshness and monitoring; use RECORD"
-)
-
 
 # ---- the switch -------------------------------------------------------------------------------------------------------
 
@@ -268,20 +261,17 @@ def active_policy(environ: Mapping[str, str] | None = None) -> RestMarkPolicy:
 
 
 def prepare_rest_cutoff_mark(environ: Mapping[str, str] | None = None) -> RestCutoffMarkMode:
-    """The window service's start check (raises when the setting cannot run). OFF: nothing is read. ON: refused (not
-    built). RECORD: the policy file must load and X5 must be RECORD (it holds the quotes)."""
+    """The window service's start check. RECORD is evidence-only; ON applies pinned marks with publication holds."""
     environment = os.environ if environ is None else environ
     mode = rest_cutoff_mark_mode(environment)
     # r207 route: the feed v2 switch (unset: OFF, nothing to check); ON is refused, RECORD needs this module at RECORD.
     feed = feed_mode(environment)
     if feed is FeedMode.ON:
-        raise ValueError(f"{FEED_SETTING}=ON is refused: the W1 feed is evidence only (W1 is RECORD); use RECORD")
-    if feed is FeedMode.RECORD and mode is not RestCutoffMarkMode.RECORD:
-        raise ValueError(f"{FEED_SETTING}=RECORD needs {SETTING}=RECORD (it orders that feed)")
+        raise ValueError(f"{FEED_SETTING}=ON is refused: the W1 feed ordering is evidence only; use RECORD")
+    if feed is FeedMode.RECORD and mode is RestCutoffMarkMode.OFF:
+        raise ValueError(f"{FEED_SETTING}=RECORD needs {SETTING}=RECORD or ON (it orders that feed)")
     if mode is RestCutoffMarkMode.OFF:
         return mode
-    if mode is RestCutoffMarkMode.ON:
-        raise ValueError(ON_NOT_BUILT)
     load_policy(active_policy_path(environment))
     from .options_rest_cutoff_quotes import SETTING as X5_SETTING, RestCutoffQuotesMode, rest_cutoff_quotes_mode
 
@@ -301,7 +291,8 @@ def log_rest_cutoff_mark_setting(mode: RestCutoffMarkMode, emit: Callable = _emi
     try:
         policy = active_policy()
         feed = feed_mode_or_off()
-        emit(SETTING_EVENT, {"mode": mode.value, "setting": SETTING, "version": VERSION, "applied": False,
+        emit(SETTING_EVENT, {"mode": mode.value, "setting": SETTING, "version": VERSION,
+                             "applied": mode is RestCutoffMarkMode.ON,
                              "policy": policy.document, "policy_sha256": policy.sha256, "mark_source": MARK_SOURCE,
                              # r207 route: only when the feed v2 switch is RECORD (OFF: the line as before)
                              **({} if feed is FeedMode.OFF else {"feed": {
@@ -359,6 +350,25 @@ class RestMark:
                 "ask": str(self.ask), "mark": str(self.mark), "age_s": round(self.age_seconds, 3),
                 "spread_of_mid": None if self.spread_fraction is None else round(self.spread_fraction, 4)}
 
+    @property
+    def payload_sha256(self) -> str:
+        return canonical_sha256({
+            "mark_source": self.mark_source,
+            "evidence_id": self.evidence_id,
+            "instrument_id": self.instrument_id,
+            "contract_ticker": self.contract_ticker,
+            "selection_sha256": self.selection_sha256,
+            "policy_sha256": self.policy_sha256,
+            "quote_id": self.quote_id,
+            "market_time": self.market_time,
+            "observed_time": self.observed_time,
+            "bid": self.bid,
+            "ask": self.ask,
+            "mark": self.mark,
+            "bid_size": self.bid_size,
+            "ask_size": self.ask_size,
+        })
+
 
 def spread_fraction(bid, ask) -> float | None:
     bid, ask = _decimal(bid), _decimal(ask)
@@ -408,6 +418,92 @@ class RestMarks:
     reasons: dict = field(default_factory=dict)
     rows: dict = field(default_factory=dict)
     selection_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class NativeRestMarks:
+    """W1 ON marks bound to the selected instruments and named by the native input identity."""
+
+    status: str
+    selection_sha256: str | None
+    policy_sha256: str
+    marks: Mapping[int, RestMark]
+    marks_by_ticker: Mapping[str, RestMark]
+    reasons: Mapping[str, tuple[str, ...]]
+
+    @property
+    def identity(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "mark_source": MARK_SOURCE,
+            "selection_sha256": self.selection_sha256,
+            "policy_sha256": self.policy_sha256,
+            "marks": tuple(
+                (
+                    mark.instrument_id,
+                    ticker,
+                    mark.evidence_id,
+                    mark.payload_sha256,
+                    mark.quote_id,
+                )
+                for ticker, mark in sorted(self.marks_by_ticker.items())
+            ),
+            "reasons": tuple(sorted((ticker, tuple(reasons)) for ticker, reasons in self.reasons.items())),
+        }
+
+    @property
+    def marked_instrument_ids(self) -> frozenset[int]:
+        return frozenset(self.marks)
+
+
+def native_rest_marks(plan, pinned, *, policy: RestMarkPolicy | None = None) -> NativeRestMarks:
+    """Pure W1 ON binding: only originally unmarked selected contracts can receive the pinned REST mark."""
+    policy = policy or active_policy()
+    rest = rest_marks_from_pin(pinned, cutoff=plan.cutoff, policy=policy)
+    unmarked = frozenset(int(value) for value in plan.unmarked_instrument_ids)
+    by_ticker = {
+        _ticker(row.contract_ticker): row
+        for row in plan.enrollment.activity_selection.contracts
+        if int(row.instrument_id) in unmarked
+    }
+    marks: dict[int, RestMark] = {}
+    marks_by_ticker: dict[str, RestMark] = {}
+    for ticker, mark in rest.marks.items():
+        contract = by_ticker.get(_ticker(ticker))
+        if mark.observed_time is None:
+            continue
+        applied = mark if contract is None else mark.with_instrument(int(contract.instrument_id))
+        marks_by_ticker[_ticker(ticker)] = applied
+        if contract is not None:
+            marks[int(contract.instrument_id)] = applied
+    return NativeRestMarks(
+        status=rest.status,
+        selection_sha256=rest.selection_sha256,
+        policy_sha256=policy.sha256,
+        marks=marks,
+        marks_by_ticker=marks_by_ticker,
+        reasons={ticker: tuple(reasons) for ticker, reasons in rest.reasons.items()},
+    )
+
+
+def read_native_rest_marks_cursor(
+    cursor,
+    plan,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> NativeRestMarks | None:
+    """W1 ON's guarded pin read. OFF/RECORD return before any read and preserve r208 assembly identity."""
+    if rest_cutoff_mark_mode(environ) is not RestCutoffMarkMode.ON:
+        return None
+    from .options_rest_cutoff_quotes import read_pinned_cutoff_quotes_cursor
+
+    pinned = read_pinned_cutoff_quotes_cursor(
+        cursor,
+        session_date=plan.control_plane.session_date,
+        cohort_id=plan.control_plane.cohort_id,
+        cutoff=plan.cutoff,
+    )
+    return native_rest_marks(plan, pinned, policy=active_policy(environ))
 
 
 def rest_marks_from_rows(rows: Mapping[str, Mapping], *, cutoff: datetime, policy: RestMarkPolicy,
@@ -1241,10 +1337,12 @@ def record_window(context: WindowMarkContext | None, provider, plan, *, window_i
 
 __all__ = [
     "POLICY_V2_PATH", "active_policy", "active_policy_path",
-    "ChainContract", "FEED_SOURCES", "LegView", "MARK_SOURCE", "RECORD_EVENT", "RestCutoffMarkMode", "RestMark",
-    "RestMarkPolicy", "RestMarks", "SETTING", "WindowMarkContext", "arm_reasons", "chain_contracts", "is_marked",
+    "ChainContract", "FEED_SOURCES", "LegView", "MARK_SOURCE", "NativeRestMarks", "RECORD_EVENT",
+    "RestCutoffMarkMode", "RestMark", "RestMarkPolicy", "RestMarks", "SETTING", "WindowMarkContext", "arm_reasons",
+    "chain_contracts", "is_marked",
     "leg_view", "load_policy", "log_rest_cutoff_mark_setting", "mark_summary", "marked_tickers",
-    "parse_rest_cutoff_mark_mode", "policy_from_document", "prepare_rest_cutoff_mark", "record_window", "rest_mark",
+    "native_rest_marks", "parse_rest_cutoff_mark_mode", "policy_from_document", "prepare_rest_cutoff_mark",
+    "read_native_rest_marks_cursor", "record_window", "rest_mark",
     "route_feed",
     "rest_cutoff_mark_mode", "rest_marks_from_pin", "rest_marks_from_rows", "route_picks", "short_candidate",
     "vertical_with_rest", "window_context",

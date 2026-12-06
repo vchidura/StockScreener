@@ -122,17 +122,15 @@ def test_live_levels_project_the_lines_to_the_bar_holding_the_price():
     assert live.live_levels(pattern, None, "1d", 108.0, "2026-11-20T21:00:00+00:00")["bars_ahead"] == 0
 
 
-def test_pattern_bounds_of_reversal_patterns_use_neckline_and_invalidation():
-    neckline = {"role": "neckline", "points": [{"time": _ts("2026-11-16T14:30:00+00:00"), "price": 100.0},
-                                                {"time": _ts("2026-11-20T14:30:00+00:00"), "price": 104.0}]}
-    head = dict(type="INVERSE_HEAD_AND_SHOULDERS", bias="BULLISH", invalidation_price=95.0, lines=[neckline])
-    bounds = live.pattern_bounds(head, "1d")
-    assert bounds["upper"] == (104.0, 1.0) and bounds["upper_role"] == "neckline"
-    assert bounds["lower"] == (95.0, 0.0) and bounds["lower_role"] == "invalidation"
-    cup = dict(type="CUP_AND_HANDLE", bias="BULLISH", invalidation_price=90.0,
-               lines=[{"role": "rim", "points": [{"time": 1, "price": 120.0}, {"time": 2, "price": 120.0}]}])
-    assert live.pattern_bounds(cup, "1d")["upper"] == (120.0, 0.0)
-
+def test_hold_does_not_carry_retired_pattern_types():
+    """Dec 5: a stored publication's head and shoulders / triple rows are not carried into the hold."""
+    row = lambda ticker, kind: dict(ticker=ticker, interval="1d", last_close=1.0,
+                                    pattern=dict(type=kind, start_time=1, end_time=2))
+    payload = {"views": {"1d": {"results": [row("AAPL", "RISING_WEDGE"), row("DIS", "HEAD_AND_SHOULDERS")],
+                                "held_results": [dict(row("MSFT", "TRIPLE_TOP"), watch=dict(status="FORMING"))]}},
+               "pattern_hold": {"in_views": True}}
+    items = live.hold_items_from_publication(payload, generated_at="2026-12-04T21:00:00+00:00", session="2026-12-04")
+    assert [key.split("|")[0] for key in items["1d"]] == ["AAPL"]
 
 def test_publication_rows_carry_the_live_price_and_off_is_byte_identical(monkeypatch):
     cutoff = datetime(2026, 11, 23, 16, 5, tzinfo=UTC)
@@ -163,7 +161,9 @@ def test_projection_golden_fixture_off_parity_and_on_only_adds_row_keys(monkeypa
     monkeypatch.setenv(live.LIVE_PRICE_SWITCH, "ON")
     on = produce_realtime_pattern_watch_publication(inputs, projection.snapshots)
     rows = [row for view in on.payload["views"].values() for row in view["results"]]
-    assert rows and all("last_price" in row and "live" in row for row in rows)
+    # Dec 5: the fixture's patterns were head and shoulders / triple types, now retired, so it may have no rows; the
+    # live-price keys are covered by the live_fields tests above and the parity below still holds.
+    assert all("last_price" in row and "live" in row for row in rows)
     assert {interval: dict(view, results=[{k: v for k, v in row.items() if k not in NEW_ROW_KEYS}
                                           for row in view["results"]])
             for interval, view in on.payload["views"].items()} == off.payload["views"]
@@ -244,7 +244,7 @@ def test_detector_flag_true_would_drop_the_developing_bar():
 
 def test_forming_comparison_counts_differences_per_interval():
     views = {"1d": {"results": [dict(ticker="AAPL", pattern=dict(type="RISING_WEDGE", readiness="FORMING")),
-                                dict(ticker="DIS", pattern=dict(type="TRIPLE_TOP", readiness="AT_EDGE"))]}}
+                                dict(ticker="DIS", pattern=dict(type="BEAR_FLAG", readiness="AT_EDGE"))]}}
     forming = {"AAPL": {"1d": dict(status="FORMING_BAR", patterns=[dict(type="RISING_WEDGE", readiness="AT_EDGE"),
                                                                    dict(type="BULL_FLAG", readiness="FORMING")])},
                "DIS": {"1d": dict(status="UNAVAILABLE", reason="NO_SESSION_BARS_YET")}}

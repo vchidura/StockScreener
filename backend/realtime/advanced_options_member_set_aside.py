@@ -53,11 +53,30 @@ cutoff blocks as today); the three resident roles reported the window's barrier;
 not every name; each was refused for at least the wait in this window.
 This switch never turns R106 on: `REALTIME_V3_UNDERLYING_DEGRADE` (the user's Nov 20 decision, OFF) keeps its own rule for
 names above the excluded-contract limit; the mark check honours this rule's names whatever R106's switch says.
+
+(c) r207 iso2 (Dec 4, the r205 survey's O16): the open set-aside (a) covered only a CATALOG_QUOTE `NO_USABLE_CONTRACTS:`
+answer; one name stuck in any other per-name stage still held SESSION_ACTIVATION for every name (a HISTORY row retrying
+"required Options history is incomplete", an EquityHistoryIdentityError that became FAILED, a CATALOG_QUOTE refused for
+another reason). With `REALTIME_V3_OPEN_SET_ASIDE` ON (RECORD: the line only), `REALTIME_V3_REFERENCE_SET_ASIDE`
+not OFF (r205's per-ticker kill switch; unset = ON) and (r209 review fix) `REALTIME_V2_TICKER_SET_ASIDE=ON` (unset / OFF /
+RECORD: r208 exactly, see `_stuck_set_aside_enabled`), at open + N min, before activation, such a name is set aside for the
+day exactly like (a): its stuck row becomes BLOCKED with `MEMBER_SET_ASIDE:<STAGE>_UNAVAILABLE:<reason>` (durable), the
+session's list leaves it out, the rest activates. Stuck = a CATALOG_QUOTE / REFERENCE_OI / HISTORY row FAILED, or RETRY
+at least twice since the open for the name's own reason: not a wait on another stage's evidence, the provider budget,
+provider window, HTTP / transport / timeout reason, or exception-type-prefixed reason. One budget with
+(a): at most `maximum_degraded_underlyings` names set aside for the day (2 of 25), never every name; above it the session
+waits as today (one ABOVE_CAP_WAIT line). If the allocation (the first name's CAPACITY_SHARDS) was already computed with
+a name now set aside, every CAPACITY_SHARDS row not running is due again (`MEMBER_SET_ASIDE_REALLOCATION`), so the
+allocation is recomputed for the names that remain before activation (checked on every pass until activation, so an
+allocation that was running at the set-aside is redone too); activation is held until that recheck. After activation
+nothing changes. OFF: r206 exactly (the
+statements of (a) only). Re-adding the name the same day stays phase 2 (design only), as for (a).
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -293,9 +312,13 @@ def open_set_aside_cursor(
     if mode == "OFF" or not underlyings:
         return ()
     checked = _utc(checked_at)
+    # r207 iso2 (c): with (c) enabled (iso2 gate ON) the names set aside for the day include the other per-name
+    # stages' rows (otherwise r208's statement exactly).
+    stuck_on = _stuck_set_aside_enabled(environ)
     cursor.execute(
-        "SELECT ticker FROM rt.advanced_options_preparation_work "
-        "WHERE revision_id=%s AND stage='CATALOG_QUOTE' AND status='BLOCKED' AND blocked_reason LIKE %s",
+        (_STICKY_ANY_STAGE_SQL if stuck_on else
+         "SELECT ticker FROM rt.advanced_options_preparation_work "
+         "WHERE revision_id=%s AND stage='CATALOG_QUOTE' AND status='BLOCKED' AND blocked_reason LIKE %s"),
         (str(revision_id), SET_ASIDE_REASON_PREFIX + "%"),
     )
     sticky = {str(row[0]) for row in cursor.fetchall()}
@@ -309,8 +332,27 @@ def open_set_aside_cursor(
     session = cursor.fetchone()
     if session is not None and session[0] is not None:
         return tuple(sorted(sticky))  # activated: the allocation is frozen, nothing changes any more
+    if stuck_on:
+        # Serialize against SESSION_ACTIVATION's claim. If it is already running, preserve r208 for this pass instead
+        # of changing the session behind the claimed activation.
+        cursor.execute(
+            "SELECT status FROM rt.advanced_options_preparation_work "
+            "WHERE revision_id=%s AND stage='SESSION_ACTIVATION' FOR UPDATE",
+            (str(revision_id),),
+        )
+        activation = cursor.fetchone()
+        if activation is not None and str(activation[0]) in {"RUNNING", "COMPLETE"}:
+            _emit(OPEN_SET_ASIDE_EVENT, {
+                "event": "ACTIVATION_RACE_WAIT",
+                "mode": mode,
+                "revision_id": str(revision_id),
+                "status": str(activation[0]),
+            })
+            return tuple(sorted(sticky))
     remaining = sorted(set(underlyings) - sticky)
     if not remaining:
+        if stuck_on and mode == "ON":
+            _reallocate_without_cursor(cursor, revision_id=revision_id, names=sticky, checked=checked)
         return tuple(sorted(sticky))
     cursor.execute(
         "SELECT ticker,retry_reason FROM rt.advanced_options_preparation_work "
@@ -319,17 +361,35 @@ def open_set_aside_cursor(
         (str(revision_id), NO_USABLE_CONTRACTS_PREFIX + "%", remaining),
     )
     candidates = {str(row[0]): str(row[1]) for row in cursor.fetchall()}
-    if not candidates:
+    # r207 iso2 (c): a name stuck in another per-name stage for its own reason (module doc).
+    stuck = (
+        {name: row for name, row in _stuck_names_cursor(
+            cursor,
+            revision_id,
+            remaining,
+            failed_since=_session_open(session_date, calendar),
+        ).items()
+         if name not in candidates}
+        if stuck_on else {}
+    )
+    if not candidates and not stuck:
+        if stuck_on and mode == "ON":
+            _reallocate_without_cursor(cursor, revision_id=revision_id, names=sticky, checked=checked)
         return tuple(sorted(sticky))
-    names = tuple(sorted(candidates))
+    names = tuple(sorted({*candidates, *stuck}))
     total = len(set(underlyings) | sticky)
     within = degrade_within_cap(len(names) + len(sticky), total)
     document = {
         "event": "OPEN_SET_ASIDE", "mode": mode, "revision_id": str(revision_id),
         "session_date": session_date.isoformat(), "checked_at": checked.isoformat(), "set_aside_at": deadline.isoformat(),
-        "names": {name: candidates[name][:_REASON_LENGTH] for name in names}, "already_set_aside": sorted(sticky),
+        "names": {name: (candidates[name] if name in candidates else _stuck_reason(stuck[name]))[:_REASON_LENGTH]
+                  for name in names},
+        "already_set_aside": sorted(sticky),
         "underlyings": total, "cap": maximum_degraded_underlyings(total), "within_cap": within,
         "action": ("SET_ASIDE" if mode == "ON" else "WOULD_SET_ASIDE") if within else "ABOVE_CAP_WAIT",
+        # r207 iso2 (c): present only when a name stuck in another stage is named (the (a) line is unchanged).
+        **({"stuck": {name: {"stage": stuck[name][0], "status": stuck[name][1], "reason": stuck[name][2][:_REASON_LENGTH],
+                             "failure_streak": stuck[name][3]} for name in sorted(stuck)}} if stuck else {}),
     }
     key = (str(revision_id), names, str(document["action"]))
     if mode == "RECORD" or not within:
@@ -338,19 +398,37 @@ def open_set_aside_cursor(
                 _OPEN_RECORDED.clear()
             _OPEN_RECORDED.add(key)
             _emit(OPEN_SET_ASIDE_EVENT, document)
+        if stuck_on and mode == "ON":
+            _reallocate_without_cursor(cursor, revision_id=revision_id, names=sticky, checked=checked)
         return tuple(sorted(sticky))
-    reasons = {name: (SET_ASIDE_REASON_PREFIX + candidates[name])[:_REASON_LENGTH] for name in names}
-    cursor.execute(
-        "UPDATE rt.advanced_options_preparation_work AS work SET status='BLOCKED',"
-        "blocked_reason=reason.value,retry_reason=NULL,completed_at=%s,next_retry_at=%s,"
-        "updated_at=clock_timestamp() "
-        "FROM unnest(%s::text[],%s::text[]) AS reason(ticker,value) "
-        "WHERE work.revision_id=%s AND work.stage='CATALOG_QUOTE' AND work.ticker=reason.ticker "
-        "AND work.status='RETRY' AND work.retry_reason LIKE %s RETURNING work.ticker",
-        (checked, checked, list(names), [reasons[name] for name in names], str(revision_id),
-         NO_USABLE_CONTRACTS_PREFIX + "%"),
-    )
-    now_aside = {str(row[0]) for row in cursor.fetchall()}
+    catalog_names = tuple(sorted(candidates))
+    now_aside: set[str] = set()
+    if catalog_names:
+        reasons = {name: (SET_ASIDE_REASON_PREFIX + candidates[name])[:_REASON_LENGTH] for name in catalog_names}
+        cursor.execute(
+            "UPDATE rt.advanced_options_preparation_work AS work SET status='BLOCKED',"
+            "blocked_reason=reason.value,retry_reason=NULL,completed_at=%s,next_retry_at=%s,"
+            "updated_at=clock_timestamp() "
+            "FROM unnest(%s::text[],%s::text[]) AS reason(ticker,value) "
+            "WHERE work.revision_id=%s AND work.stage='CATALOG_QUOTE' AND work.ticker=reason.ticker "
+            "AND work.status='RETRY' AND work.retry_reason LIKE %s RETURNING work.ticker",
+            (checked, checked, list(catalog_names), [reasons[name] for name in catalog_names], str(revision_id),
+             NO_USABLE_CONTRACTS_PREFIX + "%"),
+        )
+        now_aside = {str(row[0]) for row in cursor.fetchall()}
+    if stuck:
+        # r207 iso2 (c): the stuck row itself becomes BLOCKED (durable), naming its stage and reason.
+        cursor.execute(
+            "UPDATE rt.advanced_options_preparation_work AS work SET status='BLOCKED',"
+            "blocked_reason=reason.value,retry_reason=NULL,terminal_reason=NULL,completed_at=%s,next_retry_at=%s,"
+            "updated_at=clock_timestamp() "
+            "FROM unnest(%s::text[],%s::text[],%s::text[]) AS reason(ticker,stage,value) "
+            "WHERE work.revision_id=%s AND work.ticker=reason.ticker AND work.stage=reason.stage "
+            "AND work.status IN ('RETRY','FAILED') RETURNING work.ticker",
+            (checked, checked, sorted(stuck), [stuck[name][0] for name in sorted(stuck)],
+             [_stuck_blocked_reason(stuck[name]) for name in sorted(stuck)], str(revision_id)),
+        )
+        now_aside |= {str(row[0]) for row in cursor.fetchall()}
     if now_aside:
         # The allocation name waits on every listed name's catalog evidence: it is due now, without the set names.
         cursor.execute(
@@ -360,24 +438,241 @@ def open_set_aside_cursor(
         )
         document["set_aside"] = sorted(now_aside)
         document["woken_rows"] = max(0, int(cursor.rowcount or 0))
+        if stuck_on and mode == "ON":
+            # r207 iso2 (c): an allocation computed with a name now set aside is recomputed (module doc).
+            reallocated = _reallocate_without_cursor(
+                cursor, revision_id=revision_id, names=sticky | now_aside, checked=checked)
+            if reallocated:
+                document["reallocated_rows"] = reallocated
         _emit(OPEN_SET_ASIDE_EVENT, document)
         for name in sorted(now_aside):
+            reason = candidates[name] if name in candidates else _stuck_reason(stuck[name])
             _fault(kind=MEMBER_SET_ASIDE, severity="DEGRADED", recoverable=True, action="SET_ASIDE_FOR_SESSION",
                    service="options-lifecycle", key=f"open-set-aside|{name}",
                    message=(f"{name} set aside for the {session_date.isoformat()} Options session: "
-                            f"{candidates[name]} at {checked.isoformat()}; the other names activate")[:300],
-                   context={"ticker": name, "reason": candidates[name][:_REASON_LENGTH],
+                            f"{reason} at {checked.isoformat()}; the other names activate")[:300],
+                   context={"ticker": name, "reason": reason[:_REASON_LENGTH],
                             "session_date": session_date.isoformat(), "set_aside_at": deadline.isoformat()})
+    elif stuck_on and mode == "ON":
+        _reallocate_without_cursor(cursor, revision_id=revision_id, names=sticky, checked=checked)
     return tuple(sorted(sticky | now_aside))
 
 
+# ------------------------------------------------------------------------------- (c) r207 iso2: other stuck stages
+_STUCK_STAGES = ("CATALOG_QUOTE", "REFERENCE_OI", "HISTORY")
+_STICKY_ANY_STAGE_SQL = (
+    "SELECT DISTINCT ticker FROM rt.advanced_options_preparation_work "
+    "WHERE revision_id=%s AND stage IN ('CATALOG_QUOTE','REFERENCE_OI','HISTORY') "
+    "AND status='BLOCKED' AND blocked_reason LIKE %s"
+)
+REALLOCATION_REASON = "MEMBER_SET_ASIDE_REALLOCATION"
+STUCK_MINIMUM_FAILURE_STREAK = 2
+OPEN_OWN_FAILURE_EVIDENCE_KEY = "open_set_aside_own_failure"
+# Retry reasons that are not one ticker's own data: a wait on another row's evidence, the provider budget or window.
+_NOT_OWN_REASON_MARKERS = (" evidence is unavailable", "PROVIDER_BUDGET_EXHAUSTED", "provider window is not open",
+                           "desired snapshot is not materialized")
+_TRANSPORT_REASON_MARKERS = ("TIMEOUT", "TIMED OUT", "CONNECTION RESET", "CONNECTION ABORTED", "RATE LIMIT")
+_ERROR_TYPE_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):")
+_HTTP_STATUS = re.compile(r"\bHTTP(?:Error)?[\s_:-]*[1-5]\d\d\b", re.IGNORECASE)
+def _stuck_set_aside_enabled(environ: Mapping[str, str] | None) -> bool:
+    """(c) is on only with the iso2 gate ON (r209 review fix: `options_iso2_mode`, i.e. REALTIME_V3_REFERENCE_SET_ASIDE
+    not OFF AND REALTIME_V2_TICKER_SET_ASIDE=ON). RECORD is treated as OFF here: (c) decides a RETRY row is stuck from
+    the durable own-failure count (`open_own_failure_evidence`), which is an extra evidence write on every Options
+    preparation failure, so a preview could not keep r208's rows and SQL; OFF / RECORD run r208's statements of (a)
+    exactly (no FOR UPDATE on SESSION_ACTIVATION, no reallocation, the CATALOG_QUOTE-only reads). Never raises."""
+    try:
+        from .advanced_options_reference_set_aside import options_iso2_mode
+
+        return options_iso2_mode(environ) == "ON"
+    except Exception:  # noqa: BLE001 - not proven: r208
+        return False
+
+
+def open_own_failure_tracking_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """r209 review fix: whether `fail_advanced_options_preparation_cursor` writes the own-failure count into the work
+    row's evidence. Only when (c) can read it: REALTIME_V3_OPEN_SET_ASIDE not OFF and (c) enabled. Otherwise the
+    failure statement is r208's (no evidence parameter). Never raises."""
+    try:
+        return open_set_aside_mode(environ) != "OFF" and _stuck_set_aside_enabled(environ)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _own_reason(status: str, reason: str) -> bool:
+    """True for a failure of the name's own data (module doc); False for a wait on something else or an error type."""
+    text = reason.strip()
+    if not text:
+        return False
+    if status == "RETRY" and (
+        text.startswith(NO_USABLE_CONTRACTS_PREFIX) or any(marker in text for marker in _NOT_OWN_REASON_MARKERS)
+    ):
+        return False
+    # `_finish_claimed_preparation` (and the catalog's failure reason) store an unexpected exception as its bare type
+    # name: an infrastructure error (a database or transport error), not the name's data.
+    if text.isidentifier():
+        return False
+    upper = text.upper()
+    if (
+        _ERROR_TYPE_PREFIX.match(text)
+        or _HTTP_STATUS.search(text)
+        or any(marker in upper for marker in _TRANSPORT_REASON_MARKERS)
+    ):
+        return False
+    return True
+
+
+def open_own_failure_evidence(
+    prior_evidence: Mapping[str, object] | None,
+    *,
+    session_date: date,
+    stage: str,
+    status: str,
+    reason: str,
+    failed_at: datetime,
+    calendar=None,
+) -> dict[str, object]:
+    """Persist the consecutive count used by the open set-aside threshold in the work row's existing evidence JSON."""
+    evidence = dict(prior_evidence or {})
+    evidence.pop(OPEN_OWN_FAILURE_EVIDENCE_KEY, None)
+    failed = _utc(failed_at)
+    normalized = str(reason).strip()
+    if status != "RETRY" or failed < _session_open(session_date, calendar) or not _own_reason(status, normalized):
+        return evidence
+    previous = (prior_evidence or {}).get(OPEN_OWN_FAILURE_EVIDENCE_KEY)
+    same = (
+        isinstance(previous, Mapping)
+        and previous.get("session_date") == session_date.isoformat()
+        and previous.get("stage") == str(stage)
+        and previous.get("reason") == normalized
+    )
+    count = int(previous.get("count", 0)) + 1 if same else 1
+    evidence[OPEN_OWN_FAILURE_EVIDENCE_KEY] = {
+        "session_date": session_date.isoformat(),
+        "stage": str(stage),
+        "reason": normalized,
+        "count": count,
+        "failed_at": failed.isoformat(),
+    }
+    return evidence
+
+
+def _stuck_names_cursor(cursor, revision_id, remaining, *, failed_since) -> dict[str, tuple[str, str, str, int]]:
+    """{ticker: (stage, status, reason, failure_streak)} of the names in `remaining` whose earliest CATALOG_QUOTE /
+    REFERENCE_OI / HISTORY row is FAILED, or RETRY at least STUCK_MINIMUM_FAILURE_STREAK times in a row, for the name's
+    own reason (module doc)."""
+    cursor.execute(
+        "SELECT ticker,stage,status,coalesce(terminal_reason,retry_reason,''),failure_streak,evidence,updated_at "
+        "FROM rt.advanced_options_preparation_work "
+        "WHERE revision_id=%s AND stage IN ('CATALOG_QUOTE','REFERENCE_OI','HISTORY') "
+        "AND status IN ('RETRY','FAILED') AND ticker=ANY(%s) AND updated_at>=%s ORDER BY ticker,stage_order",
+        (str(revision_id), list(remaining), failed_since),
+    )
+    stuck: dict[str, tuple[str, str, str, int]] = {}
+    for row in cursor.fetchall():
+        ticker, stage, status, reason, streak = str(row[0]), str(row[1]), str(row[2]), str(row[3] or ""), int(row[4] or 0)
+        if ticker in stuck or stage not in _STUCK_STAGES:
+            continue
+        evidence = row[5] if len(row) > 5 and isinstance(row[5], Mapping) else {}
+        observed_at = row[6] if len(row) > 6 else failed_since
+        if observed_at is None or observed_at < failed_since:
+            continue
+        if not _own_reason(status, reason):
+            continue
+        durable = evidence.get(OPEN_OWN_FAILURE_EVIDENCE_KEY)
+        since_open = (
+            int(durable.get("count", 0))
+            if (
+                isinstance(durable, Mapping)
+                and durable.get("session_date") == failed_since.date().isoformat()
+                and durable.get("stage") == stage
+                and durable.get("reason") == reason
+            )
+            else 0
+        )
+        if status == "RETRY" and since_open < STUCK_MINIMUM_FAILURE_STREAK:
+            continue
+        stuck[ticker] = (stage, status, reason, since_open or 1)
+    return stuck
+
+
+def _stuck_reason(row: tuple[str, str, str, int]) -> str:
+    stage, status, reason, _streak = row
+    return f"{stage}_UNAVAILABLE:{status}:{reason}"
+
+
+def _stuck_blocked_reason(row: tuple[str, str, str, int]) -> str:
+    """`MEMBER_SET_ASIDE:<STAGE>_UNAVAILABLE:<status>:<reason>` (160 characters; the window reads its first code)."""
+    return (SET_ASIDE_REASON_PREFIX + _stuck_reason(row))[:_REASON_LENGTH]
+
+
+def _reallocate_without_cursor(cursor, *, revision_id, names, checked: datetime) -> int:
+    """(c) ON, before activation: when a completed CAPACITY_SHARDS allocation was computed with a name now set aside for
+    the day, every CAPACITY_SHARDS row of the remaining names that is not running is due again (the allocation is
+    recomputed without it). Returns the rows made due; 0 when there is nothing to redo."""
+    names = sorted(str(name) for name in names)
+    if not names:
+        return 0
+    cursor.execute(
+        "SELECT count(*) FROM rt.advanced_options_preparation_work "
+        "WHERE revision_id=%s AND stage='CAPACITY_SHARDS' AND status='RUNNING'",
+        (str(revision_id),),
+    )
+    running_row = cursor.fetchone()
+    running = 0 if running_row is None else int(running_row[0] or 0)
+    if running:
+        cursor.execute(
+            "UPDATE rt.advanced_options_preparation_work SET status='RETRY',next_retry_at=%s,"
+            "retry_reason=%s,terminal_reason=NULL,blocked_reason=NULL,completed_at=NULL,updated_at=clock_timestamp() "
+            "WHERE revision_id=%s AND stage='SESSION_ACTIVATION' AND status IN ('PENDING','RETRY')",
+            (checked + timedelta(seconds=OPEN_SHORT_RETRY_SECONDS), REALLOCATION_REASON, str(revision_id)),
+        )
+        _emit(OPEN_SET_ASIDE_EVENT, {
+            "event": "REALLOCATION_WAIT",
+            "mode": "ON",
+            "revision_id": str(revision_id),
+            "set_aside": names,
+            "running_rows": running,
+            "at": checked.isoformat(),
+        })
+    cursor.execute(
+        "SELECT count(*) FROM rt.advanced_options_preparation_work "
+        "WHERE revision_id=%s AND stage='CAPACITY_SHARDS' AND status='COMPLETE' "
+        "AND evidence->'capture'->'configured_underlyings' ?| %s::text[]",
+        (str(revision_id), names),
+    )
+    row = cursor.fetchone()
+    if row is None or not int(row[0] or 0):
+        return 0
+    cursor.execute(
+        "UPDATE rt.advanced_options_preparation_work SET status='RETRY',watermark='{}'::jsonb,evidence='{}'::jsonb,"
+        "next_retry_at=%s,completed_at=NULL,terminal_reason=NULL,blocked_reason=NULL,retry_reason=%s,"
+        "updated_at=clock_timestamp() "
+        "WHERE revision_id=%s AND stage='CAPACITY_SHARDS' AND status IN ('COMPLETE','RETRY','PENDING') "
+        "AND ticker<>ALL(%s::text[])",
+        (checked, REALLOCATION_REASON, str(revision_id), names),
+    )
+    count = max(0, int(cursor.rowcount or 0))
+    _emit(OPEN_SET_ASIDE_EVENT, {"event": "REALLOCATE", "mode": "ON", "revision_id": str(revision_id),
+                                 "set_aside": names, "rows": count, "at": checked.isoformat()})
+    _fault(kind=MEMBER_SET_ASIDE, severity="DEGRADED", recoverable=True, action="REALLOCATED_WITHOUT_SET_ASIDE",
+           service="options-lifecycle", key="open-set-aside-reallocate|" + ",".join(names),
+           message=(f"the Options allocation was computed with {','.join(names)} (set aside for the day): "
+                    f"{count} CAPACITY_SHARDS rows are due again for the remaining names")[:300],
+           context={"set_aside": names, "rows": count})
+    return count
+
+
 def session_set_aside_cursor(cursor, session_date: date) -> dict[str, list[str]]:
-    """{ticker: reason codes} of the names (a) set aside for this session date (read by the window, ON only)."""
+    """{ticker: reason codes} of the names (a) set aside for this session date (read by the window, ON only).
+    r207 iso2 (c): with (c) enabled (`_stuck_set_aside_enabled`) also the names (c) set aside in another stage (their
+    code is `<STAGE>_UNAVAILABLE`); otherwise r208's statement."""
     cursor.execute(
         "SELECT work.ticker,work.blocked_reason FROM rt.advanced_options_preparation_work AS work "
         "JOIN rt.advanced_options_preparation_sessions AS session USING(revision_id) "
-        "WHERE session.session_date=%s AND session.expiration_state IS NULL AND work.stage='CATALOG_QUOTE' "
-        "AND work.status='BLOCKED' AND work.blocked_reason LIKE %s ORDER BY work.ticker",
+        "WHERE session.session_date=%s AND session.expiration_state IS NULL AND "
+        + ("work.stage IN ('CATALOG_QUOTE','REFERENCE_OI','HISTORY') " if _stuck_set_aside_enabled(None)
+           else "work.stage='CATALOG_QUOTE' ")
+        + "AND work.status='BLOCKED' AND work.blocked_reason LIKE %s ORDER BY work.ticker",
         (session_date, SET_ASIDE_REASON_PREFIX + "%"),
     )
     names: dict[str, list[str]] = {}
@@ -605,10 +900,12 @@ def report_window_set_aside(window_id, cutoff, rolling_state, *, cohort_id, prov
 __all__ = [
     "DEFAULT_OPEN_SET_ASIDE_MINUTES", "DEFAULT_WINDOW_SET_ASIDE_WAIT_SECONDS", "MEMBER_RECOVERED", "MEMBER_SET_ASIDE",
     "MEMBER_SET_ASIDE_FOR_SESSION", "NOT_ALIGNED", "OPEN_SET_ASIDE_EVENT", "OPEN_SET_ASIDE_MINUTES_SETTING",
-    "OPEN_SET_ASIDE_SETTING", "OPEN_SHORT_RETRY_SECONDS", "PRICE_SKEW", "RULE_NOT_ALIGNED", "SET_ASIDE_REASON_PREFIX",
+    "OPEN_OWN_FAILURE_EVIDENCE_KEY", "OPEN_SET_ASIDE_SETTING", "open_own_failure_tracking_enabled", "OPEN_SHORT_RETRY_SECONDS", "PRICE_SKEW",
+    "RULE_NOT_ALIGNED", "SET_ASIDE_REASON_PREFIX",
     "WINDOW_SET_ASIDE_EVENT", "WINDOW_SET_ASIDE_SETTING", "WINDOW_SET_ASIDE_WAIT_SETTING", "begin_window_attempt",
     "is_not_aligned_member", "not_aligned_names", "observe_window_block", "open_set_aside_cursor",
-    "open_set_aside_deadline", "open_set_aside_minutes", "open_set_aside_mode", "open_short_retry_at",
+    "open_own_failure_evidence", "open_set_aside_deadline", "open_set_aside_minutes", "open_set_aside_mode",
+    "open_short_retry_at",
     "report_window_set_aside", "session_set_aside_cursor", "validate_open_set_aside_settings",
     "wake_dependents_after_completion",
     "validate_window_set_aside_settings", "wake_dependents_cursor", "window_block_facts", "window_set_aside_mode",

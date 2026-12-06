@@ -72,6 +72,17 @@
   border-bottom-color: var(--tm-accent);
 }
 
+/* Dec 6 (user): a link out of the ticker views, set apart at the right end of the tab row. */
+.ticker-tabs a.ticker-tabs__out {
+  margin-left: auto;
+  color: var(--tm-accent);
+}
+
+.ticker-tabs a.ticker-tabs__out:hover {
+  color: var(--tm-ink);
+  text-decoration: underline;
+}
+
 .ticker-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -133,7 +144,7 @@
 .tk-panel__bar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
   min-height: 44px;
   padding: 7px 10px;
@@ -155,7 +166,7 @@
 
 .tk-segment button {
   min-height: 28px;
-  padding: 4px 9px;
+  padding: 4px 5px;
   color: var(--tm-muted);
   background: var(--tm-surface);
   border: 1px solid var(--tm-line);
@@ -219,8 +230,34 @@
 .tk-stats {
   display: flex;
   flex-wrap: nowrap;
-  gap: 4px 14px;
+  gap: 4px 8px;
   margin-left: auto;
+}
+
+/* Dec 6 (user): Hide chart as an icon at the right end of the interval row (was a text button beside Refresh). */
+.tk-collapse {
+  width: 26px;
+  height: 28px;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  padding: 0;
+  color: var(--tm-muted);
+  background: var(--tm-surface);
+  border: 1px solid var(--tm-line);
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.tk-stats ~ .tk-collapse {
+  margin-left: 0;
+}
+
+.tk-collapse:hover {
+  color: var(--tm-ink);
+  border-color: var(--tm-line-strong);
 }
 
 .tk-stats > div {
@@ -251,8 +288,8 @@
 
 /* The close stands apart, left of the period stats, its price starting under its label (user, Nov 12). */
 .tk-stats > .tk-stats__close {
-  margin-right: 6px;
-  padding-right: 14px;
+  margin-right: 2px;
+  padding-right: 10px;
   border-right: 1px solid var(--tm-line);
   text-align: left;
 }

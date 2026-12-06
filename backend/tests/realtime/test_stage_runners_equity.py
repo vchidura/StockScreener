@@ -230,7 +230,13 @@ def _advanced_context(cutoff):
     )
 
 
-def _advanced_materialize(monkeypatch, context, *, visible):
+def _advanced_materialize(
+    monkeypatch,
+    context,
+    *,
+    visible,
+    session_close_work=None,
+):
     monkeypatch.setattr(runners, "finalize_five_minute_inputs", lambda *args, **kwargs: ("COMPLETE", ()))
     monkeypatch.setattr(runners, "finalize_higher_interval_inputs", lambda *args, **kwargs: ("COMPLETE", ()))
     monkeypatch.setattr(runners, "reference_generation", lambda database, cutoff: 3)
@@ -240,7 +246,11 @@ def _advanced_materialize(monkeypatch, context, *, visible):
     known_by = context.window.cutoff + timedelta(minutes=1)
     return (
         runners.equity_materialize_runner(
-            RunnerEnvironment(None, input_known_by=known_by)
+            RunnerEnvironment(
+                None,
+                input_known_by=known_by,
+                session_close_work=session_close_work,
+            )
         )(context),
         gate,
         known_by,
@@ -283,6 +293,31 @@ def test_intraday_window_never_waits_for_daily_bars(monkeypatch):
 
     assert outcome.state == "COMPLETE"
     gate.assert_not_called()
+
+
+def test_on_ordinary_close_skips_daily_gate_but_dedicated_close_owns_it(
+    monkeypatch,
+):
+    ordinary, ordinary_gate, _ = _advanced_materialize(
+        monkeypatch,
+        _advanced_context(ADVANCED_CLOSE),
+        visible=False,
+        session_close_work=False,
+    )
+    dedicated, dedicated_gate, _ = _advanced_materialize(
+        monkeypatch,
+        _advanced_context(ADVANCED_CLOSE),
+        visible=False,
+        session_close_work=True,
+    )
+
+    assert ordinary.state == "COMPLETE"
+    ordinary_gate.assert_not_called()
+    assert dedicated.state == "BLOCKED_POLICY"
+    assert dedicated.reason_codes == (
+        runners.CLOSING_DAILY_INPUTS_PENDING,
+    )
+    dedicated_gate.assert_called_once()
 
 
 class _DictDatabase:
@@ -761,6 +796,33 @@ def test_v2_projection_runner_requires_input_ready_and_emits_portal_ready(monkey
     assert outcome.state == "COMPLETE"
     assert outcome.receipt.receipt_kind == runners.PORTAL_READY
     assert environment.handoff.peek(context.plan.cohort_id, NOW) is cycle
+
+
+def test_record_session_close_computes_without_persisting_projection_products(
+    monkeypatch,
+):
+    seen = {}
+    cycle = SimpleNamespace(inputs=_inputs())
+
+    def compute(*_args, **kwargs):
+        seen.update(kwargs)
+        return cycle
+
+    monkeypatch.setattr(runners, "compute_realtime_ticker_cycle", compute)
+    context = _context("EQUITY_PROJECTION")
+    context = replace(
+        context,
+        database=_Database([_receipt_row(context)]),
+    )
+    environment = RunnerEnvironment(
+        None,
+        session_close_work=True,
+        record_only=True,
+    )
+
+    assert runners.equity_projection_runner(environment)(context).state == "COMPLETE"
+    assert seen["complete_session_history"] is True
+    assert seen["persist"] is False
 
 
 def test_a_service_environment_freezes_the_heap_once_after_the_first_successful_cycle(monkeypatch):
@@ -1321,6 +1383,45 @@ def test_the_final_window_of_a_session_publishes_the_kept_session_close_release(
     environment.handoff.put(context.plan.cohort_id, close, "the-cycle")
     runners.portal_publish_runner(environment)(context)
     assert published[0]["session_close"] is True
+
+
+def test_on_ordinary_close_publishes_intraday_then_dedicated_run_closes(
+    monkeypatch,
+):
+    import exchange_calendars
+
+    close = exchange_calendars.get_calendar("XNYS").session_close(
+        str(SESSION)
+    ).to_pydatetime()
+    published = []
+    monkeypatch.setattr(
+        runners,
+        "publish_realtime_portal_cycle_atomic",
+        lambda database, cycle, dashboard, **options:
+        published.append(options),
+    )
+
+    for session_close_work in (False, True):
+        context = _context("PORTAL_PUBLISH", cutoff=close)
+        row = dict(_receipt_row(context), cutoff=close)
+        context = replace(context, database=_Database([row]))
+        environment = RunnerEnvironment(
+            None,
+            session_close_work=session_close_work,
+        )
+        environment.handoff.put(
+            context.plan.cohort_id,
+            close,
+            "the-cycle",
+        )
+        assert (
+            runners.portal_publish_runner(environment)(context).state
+            == "COMPLETE"
+        )
+
+    assert [
+        item["session_close"] for item in published
+    ] == [False, True]
 
 
 def test_the_runner_factories_cover_every_registered_equity_and_options_stage():

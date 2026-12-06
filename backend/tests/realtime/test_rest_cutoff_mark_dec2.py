@@ -93,15 +93,14 @@ def test_any_other_value_is_refused(raw):
         mark.prepare_rest_cutoff_mark({mark.SETTING: raw})
 
 
-def test_off_reads_nothing_on_is_refused_and_record_needs_the_x5_quotes(monkeypatch):
+def test_off_reads_nothing_and_record_or_on_need_the_x5_quotes(monkeypatch):
     monkeypatch.setattr(mark, "load_policy", lambda *_a, **_k: pytest.fail("OFF read the policy"))
     assert mark.prepare_rest_cutoff_mark({}) is mark.RestCutoffMarkMode.OFF
     monkeypatch.undo()
-    with pytest.raises(ValueError, match="not built"):
-        mark.prepare_rest_cutoff_mark({mark.SETTING: "ON", **X5_RECORD})
     with pytest.raises(ValueError, match=x5.SETTING):
         mark.prepare_rest_cutoff_mark({mark.SETTING: "RECORD"})
     assert mark.prepare_rest_cutoff_mark({mark.SETTING: "RECORD", **X5_RECORD}) is mark.RestCutoffMarkMode.RECORD
+    assert mark.prepare_rest_cutoff_mark({mark.SETTING: "ON", **X5_RECORD}) is mark.RestCutoffMarkMode.ON
 
 
 def test_the_policy_file_is_a_separate_rest_mark_policy_with_a_five_second_seed():
@@ -175,6 +174,23 @@ def test_only_a_consistent_pin_gives_marks_and_the_summary_counts_ages_spreads_a
     assert summary["marks_after_cutoff"] == 0
     assert summary["valid_within"] == {"1s": 1, "2s": 1, "5s": 2, "15s": 3}
     assert summary["mark_spread_buckets"]["<=10%"] == 2
+
+
+def test_on_binds_only_originally_unmarked_selected_instruments_into_native_identity():
+    plan = _plan(unmarked=(1,))
+    pinned = SimpleNamespace(
+        usable=True,
+        status="OK",
+        selection_sha256="a" * 64,
+        freeze_at=CUTOFF + timedelta(seconds=10),
+        quotes={LONG: _row(LONG, 0.5), SHORT: _row(SHORT, 0.5)},
+    )
+    native = mark.native_rest_marks(plan, pinned, policy=POLICY)
+    assert native.status == "OK" and native.marked_instrument_ids == frozenset({1})
+    assert native.marks[1].instrument_id == 1
+    assert native.identity["mark_source"] == "REST_CUTOFF"
+    assert native.identity["selection_sha256"] == "a" * 64
+    assert native.identity["marks"][0][2] == native.marks[1].evidence_id
 
 
 # ---- merged legs and the vertical ---------------------------------------------------------------------------------------
@@ -436,8 +452,101 @@ def test_the_window_service_start_checks_the_mark_switch(monkeypatch):
     for name, value in X5_RECORD.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv(mark.SETTING, "ON")
-    with pytest.raises(ValueError, match="not built"):
+    with pytest.raises(AssertionError, match="PROVIDER_REACHED"):
         cli._docker_service_main(["--docker-service-kind", "WINDOW", "--continuous"])
     monkeypatch.setenv(mark.SETTING, "RECORD")
     with pytest.raises(AssertionError, match="PROVIDER_REACHED"):
         cli._docker_service_main(["--docker-service-kind", "WINDOW", "--continuous"])
+
+
+def test_on_package_evidence_names_rest_cutoff_and_keeps_publication_holds():
+    from options.domain import MarkSource
+    from realtime.advanced_options_p8_window import _package_mark, _rest_package_hold_reasons
+    from test_advanced_options_package_evidence import NOW, _package_and_mark
+
+    package, streamed, valuation_policy = _package_and_mark()
+    stream_by_id = {row.instrument_id: row for row in streamed.mark_evidence}
+    first = package.legs[0]
+    original = stream_by_id[first.instrument_id]
+    rest = mark.RestMark(
+        contract_ticker=first.contract_ticker,
+        bid=original.bid,
+        ask=original.ask,
+        mark=original.midpoint,
+        market_time=original.market_time,
+        observed_time=NOW + timedelta(milliseconds=30),
+        age_seconds=0.01,
+        spread_fraction=0.02,
+        bid_size=10,
+        ask_size=11,
+        quote_id=str(uuid4()),
+        selection_sha256="b" * 64,
+        policy_sha256=POLICY.sha256,
+        evidence_id=uuid4(),
+        instrument_id=first.instrument_id,
+    )
+    second = stream_by_id[package.legs[1].instrument_id]
+    second = SimpleNamespace(
+        **{name: getattr(second, name) for name in (
+            "evidence_id", "instrument_id", "contract_id", "catalog_version_id", "journal_generation",
+            "stream_session_id", "source_offset", "market_time", "observed_time", "bid", "ask", "midpoint",
+            "payload_sha256",
+        )},
+        mark=second.midpoint,
+        mark_source=MarkSource.ADVANCED_NBBO_MIDPOINT,
+        bid_size=10,
+        ask_size=11,
+    )
+    result = _package_mark(
+        package,
+        (second,),
+        valuation_policy,
+        NOW + timedelta(milliseconds=20),
+        (rest,),
+    )
+    assert result is not None
+    assert [getattr(row.mark_source, "value", row.mark_source) for row in result.mark_evidence] == [
+        MarkSource.REST_CUTOFF.value,
+        MarkSource.ADVANCED_NBBO_MIDPOINT.value,
+    ]
+    assert result.retained_row()["legs"][0]["entry_mark_source"] == "REST_CUTOFF"
+    assert x5.rest_mark_publication_hold(rest) == (x5.HOLD_FRESHNESS, x5.HOLD_MONITORING)
+    assert _rest_package_hold_reasons(result) == (x5.HOLD_FRESHNESS, x5.HOLD_MONITORING)
+
+
+@pytest.mark.parametrize("second", ["BLOCKED", "RAISES"])
+def test_w1_on_second_preflight_problem_keeps_the_first_ready_preflight(second):
+    """r209 W1 ON: a second assembly that is not READY (or raises) never blocks the Options window."""
+    from realtime.advanced_options_native_loader import NativeInputPlanStatus
+    from realtime.advanced_options_p8_window import _rest_mark_preflight_or_first
+
+    first = SimpleNamespace(status=NativeInputPlanStatus.READY, rest_cutoff_marks=())
+
+    class Loader:
+        def __init__(self, _provider, _candidate):
+            pass
+
+        def preflight(self):
+            if second == "RAISES":
+                raise RuntimeError("pin read failed")
+            return SimpleNamespace(status=NativeInputPlanStatus.BLOCKED, rest_cutoff_marks=("x",))
+
+    kept = _rest_mark_preflight_or_first(None, None, first=first, window_id=uuid4(), loader=Loader)
+    assert kept is first
+
+
+def test_w1_on_ready_second_preflight_is_used():
+    from realtime.advanced_options_native_loader import NativeInputPlanStatus
+    from realtime.advanced_options_p8_window import _rest_mark_preflight_or_first
+
+    first = SimpleNamespace(status=NativeInputPlanStatus.READY, rest_cutoff_marks=())
+    ready = SimpleNamespace(status=NativeInputPlanStatus.READY, rest_cutoff_marks=("m",))
+
+    class Loader:
+        def __init__(self, _provider, _candidate):
+            pass
+
+        def preflight(self):
+            return ready
+
+    assert _rest_mark_preflight_or_first(None, None, first=first, window_id=uuid4(), loader=Loader) is ready

@@ -6,6 +6,7 @@ selection), re-runs O1's and O3's own rules with them, and logs one line; every 
 of the native input assembly stays exactly as OFF."""
 from __future__ import annotations
 
+import ast
 import json
 from datetime import date, timedelta
 from decimal import Decimal
@@ -17,6 +18,8 @@ import pytest
 
 import realtime.advanced_options_native_loader as loader
 import realtime.advanced_options_o1_o3_activity_shadow as shadow
+import realtime.advanced_options_o3_activity_policy as w2
+import realtime.options_rest_cutoff_quotes as x5
 from realtime import advanced_options_activity_input as rb5
 from realtime.advanced_options_native_adapters import AdvancedOptionsLaneInputs
 from realtime.advanced_options_o1_liquidity_floor import o1_liquidity_floor_policy
@@ -53,14 +56,14 @@ E1, E2, E3 = (uuid5(NAMESPACE_URL, f"rb5b:{name}") for name in ("e1", "e2", "e3"
 
 @pytest.fixture(autouse=True)
 def _process_start(monkeypatch):
-    for key in (SETTING, rb5.OS_ACTIVITY_INPUT_SETTING):
+    for key in (SETTING, rb5.OS_ACTIVITY_INPUT_SETTING, w2.REST_SETTING, x5.SETTING):
         monkeypatch.delenv(key, raising=False)
     o1_liquidity_floor_policy.cache_clear()
-    shadow._STATE.update(key=None, read=None, reads=0, assemblies=0, document=None)
+    shadow._STATE.update(key=None, key_cutoff=None, read=None, reads=0, assemblies=0, document=None)
     shadow._O3_NOTE.update(key=None, inputs=None)
     yield
     o1_liquidity_floor_policy.cache_clear()
-    shadow._STATE.update(key=None, read=None, reads=0, assemblies=0, document=None)
+    shadow._STATE.update(key=None, key_cutoff=None, read=None, reads=0, assemblies=0, document=None)
     shadow._O3_NOTE.update(key=None, inputs=None)
 
 
@@ -189,10 +192,10 @@ def _stub_assembly(monkeypatch):
     """The assembler with every lane loader stubbed except O1 (the real `_load_o1` on the fixture's flow rows)."""
     real_load_o1 = loader._load_o1
 
-    def load_o1(cursor, plan, evidence, vertical_out=None):
-        return real_load_o1(_FlowCursor(list(FLOW_ROWS)), plan, evidence)
+    def load_o1(cursor, plan, evidence, vertical_out=None, rest_marks=None):
+        return real_load_o1(_FlowCursor(list(FLOW_ROWS)), plan, evidence, rest_marks=rest_marks)
 
-    def load_o3(cursor, plan, evidence):
+    def load_o3(cursor, plan, evidence, rest_marks=None):
         reasons = ("O3_ACCEPTED_INPUT_EVIDENCE_ABSENT",)
         evidence.append(loader._evidence("O3", "ACCEPTED_INPUTS", (), reasons=reasons))
         return AdvancedOptionsLaneInputs(blocked_reason_codes=reasons), {"blocked_reason_codes": reasons}, True
@@ -240,12 +243,15 @@ def test_the_switch(raw, expected):
 
 
 @pytest.mark.parametrize("raw", ["ON", " on ", "YES", "1", "RECORDED", "TRUE"])
-def test_on_and_invalid_values_are_refused(raw):
-    # G106 W2 (Dec 2): ON is built for O3 and parses, but the window service's start check still refuses it.
+def test_on_is_dependency_gated_and_invalid_values_are_refused(raw):
     if raw.strip().upper() == "ON":
         assert shadow.o1_o3_activity_shadow_mode({SETTING: raw}) is shadow.O1O3ActivityShadowMode.ON
-        with pytest.raises(ValueError, match="refused until W2 is accepted"):
+        with pytest.raises(ValueError, match=w2.REST_SETTING):
             shadow.prepare_o1_o3_activity_shadow({SETTING: raw})
+        assert shadow.prepare_o1_o3_activity_shadow({
+            SETTING: raw,
+            w2.REST_SETTING: "ON",
+        }) is shadow.O1O3ActivityShadowMode.ON
         return
     with pytest.raises(ValueError, match=SETTING):
         shadow.o1_o3_activity_shadow_mode({SETTING: raw})
@@ -271,13 +277,19 @@ def test_the_window_service_checks_the_switch_at_start_and_logs_record():
 
 def test_the_hooks_are_wired_where_the_design_maps_them():
     native = Path(loader.__file__).read_text(encoding="utf-8")
-    hook = native.index("attach_o1_o3_activity_shadow(cursor, plan, o1)")
-    # Right after the O3 lane's load (not in the gap after the OS hooks), before any identity is computed.
-    loaded = native.index("_load_o3(\n        cursor,\n        plan,\n        evidence,\n    )\n    # --- G106 RB5b BEGIN")
-    # (the chain vertical hook that came before it is retired, switch batch 2; the horizon expression hook is next)
-    assert "attach_os_chain_verticals" not in native
-    assert native.index("attach_os_horizon_expressions(cursor, plan, {") < loaded < hook < native.index(
-        "input_identity = {")
+    tree = ast.parse(native)
+    assemble = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "assemble_advanced_options_native_inputs_cursor"
+    )
+    calls = [
+        node.func.id
+        for node in ast.walk(assemble)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    assert calls.index("_load_o3") < calls.index("attach_o1_o3_activity_shadow") < calls.index(
+        "apply_o1_rest_activity")
     producer = (Path(loader.__file__).parent / "advanced_options_o3_producer.py").read_text(encoding="utf-8")
     assert producer.index("def assemble_o3_inputs(") < producer.index("note_o3_activity_shadow_inputs(cohort_id=") \
         < producer.index("def oversample(underlying):")
@@ -398,6 +410,70 @@ def test_record_leaves_every_lane_evidence_and_identity_as_off(monkeypatch):
     selection_at = next(index for index, sql in enumerate(cursor.statements) if "option_activity_selections" in sql)
     assert cursor.params[selection_at][-1] == "OS_ACTIVITY_INPUT"
     assert not any(sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in cursor.statements)
+
+
+def test_w2_on_merges_newer_rest_activity_before_o1_participation(monkeypatch):
+    _stub_assembly(monkeypatch)
+    monkeypatch.setenv(w2.REST_SETTING, "ON")
+    monkeypatch.setenv(rb5.OS_ACTIVITY_INPUT_SETTING, "ON")
+    monkeypatch.setenv(x5.SETTING, "RECORD")
+    result, _cursor = _assemble(monkeypatch, "ON")
+    sources = {
+        invocation.event_id: invocation.source
+        for invocation in result.bundle.o1.invocations
+    }
+
+    assert sources[E1].day_volume == 5000
+    assert sources[E1].market_time == CUTOFF - timedelta(minutes=1)
+    assert shadow.o1_participation(
+        sources[E1],
+        o1_liquidity_floor_policy(),
+    )["pass"] is True
+    assert sources[E1].snapshot_id == E1
+
+
+def test_w2_on_binds_the_stored_selection_and_rows_into_o1_identity(monkeypatch):
+    monkeypatch.setenv(SETTING, "ON")
+    monkeypatch.setenv(w2.REST_SETTING, "ON")
+    monkeypatch.setenv(rb5.OS_ACTIVITY_INPUT_SETTING, "ON")
+    lane, identity = _o1_lane()
+    shadow.attach_o1_o3_activity_shadow(_Cursor(), _plan(), lane)
+
+    merged, applied_identity = shadow.apply_o1_rest_activity(lane, identity)
+    bound = applied_identity[-1]
+    assert merged.invocations[0].source.day_volume == 5000
+    assert bound["contract"] == "o1-rest-activity-input-v1"
+    assert bound["status"] == "OK"
+    assert len(bound["selection"]["sha256"]) == 64
+    assert {
+        row[1] for row in bound["rows"]
+    } == {
+        invocation.source.contract_ticker
+        for invocation in lane.invocations
+    }
+    assert all(len(row[2]) == 64 for row in bound["rows"])
+
+
+def test_w2_on_keeps_event_precedence_when_rest_activity_is_not_newer(monkeypatch):
+    _stub_assembly(monkeypatch)
+    monkeypatch.setenv(w2.REST_SETTING, "ON")
+    monkeypatch.setenv(rb5.OS_ACTIVITY_INPUT_SETTING, "ON")
+    monkeypatch.setenv(x5.SETTING, "RECORD")
+    stale = tuple(
+        {**row, "latest_trade_at": CUTOFF - timedelta(minutes=3)}
+        if row["contract_ticker"] == LONG_CALL.contract_ticker
+        else row
+        for row in ROWS
+    )
+    result, _cursor = _assemble(monkeypatch, "ON", cursor=_Cursor(rows=stale))
+    source = next(
+        invocation.source
+        for invocation in result.bundle.o1.invocations
+        if invocation.event_id == E1
+    )
+
+    assert source.day_volume == 2000
+    assert source.market_time == CUTOFF - timedelta(minutes=2)
 
 
 def test_record_counts_o1_and_o3_gains_bound_and_broad(monkeypatch):

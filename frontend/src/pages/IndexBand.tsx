@@ -19,7 +19,7 @@ const REASONS: Record<string, string> = {
 export function useIndexBand(underlyer: string) {
   return useQuery({
     queryKey: ['index-band', underlyer], queryFn: () => getIndexBand(underlyer),
-    enabled: INDEX_BAND_NAMES.includes(underlyer), staleTime: 60_000, refetchInterval: 60_000, retry: false,
+    enabled: INDEX_BAND_NAMES.includes(underlyer), staleTime: 60_000, retry: false,
   })
 }
 

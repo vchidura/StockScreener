@@ -52,9 +52,12 @@ import exchange_calendars
 from pathlib import Path
 
 
-@lru_cache(maxsize=2)
-def ticker_fixture(tickers=EQUITY_VALIDATION_UNIVERSE.equity_tickers):
-    plan = build_realtime_equity_portal_history_plan(date(2026, 10, 2))
+@lru_cache(maxsize=4)
+def ticker_fixture(
+    tickers=EQUITY_VALIDATION_UNIVERSE.equity_tickers,
+    session=date(2026, 10, 2),
+):
+    plan = build_realtime_equity_portal_history_plan(session)
     calendar = exchange_calendars.get_calendar("XNYS")
     facts, members, actions, coverage = [], [], [], []
     for instrument, ticker in enumerate(tickers, 1):
@@ -173,6 +176,42 @@ def test_recovery_calendar_enumerates_every_completed_decision_interval():
     early = completed_ticker_decision_windows(date(2026, 11, 27))
     assert sum(interval == "30m" for interval, _ in early) == 7
     assert sum(interval == "1h" for interval, _ in early) == 4
+
+
+def test_ordinary_close_excludes_daily_period_decisions_until_close_run():
+    from realtime.screening_repository import screening_history_window
+    from realtime.ticker_projection import completed_ticker_decision_windows
+
+    session = date(2026, 10, 9)
+    close = datetime(2026, 10, 9, 20, 0, tzinfo=timezone.utc)
+    ordinary = completed_ticker_decision_windows(
+        session,
+        include_session_close=False,
+    )
+    closing = completed_ticker_decision_windows(session)
+
+    assert not {interval for interval, _ in ordinary} & {
+        "1d",
+        "1wk",
+        "1mo",
+    }
+    assert {interval for interval, _ in closing} >= {"1d", "1wk"}
+    assert ordinary[-1][1] == close
+    ordinary_start, ordinary_params = screening_history_window(
+        session,
+        include_portal_history=True,
+        cutoff=close,
+        complete_session_history=False,
+    )
+    closing_start, closing_params = screening_history_window(
+        session,
+        include_portal_history=True,
+        cutoff=close,
+        complete_session_history=True,
+    )
+    assert ordinary_params[1] == date(2026, 10, 8)
+    assert closing_params[1] == session
+    assert ordinary_start < closing_start
 
 
 def test_partial_session_intraday_counts_replace_the_oldest_retained_session():
@@ -528,6 +567,61 @@ def test_advanced_closing_projection_accepts_verified_stream_derived_five_minute
     projection = project_realtime_ticker_workspace(inputs)
     assert projection.snapshots
     assert all(snapshot.generated_at == inputs.cutoff for snapshot in projection.snapshots)
+
+
+def test_ordinary_exact_close_keeps_current_five_minute_session_but_not_daily_decisions():
+    from realtime.screening_projection import produce_realtime_screening
+
+    current = advanced_closing_fixture()
+    prior = ticker_fixture(("SPY",), date(2026, 10, 1))
+    inputs = replace(
+        current,
+        members=tuple(
+            dict(member, list_date=date(2006, 12, 4))
+            for member in current.members
+        ),
+        bars=(
+            *(
+                dict(
+                    row,
+                    provider_tier="MASSIVE_ADVANCED",
+                    quality_codes=(
+                        ("EXPLICIT_ADVANCED_REST_REPAIR_V1",)
+                        if row["source_kind"] == "NATIVE_REST"
+                        else row.get("quality_codes", ())
+                    ),
+                )
+                for row in prior.bars
+            ),
+            *(
+                row
+                for row in current.bars
+                if row["session_date"] == current.session
+                and row["adjustment_basis"] == "RAW_UNADJUSTED"
+                and row["interval"] in {"1m", "5m", "15m", "30m", "1h"}
+            ),
+        ),
+        coverage=tuple(
+            dict(
+                row,
+                window_start=build_realtime_equity_portal_history_plan(
+                    prior.session,
+                ).adjusted_sessions[0],
+                received_at=current.cutoff,
+            )
+            for row in current.coverage
+        ),
+    )
+    projection = project_realtime_ticker_workspace(
+        inputs,
+        complete_session_history=False,
+        screening_override=produce_realtime_screening(prior),
+    )
+    payload = projection.snapshots[0].payload
+
+    assert payload["chart_market_times"]["5m"] == inputs.cutoff.isoformat()
+    assert "raw_history" not in payload["missing_producers"]
+    assert payload["chart_market_times"]["1d"] < inputs.cutoff.isoformat()
 
 
 def test_advanced_closing_five_minute_lineage_does_not_require_unrelated_retained_minutes():
@@ -1295,7 +1389,14 @@ def test_ticker_closing_picker_lists_only_existing_dates_and_all_slices_use_one_
         assert client.get("/api/stock/AAPL/workspace-publication", params=dict(params, session_date="2026-09-30")).status_code == 503
         for invalid in ("", "not-a-date", "2026-10-03"):
             assert client.get("/api/stock/AAPL/workspace-publication", params=dict(params, session_date=invalid)).status_code == 422
-    assert all(statement.startswith(("SELECT", "SET")) for statement in store.statements[before:])
+    assert all(statement.startswith((
+        "SELECT",
+        "SET",
+        "WITH",
+        "SAVEPOINT",
+        "ROLLBACK TO SAVEPOINT",
+        "RELEASE SAVEPOINT",
+    )) for statement in store.statements[before:])
     assert any("LIMIT 21" in statement for statement in store.statements[before:])
     prohibited.assert_not_called()
 
@@ -1437,7 +1538,33 @@ def test_nine_ticker_real_domain_writer_and_original_api_contract_parity():
                     for interval, metrics in result["setup_read_metrics"].items():
                         assert metrics["status"] == "READY"
                         expected["setup_read_metrics"][interval] = metrics
-                assert result == expected
+                if route.startswith("/api/chart-patterns/ticker/"):
+                    assert {
+                        key: value
+                        for key, value in result.items()
+                        if key != "results"
+                    } == {
+                        key: value
+                        for key, value in expected.items()
+                        if key != "results"
+                    }
+                    live_keys = {
+                        "last_price",
+                        "last_price_time",
+                        "last_price_source",
+                        "analyzed_through",
+                        "analyzed_session",
+                        "live",
+                    }
+                    assert len(result["results"]) == len(expected["results"])
+                    for actual, stored_row in zip(result["results"], expected["results"], strict=True):
+                        assert {
+                            key: actual[key]
+                            for key in stored_row
+                        } == stored_row
+                        assert live_keys <= set(actual)
+                else:
+                    assert result == expected
             assert set(payload["multi"]["setups"]) == {"30m", "1h", "1d", "1wk", "1mo"}
             assert payload["profile"]["security"]["sector"] == "Information Technology"
             assert payload["profile"]["security"]["market_cap"] == 1000000000
@@ -1456,7 +1583,22 @@ def test_nine_ticker_real_domain_writer_and_original_api_contract_parity():
                         assert response.status_code == 422, response.text
                         continue
                     assert response.status_code == 200, response.text
-                    assert response.json() == payload[key][interval]
+                    result = response.json()
+                    if key == "patterns":
+                        stored_result = payload[key][interval]
+                        assert {
+                            name: result[name]
+                            for name in stored_result
+                        } == stored_result
+                        assert {
+                            "last_price",
+                            "last_price_time",
+                            "last_price_source",
+                            "analyzed_through",
+                            "analyzed_session",
+                        } <= set(result)
+                    else:
+                        assert result == payload[key][interval]
             response = client.get("/api/stocks/context", params=dict(params, ticker=ticker))
             assert response.status_code == 200
             payload["context"]["cohort"].update(
@@ -1469,7 +1611,14 @@ def test_nine_ticker_real_domain_writer_and_original_api_contract_parity():
     for snapshot in ticker_snapshots():
         store.publish(snapshot)
     assert len(store.snapshots) == 11
-    assert all(sql.startswith(("SELECT", "SET")) for sql in store.statements[read_start:read_end])
+    assert all(sql.startswith((
+        "SELECT",
+        "SET",
+        "WITH",
+        "SAVEPOINT",
+        "ROLLBACK TO SAVEPOINT",
+        "RELEASE SAVEPOINT",
+    )) for sql in store.statements[read_start:read_end])
     assert not any("public." in sql or "canonical" in sql for sql in store.statements)
 
 
@@ -2133,8 +2282,15 @@ def test_producer_rejects_evidence_drift(failure):
         elif failure == "future":
             row["observed_at"] = OBSERVED_AT + timedelta(minutes=1)
         inputs = replace(inputs, bars=rows)
-    with pytest.raises(ValueError):
-        produce_realtime_ticker_workspace(inputs)
+    if failure == "split":
+        (snapshot,) = produce_realtime_ticker_workspace(inputs)
+        payload = snapshot.payload
+        assert payload["missing_producers"]["raw_history"] == "RAW_SPLIT_WINDOW_REVIEW"
+        assert payload["multi"]["errors"]["30m"] == "RAW_SPLIT_WINDOW_REVIEW"
+        assert payload["multi"]["errors"]["1h"] == "RAW_SPLIT_WINDOW_REVIEW"
+    else:
+        with pytest.raises(ValueError):
+            produce_realtime_ticker_workspace(inputs)
 
 
 def test_portal_loader_reads_exact_retained_intervals_and_causal_clocks():

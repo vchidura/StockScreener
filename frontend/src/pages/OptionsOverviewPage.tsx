@@ -15,7 +15,6 @@ import {
   type OptionExposureStrike,
   type OptionExposureWeight,
 } from '../services/api'
-import { msUntilWindowRead, OPTIONS_FIRST_CHECK_MS, windowTimeMs } from '../utils/refreshTiming'
 import {
   barsExtent,
   cellStrength,
@@ -572,7 +571,6 @@ export default function OptionsOverviewPage() {
     queryKey: ['options', 'exposure', underlyer, greek, weight, scope, sessionDate],
     queryFn: () => getOptionExposure({ underlyer, greek, weight, scope, sessionDate: sessionDate || undefined }),
     placeholderData: keepPreviousData,
-    refetchInterval: current => msUntilWindowRead(Date.now(), windowTimeMs(current.state.data?.observed_at), OPTIONS_FIRST_CHECK_MS, 60_000),
     retry: (count, error) => !(axios.isAxiosError(error) && [404, 422].includes(error.response?.status ?? 0)) && count < 2,
   })
   const data = exposure.data

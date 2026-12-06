@@ -16,8 +16,7 @@ from research.forming_patterns import (
     _forming_convergences,
     _forming_cup_handle,
     _forming_flags,
-    _forming_head_shoulders,
-    _forming_triples,
+    RETIRED_PATTERN_TYPES,
     detect_forming_patterns,
     summarize_cross_frame_patterns,
 )
@@ -72,7 +71,7 @@ class FormingPatternTests(unittest.TestCase):
     def test_cross_frame_summary_counts_one_directional_vote_per_interval(self):
         rows = [
             {"interval": "1d", "pattern": {**pattern_record("RISING_WEDGE", "BEARISH"), "readiness": "FORMING"}},
-            {"interval": "1d", "pattern": {**pattern_record("TRIPLE_TOP", "BEARISH"), "readiness": "AT_EDGE"}},
+            {"interval": "1d", "pattern": {**pattern_record("RISING_WEDGE", "BEARISH"), "readiness": "AT_EDGE"}},
             {"interval": "30m", "pattern": pattern_record("BEAR_FLAG", "BEARISH")},
         ]
 
@@ -82,7 +81,7 @@ class FormingPatternTests(unittest.TestCase):
         self.assertEqual(summary["directional_frames"], 2)
         daily = next(frame for frame in summary["frames"] if frame["interval"] == "1d")
         self.assertEqual(daily["pattern_count"], 2)
-        self.assertEqual(daily["primary_pattern_type"], "TRIPLE_TOP")
+        self.assertEqual(daily["primary_pattern_type"], "RISING_WEDGE")
 
     def test_cross_frame_summary_distinguishes_countertrend_from_mixed(self):
         countertrend = summarize_cross_frame_patterns([
@@ -146,25 +145,18 @@ class FormingPatternTests(unittest.TestCase):
             with self.subTest(slopes=slopes):
                 self.assertEqual(_classify_convergence(*slopes), expected)
 
-    def test_detects_forming_head_and_shoulders_before_neckline_break(self):
-        frame = frame_from_close([
-            95, 98, 101, 104, 105, 102, 99, 96, 95, 98,
-            103, 108, 112, 108, 103, 98, 96, 99, 102, 105,
-            103, 100, 98, 97, 98, 99, 100, 101, 102, 103,
-        ])
-        atr = pd.Series(2.0, index=frame.index)
-        pivots = [
-            pivot(4, 105.7, "high"), pivot(8, 94.3, "low"),
-            pivot(12, 112.7, "high"), pivot(16, 95.3, "low"),
-            pivot(19, 105.7, "high"),
+    def test_retired_reversal_types_are_never_reported(self):
+        """Dec 5 (user): head and shoulders and triple top / bottom shapes no longer produce a pattern."""
+        shapes = [
+            [95, 98, 101, 104, 105, 102, 99, 96, 95, 98, 103, 108, 112, 108, 103, 98, 96, 99, 102, 105,
+             103, 100, 98, 97, 98, 99, 100, 101, 102, 103],
+            [95, 97, 99, 100, 99, 96, 92, 90, 92, 96, 99, 100, 99, 96, 93, 91, 93, 97, 99, 100,
+             98, 96, 95, 94, 95, 96, 97, 98, 97, 96],
         ]
-
-        patterns = _forming_head_shoulders(frame, atr, pivots)
-
-        self.assertEqual(patterns[0]["type"], "HEAD_AND_SHOULDERS")
-        self.assertEqual(patterns[0]["status"], "FORMING")
-        self.assertEqual([line["role"] for line in patterns[0]["lines"]], ["neckline", "structure"])
-
+        for close in shapes:
+            frame = frame_from_close(close * 2)
+            types = {item["type"] for item in detect_forming_patterns(frame, max_patterns=20, input_includes_forming_bar=False)}
+            self.assertFalse(types & RETIRED_PATTERN_TYPES)
     def test_fits_forming_ascending_triangle_boundaries(self):
         close = list(np.linspace(94.5, 98.7, 30))
         frame = frame_from_close(close)
@@ -256,36 +248,6 @@ class FormingPatternTests(unittest.TestCase):
 
         self.assertEqual(_forming_convergences(frame, atr, pivots), [])
 
-    def test_broken_then_reentered_head_and_shoulders_stays_retired(self):
-        frame = frame_from_close([
-            95, 98, 101, 104, 105, 102, 99, 96, 95, 98,
-            103, 108, 112, 108, 103, 98, 96, 99, 102, 105,
-            103, 100, 94, 98, 99, 100, 101, 102, 103, 104,
-        ])
-        atr = pd.Series(2.0, index=frame.index)
-        pivots = [
-            pivot(4, 105.7, "high"), pivot(8, 94.3, "low"),
-            pivot(12, 112.7, "high"), pivot(16, 95.3, "low"),
-            pivot(19, 105.7, "high"),
-        ]
-
-        self.assertEqual(_forming_head_shoulders(frame, atr, pivots), [])
-
-    def test_head_and_shoulders_is_removed_after_neckline_break(self):
-        frame = frame_from_close([
-            95, 98, 101, 104, 105, 102, 99, 96, 95, 98,
-            103, 108, 112, 108, 103, 98, 96, 99, 102, 105,
-            103, 100, 98, 97, 94, 93, 92, 91, 90, 89,
-        ])
-        atr = pd.Series(2.0, index=frame.index)
-        pivots = [
-            pivot(4, 105.7, "high"), pivot(8, 94.3, "low"),
-            pivot(12, 112.7, "high"), pivot(16, 95.3, "low"),
-            pivot(19, 105.7, "high"),
-        ]
-
-        self.assertEqual(_forming_head_shoulders(frame, atr, pivots), [])
-
     def test_detects_cup_and_handle_geometry(self):
         frame = frame_from_close(list(np.linspace(110, 90, 20)) + list(np.linspace(91, 110, 20)) + [108, 105, 107, 108, 109])
         atr = pd.Series(2.0, index=frame.index)
@@ -298,48 +260,6 @@ class FormingPatternTests(unittest.TestCase):
 
         self.assertEqual(patterns[0]["type"], "CUP_AND_HANDLE")
         self.assertEqual([line["role"] for line in patterns[0]["lines"]], ["rim", "cup", "handle"])
-
-    def test_detects_forming_triple_top_and_bottom(self):
-        frame = frame_from_close([
-            95, 97, 99, 100, 99, 96, 92, 90, 92, 96,
-            99, 100, 99, 96, 93, 91, 93, 97, 99, 100,
-            98, 96, 95, 94, 95, 96, 97, 98, 97, 96,
-        ])
-        atr = pd.Series(2.0, index=frame.index)
-        top_pivots = [
-            pivot(3, 100.7, "high"), pivot(7, 89.3, "low"),
-            pivot(11, 100.7, "high"), pivot(15, 90.3, "low"),
-            pivot(19, 100.7, "high"),
-        ]
-        bottom_pivots = [
-            pivot(3, 89.3, "low"), pivot(7, 100.7, "high"),
-            pivot(11, 89.6, "low"), pivot(15, 99.7, "high"),
-            pivot(19, 89.4, "low"),
-        ]
-
-        top = next(item for item in _forming_triples(frame, atr, top_pivots) if item["type"] == "TRIPLE_TOP")
-        bottom = next(item for item in _forming_triples(frame, atr, bottom_pivots) if item["type"] == "TRIPLE_BOTTOM")
-
-        self.assertEqual(top["bias"], "BEARISH")
-        self.assertEqual(top["upper_touches"], 3)
-        self.assertEqual(bottom["bias"], "BULLISH")
-        self.assertEqual(bottom["lower_touches"], 3)
-
-    def test_broken_then_reentered_triple_top_stays_retired(self):
-        close = [
-            95, 97, 99, 100, 99, 96, 92, 90, 92, 96,
-            99, 100, 99, 96, 93, 91, 93, 97, 99, 100,
-            98, 96, 88, 94, 95, 96, 97, 98, 97, 96,
-        ]
-        frame = frame_from_close(close)
-        atr = pd.Series(2.0, index=frame.index)
-        pivots = [
-            pivot(3, 100.7, "high"), pivot(7, 89.3, "low"),
-            pivot(11, 100.7, "high"), pivot(15, 90.3, "low"),
-            pivot(19, 100.7, "high"),
-        ]
-
-        self.assertEqual(_forming_triples(frame, atr, pivots), [])
 
     def test_public_detector_ignores_changes_to_forming_bar(self):
         close = [100 + np.sin(index / 2) * (8 - index * 0.1) for index in range(40)]

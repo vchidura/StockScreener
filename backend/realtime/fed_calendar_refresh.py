@@ -29,6 +29,12 @@ FED_CALENDAR_SOURCE = "federal_reserve"
 # `coming_session_close` is that close, and a refresh stamps at least that close plus COVERAGE_CLOSE_MARGIN (the close
 # window and its R77 retries project at the close cutoff; after the close the post-close refresh renews it anyway).
 COVERAGE_CLOSE_MARGIN = timedelta(hours=1)
+# r209 item 10: the maintenance slot runs only when the preparation role is IDLE, so after a VM start before a session
+# (a Monday, the day after a holiday) it may get no pass before the open, and one failed fetch backs off past the open.
+# The pre-open coverage check (fundamentals_refresh.run_pre_open_coverage_refresh) runs every
+# PRE_OPEN_COVERAGE_CHECK_INTERVAL before a session's open whatever the role is doing, and renews only coverage that
+# would end before the coming close.
+PRE_OPEN_COVERAGE_CHECK_INTERVAL = timedelta(minutes=5)
 
 
 def coming_session_close(now: datetime, calendar: OptionExchangeCalendar) -> datetime:
@@ -38,6 +44,14 @@ def coming_session_close(now: datetime, calendar: OptionExchangeCalendar) -> dat
     if close <= now:
         close = calendar.session_close(calendar.next_session_date(session))
     return close
+
+
+def before_session_open(now: datetime, calendar: OptionExchangeCalendar) -> bool:
+    """True on a session day before that session's open (the pre-open of the session about to start)."""
+    today = now.astimezone(timezone.utc).date()
+    if calendar.session_on_or_after(today) != today:
+        return False
+    return now < calendar.session_open(today)
 
 
 def coverage_valid_until(now: datetime, calendar: OptionExchangeCalendar, validity: timedelta) -> datetime:
@@ -62,8 +76,10 @@ def fed_calendar_refresh_due_cursor(
     *,
     now: datetime,
     calendar: OptionExchangeCalendar,
+    coverage_only: bool = False,
 ) -> bool:
-    """Due when nothing valid is stored, or nothing was fetched since the last close."""
+    """Due when nothing stored is valid through the coming close, or (unless `coverage_only`) nothing was fetched
+    since the last close."""
     cursor.execute(
         "SELECT MAX(checked_at),MAX(valid_until) "
         "FROM ref.market_event_coverage "
@@ -73,8 +89,11 @@ def fed_calendar_refresh_due_cursor(
     )
     row = cursor.fetchone()
     checked_at, valid_until = (row[0], row[1]) if row is not None else (None, None)
-    if checked_at is None or valid_until is None or valid_until <= now:
+    # r209 item 10: valid through the coming close (was: valid now), as fundamentals and earnings since r201.
+    if checked_at is None or valid_until is None or valid_until <= coming_session_close(now, calendar):
         return True
+    if coverage_only:
+        return False
     return checked_at < latest_completed_session_close(now, calendar)
 
 
@@ -84,6 +103,7 @@ def refresh_fed_calendar(
     clock: Callable[[], datetime],
     fetch: Callable[[], FomcCalendarSnapshot] | None = None,
     calendar: OptionExchangeCalendar | None = None,
+    coverage_only: bool = False,
 ) -> dict[str, object]:
     """One public page request when due, and no write unless the page parsed."""
     exchange = calendar or OptionExchangeCalendar("XNYS")
@@ -93,13 +113,14 @@ def refresh_fed_calendar(
             unit.cursor,
             now=now,
             calendar=exchange,
+            coverage_only=coverage_only,
         )
     if not due:
         return {"fed_calendar": "CURRENT"}
     adapter = FederalReserveReferenceAdapter(
         fetch or FederalReserveCalendarClient().fetch
     )
-    valid_until = now + FED_CALENDAR_VALIDITY
+    valid_until = coverage_valid_until(now, exchange, FED_CALENDAR_VALIDITY)
     generation = adapter.collect(
         ReferenceSeedRequest(
             EQUITY_VALIDATION_UNIVERSE,
@@ -125,11 +146,12 @@ def run_fed_calendar_refresh(
     *,
     clock: Callable[[], datetime],
     fetch: Callable[[], FomcCalendarSnapshot] | None = None,
+    coverage_only: bool = False,
 ) -> dict[str, object]:
     """The maintenance slot's entry: a failure is logged and retried, and never stops the
     role, because the last refresh stays valid for a week."""
     try:
-        return refresh_fed_calendar(provider, clock=clock, fetch=fetch)
+        return refresh_fed_calendar(provider, clock=clock, fetch=fetch, coverage_only=coverage_only)
     except Exception as error:  # noqa: BLE001 - see above
         return {
             "fed_calendar": "FAILED",

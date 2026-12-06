@@ -2,6 +2,8 @@ import type { FormingChartPattern } from '../services/api'
 
 const money = (value: number) => `$${value.toFixed(2)}`
 
+export { RETIRED_PATTERN_TYPES, isShownPattern } from '../pages/patternWatchLive'
+
 const outcomes: Record<FormingChartPattern['type'], string> = {
   ASCENDING_TRIANGLE: 'Possible upside continuation',
   DESCENDING_TRIANGLE: 'Possible downside continuation',
@@ -13,10 +15,6 @@ const outcomes: Record<FormingChartPattern['type'], string> = {
   BULL_FLAG: 'Possible upside continuation after the pullback',
   BEAR_FLAG: 'Possible downside continuation after the bounce',
   CUP_AND_HANDLE: 'Possible upside break from the handle',
-  HEAD_AND_SHOULDERS: 'Possible bearish neckline break',
-  INVERSE_HEAD_AND_SHOULDERS: 'Possible bullish neckline break',
-  TRIPLE_TOP: 'Possible bearish break after three resistance tests',
-  TRIPLE_BOTTOM: 'Possible bullish break after three support tests',
 }
 
 const lineEndPrice = (pattern: FormingChartPattern, role: 'support' | 'resistance') => {

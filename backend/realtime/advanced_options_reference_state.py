@@ -632,6 +632,16 @@ class AdvancedOptionsEquityMetric:
         return canonical_sha256(self)
 
 
+def _iso2_on() -> bool:
+    """r209 review fix: the iso2 gate (`advanced_options_reference_set_aside.options_iso2_mode`) is ON. Never raises."""
+    try:
+        from .advanced_options_reference_set_aside import options_iso2_mode
+
+        return options_iso2_mode() == "ON"
+    except Exception:  # noqa: BLE001 - not proven: r208
+        return False
+
+
 @dataclass(frozen=True, slots=True)
 class AdvancedOptionsReferenceState:
     state_id: UUID
@@ -711,11 +721,24 @@ class AdvancedOptionsReferenceState:
         ):
             raise ValueError("Advanced Options reference state is incomplete")
         for underlyer in underlyings:
-            if {
+            windows = {
                 row.window_sessions
                 for row in volatility
                 if row.ticker == underlyer
-            } != {20, 30}:
+            }
+            kinds = {
+                row.metric_kind
+                for row in metrics
+                if row.ticker == underlyer
+            }
+            # r207 iso2: an underlying may have neither HV nor equity metrics (both set aside together for this pass
+            # by `advanced_options_reference_producer._load_bars_and_metrics`, which reports it); a partial set is
+            # still refused. The state still needs at least one HV fact and one metric overall (above).
+            # r209 review fix: only with the iso2 gate ON (`_iso2_on`); OFF / RECORD refuse it as r208. Every Options
+            # service that builds or decodes the reference state receives REALTIME_V2_TICKER_SET_ASIDE (compose).
+            if not windows and not kinds and _iso2_on():
+                continue
+            if windows != {20, 30}:
                 raise ValueError("HV20/HV30 reference membership is incomplete")
             # r205 iso: an underlying may have no valuation input (its valuation was set aside for this pass by
             # `advanced_options_reference_producer._load_valuations`, which reports it; a name it cannot value is

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
+import { nameTaken, nameTakenMessage } from './screenerFilterModel'
 import { appliedScreeningColumns, canonicalScreenTab, closeScreenTab, compileDraft, DEFAULT_COLUMNS, DRAFT_KEY, emptyPredicate, emptyWorkspace, getBuiltInScreens, makeScreen, MAX_IMPORT_BYTES, mergeDefinitions, openScreenTab, readWorkspace, ruleIdentity, toDraft, validateGapDraft, validateHourlyDraft, validatePredicate, writeWorkspace,
   type Draft, type Predicate, type SavedScreen, type ScreeningCatalog, type ScreeningRequest, type ScreenWorkspace, type ScreenLayout } from './screeningModel'
 
@@ -20,13 +21,24 @@ export function useScreenLibrary({ catalog, draft, request, columns, setDraft, s
   const [pending, setPending] = useState<(() => void) | null>(null)
   const [defaultName, setDefaultName] = useState('All equities')
   const [templateId, setTemplateId] = useState<string | null>(null)
+  // Dec 6 (user): "New screen" opens its own unsaved tab; every other open tab stays as it was.
+  const [fresh, setFresh] = useState(false)
+  // Counts new screens started, so a second New screen (while one is open) starts its own name prompt.
+  const [freshId, setFreshId] = useState(0)
+  // The name typed for a new screen that was applied without saving: its tab shows it and Save uses it without asking.
+  const [freshName, setFreshName] = useState('')
   const navigate = useNavigate()
   const location = useLocation()
-  const active = workspace.screens.find(screen => screen.id === workspace.active_id)
+  // Dec 6 (user): while a new screen is open no saved screen is the opened one - otherwise its Save offered "Update" on
+  // the screen opened before it and could overwrite that screen with the new screen's filters.
+  const active = fresh ? undefined : workspace.screens.find(screen => screen.id === workspace.active_id)
   const builtIn = templateId ? getBuiltInScreens(catalog).find(screen => screen.id === templateId) : undefined
   const compiled = catalog ? compileDraft(draft, catalog) : null
-  const baseline = active?.predicate || builtIn?.predicate || emptyPredicate()
+  const baseline = fresh ? emptyPredicate() : active?.predicate || builtIn?.predicate || emptyPredicate()
   const dirty = ready && !!compiled && (Object.keys(compiled.errors).length > 0 || ruleIdentity(compiled.predicate) !== ruleIdentity(baseline) || ruleIdentity(request.predicate) !== ruleIdentity(baseline))
+  // Dec 6 (user): built-in screens (All equities included) take temporary changes and are never saved over, so leaving
+  // one never asks; only a saved screen or a new screen with changes asks before they are lost.
+  const guarded = dirty && (!!active || fresh)
 
   function commit(next: ScreenWorkspace): boolean {
     if (!writable) { setError('Browser storage is unavailable. Existing definitions were not overwritten.'); return false }
@@ -48,32 +60,38 @@ export function useScreenLibrary({ catalog, draft, request, columns, setDraft, s
     setTemplateId(selectedTemplate)
     setRecovered(false)
   }
-  function guard(action: () => void) { if (dirty) setPending(() => action); else action() }
+  function guard(action: () => void) { if (guarded) setPending(() => action); else action() }
   function loadTab(next: ScreenWorkspace) {
     const selected = next.active_tab?.startsWith('builtin:') ? getBuiltInScreens(catalog).find(screen => `builtin:${screen.id}` === next.active_tab) : undefined
     if (selected?.predicate && !selected.unavailable) load(undefined, selected.predicate, selected.name, { ...selected, columns: next.builtin_columns?.[selected.id] || selected.columns }, selected.id)
     else if (next.active_id) load(next.screens.find(screen => screen.id === next.active_id))
-    else load(undefined, emptyPredicate(), 'All equities', { columns: next.builtin_columns?.all || DEFAULT_COLUMNS, sort: { field: 'ticker', descending: false } })
+    // Dec 6: "All equities" opens with its built-in layout (the overview columns the catalog serves) unless one is stored.
+    else load(undefined, emptyPredicate(), 'All equities', { columns: next.builtin_columns?.all || getBuiltInScreens(catalog).find(screen => screen.id === 'all')?.columns || DEFAULT_COLUMNS, sort: { field: 'ticker', descending: false } })
   }
   function activateTab(key: string | null) {
     key = canonicalScreenTab(key)
-    if (key === current.current.active_tab) return
+    if (key === current.current.active_tab && !fresh) return
     const selected = key?.startsWith('builtin:') ? getBuiltInScreens(catalog).find(screen => `builtin:${screen.id}` === key) : undefined
     if (selected?.unavailable) { setError(selected.unavailable); return }
-    guard(() => { const next = openScreenTab(current.current, key); if (commit(next)) loadTab(next) })
+    guard(() => { const next = openScreenTab(current.current, key); if (commit(next)) { setFresh(false); loadTab(next) } })
   }
   function open(id: string | null) {
-    if (id === null && current.current.active_tab === null && dirty) guard(() => load())
-    else activateTab(id ? `saved:${id}` : null)
+    if (id === null && current.current.active_tab === null && !fresh) return
+    activateTab(id ? `saved:${id}` : null)
   }
   function startNewScreen(onStarted: () => void) {
     if (!catalog || !ready || !writable || busy) return
     guard(() => {
-      const next = openScreenTab(current.current, null)
-      if (!commit(next)) return
-      load()
+      setFresh(true)
+      setFreshId(value => value + 1)
+      setFreshName('')
+      load(undefined, emptyPredicate(), 'New screen', { columns: getBuiltInScreens(catalog).find(screen => screen.id === 'all')?.columns || DEFAULT_COLUMNS, sort: { field: 'ticker', descending: false } })
       onStarted()
     })
+  }
+  function leaveNew() {
+    if (!fresh) return
+    guard(() => { setFresh(false); setFreshName(''); loadTab(current.current) })
   }
   function template(_name: string, _predicate: Predicate, _layout?: ScreenLayout, selectedTemplate?: string) {
     if (selectedTemplate) activateTab(`builtin:${selectedTemplate}`)
@@ -88,6 +106,7 @@ export function useScreenLibrary({ catalog, draft, request, columns, setDraft, s
   }
   async function save(name: string, copy = false): Promise<boolean> {
     if (!catalog || !compiled || Object.keys(compiled.errors).length) { setError('Correct invalid filters before saving.'); return false }
+    if (nameTaken(name, current.current.screens, copy ? undefined : active?.id)) { setError(nameTakenMessage(name)); return false }
     setBusy(true)
     try {
       const nextColumns = appliedScreeningColumns(columns, compiled.predicate)
@@ -99,6 +118,8 @@ export function useScreenLibrary({ catalog, draft, request, columns, setDraft, s
       setRequest(previous => ({ ...previous, predicate: saved.predicate, offset: 0, new_only: saved.predicate.hourly ? false : previous.new_only }))
       setDraft(toDraft(saved.predicate, catalog))
       setTemplateId(null)
+      setFresh(false)
+      setFreshName('')
       setRecovered(false)
       return true
     } catch (failure) { setError(failure instanceof Error ? failure.message : 'Save failed'); return false }
@@ -137,9 +158,11 @@ export function useScreenLibrary({ catalog, draft, request, columns, setDraft, s
   }
   function rename(id: string, name: string) {
     if (!name.trim() || name.length > 80) { setError('Screen name must contain 1-80 characters'); return false }
+    if (nameTaken(name, current.current.screens, id)) { setError(nameTakenMessage(name)); return false }
     return commit({ ...current.current, screens: current.current.screens.map(screen => screen.id === id ? { ...screen, name: name.trim(), updated_at: new Date().toISOString() } : screen) })
   }
   async function duplicate(screen: SavedScreen, name: string) {
+    if (nameTaken(name, current.current.screens)) { setError(nameTakenMessage(name)); return false }
     try {
       const copy = await makeScreen(name, screen.predicate, screen.columns, screen.sort)
       if (current.current.screens.length >= 100) throw new Error('Browser library is limited to 100 screens')
@@ -148,7 +171,7 @@ export function useScreenLibrary({ catalog, draft, request, columns, setDraft, s
   }
   function remove(id: string) {
     const action = () => {
-      const wasActive = current.current.active_id === id
+      const wasActive = !fresh && current.current.active_id === id
       const closed = closeScreenTab(current.current, `saved:${id}`)
       const next = { ...closed, screens: closed.screens.filter(screen => screen.id !== id) }
       if (commit(next) && wasActive) loadTab(next)
@@ -210,15 +233,15 @@ export function useScreenLibrary({ catalog, draft, request, columns, setDraft, s
   }, [catalog])
 
   useEffect(() => {
-    if (!ready || !writable) return
+    if (!ready || !writable || fresh) return
     try {
       if (dirty || templateId) localStorage.setItem(DRAFT_KEY, JSON.stringify({ schema_version: 1, active_id: workspace.active_id, template_id: templateId, draft, applied: request.predicate }))
       else localStorage.removeItem(DRAFT_KEY)
     } catch { setError('Unsaved draft recovery could not be written to browser storage.') }
-  }, [ready, writable, dirty, draft, request.predicate, workspace.active_id, templateId])
+  }, [ready, writable, fresh, dirty, draft, request.predicate, workspace.active_id, templateId])
 
   useEffect(() => {
-    if (!ready || !writable) return
+    if (!ready || !writable || fresh) return
     if (active) {
       if (JSON.stringify([active.columns, active.sort]) === JSON.stringify([columns, { field: request.sort, descending: request.descending }])) return
       commit({ ...current.current, screens: current.current.screens.map(screen => screen.id === active.id ? { ...screen, columns: [...columns], sort: { field: request.sort, descending: request.descending }, updated_at: new Date().toISOString() } : screen) })
@@ -227,10 +250,10 @@ export function useScreenLibrary({ catalog, draft, request, columns, setDraft, s
       if (JSON.stringify(current.current.builtin_columns?.[id]) === JSON.stringify(columns)) return
       commit({ ...current.current, builtin_columns: { ...current.current.builtin_columns, [id]: [...columns] }, builtin_columns_version: 2 })
     }
-  }, [ready, writable, active?.id, templateId, columns, request.sort, request.descending])
+  }, [ready, writable, fresh, active?.id, templateId, columns, request.sort, request.descending])
 
   useEffect(() => {
-    if (!dirty) return
+    if (!guarded) return
     const beforeUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
     const click = (event: MouseEvent) => {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
@@ -244,10 +267,10 @@ export function useScreenLibrary({ catalog, draft, request, columns, setDraft, s
     window.addEventListener('beforeunload', beforeUnload)
     document.addEventListener('click', click, true)
     return () => { window.removeEventListener('beforeunload', beforeUnload); document.removeEventListener('click', click, true) }
-  }, [dirty, location, navigate])
+  }, [guarded, location, navigate])
 
   useEffect(() => {
-    if (!dirty) return
+    if (!guarded) return
     const originalIndex = history.state?.idx
     let restoring = false
     let proceeding = false
@@ -263,9 +286,9 @@ export function useScreenLibrary({ catalog, draft, request, columns, setDraft, s
     }
     window.addEventListener('popstate', pop, true)
     return () => window.removeEventListener('popstate', pop, true)
-  }, [dirty, location])
+  }, [guarded, location])
 
-  return { workspace, active, builtIn, ready, writable, error, setError, busy, dirty, recovered, pending, defaultName, open, startNewScreen, template, activateTab, closeTab,
+  return { workspace, active, builtIn, fresh, freshId, freshName, setFreshName, baseline, ready, writable, error, setError, busy, dirty, guarded, recovered, pending, defaultName, open, startNewScreen, leaveNew, template, activateTab, closeTab,
     save, finishPending, discardDraft, pin, movePin, rename, duplicate, remove, importScreens }
 }
 

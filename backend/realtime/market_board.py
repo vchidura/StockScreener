@@ -65,6 +65,12 @@ VOLATILITY_WINDOW = 20
 BREADTH_AVERAGE = 50
 BREADTH_HISTORY = 120
 NEAR_EXTREME = 0.02
+# Dec 2 2026 (user): the market regime every other read sits inside - each broad index against its own 200-session
+# average, whether the session is calm or volatile for it, and how many tracked stocks hold above their own average.
+REGIME_AVERAGE = 200
+REGIME_SHORT_AVERAGES = (20, 50)  # Dec 5 (user): drawn with the 200-day on Market Conditions
+USUAL_MOVE_SESSIONS = 252
+USUAL_MOVE_MINIMUM = 120
 SECTOR_PREFIX = "SECTOR:"
 
 
@@ -155,6 +161,101 @@ def _volatility(closes, calendar, end):
     return math.sqrt(sum((value - mean) ** 2 for value in values) / (len(values) - 1) * 252)
 
 
+def _averages(closes, calendar, length):
+    """The average close of the `length` sessions ending at each session of the calendar; None where one is missing."""
+    values = [closes.get(session) for session in calendar]
+    result, total, missing = [None] * len(values), 0.0, 0
+    for index, value in enumerate(values):
+        if value is None:
+            missing += 1
+        else:
+            total += value
+        if index >= length:
+            old = values[index - length]
+            if old is None:
+                missing -= 1
+            else:
+                total -= old
+        if index >= length - 1 and missing == 0:
+            result[index] = total / length
+    return result
+
+
+def _trend(closes, calendar, end, averages):
+    """Which side of its long average the close is on, how far, and for how many sessions in a row. `complete` is
+    False when the run reaches the first session the average is known for, so it is "at least" that long."""
+    close, average = closes.get(calendar[end]), averages[end]
+    if close is None or average is None:
+        return None
+    above, index = close >= average, end
+    while index >= 0 and averages[index] is not None and (value := closes.get(calendar[index])) is not None \
+            and (value >= averages[index]) == above:
+        index -= 1
+    complete = index >= 0 and averages[index] is not None and closes.get(calendar[index]) is not None
+    return {
+        "above": above, "average": _rounded(average, 4), "distance": _rounded(close / average - 1),
+        "sessions": end - index, "since": calendar[index + 1], "complete": complete,
+    }
+
+
+def _usual_move(closes, calendar, index):
+    """The median size of the daily moves of the sessions before this one (up to a year of them); None until there
+    are enough. The session itself is not in it, so it can be compared with it."""
+    sizes = [
+        abs(value) for position in range(max(1, index - USUAL_MOVE_SESSIONS), index)
+        if (value := _change(closes, calendar, position, 1)) is not None
+    ]
+    return (median(sizes), len(sizes)) if len(sizes) >= USUAL_MOVE_MINIMUM else (None, len(sizes))
+
+
+def _day_states(closes, calendar, end):
+    """index -> True (a volatile session for this series: its move was larger than its usual move) or False (calm)."""
+    states = {}
+    for index in range(1, end + 1):
+        move, (usual, _count) = _change(closes, calendar, index, 1), _usual_move(closes, calendar, index)
+        if move is not None and usual is not None:
+            states[index] = abs(move) > usual
+    return states
+
+
+def _regime(closes, calendar, end):
+    """The regime block: one row per tracked broad index, read against the first benchmark's calm and volatile days."""
+    reference = next((name for name in BENCHMARKS if name in closes), None)
+    if reference is None or end < 1:
+        return None
+    states = _day_states(closes[reference], calendar, end)
+    markets = []
+    for ticker, label in BROAD_MARKET.items():
+        series = closes.get(ticker)
+        if not series:
+            continue
+        averages = _averages(series, calendar, REGIME_AVERAGE)
+        move = _change(series, calendar, end, 1)
+        usual, counted = _usual_move(series, calendar, end)
+        sizes = {True: [], False: []}
+        for index, volatile in states.items():
+            if index != end and (value := _change(series, calendar, index, 1)) is not None:
+                sizes[volatile].append(abs(value))
+        markets.append({
+            "ticker": ticker, "label": label,
+            "trend": _trend(series, calendar, end, averages),
+            "day": None if move is None else {
+                "move": _rounded(move), "usual_move": _rounded(usual), "sessions": counted,
+                "state": None if usual is None else "VOLATILE" if abs(move) > usual else "CALM",
+            },
+            "typical_move": {
+                "calm": _rounded(sum(sizes[False]) / len(sizes[False])) if sizes[False] else None,
+                "volatile": _rounded(sum(sizes[True]) / len(sizes[True])) if sizes[True] else None,
+                "calm_sessions": len(sizes[False]), "volatile_sessions": len(sizes[True]),
+            },
+            "average_series": [_rounded(value, 3) for value in averages[-SERIES_SESSIONS:]],
+            # Dec 5 (user): the 20- and 50-day averages beside the 200-day, as on Stocks Research.
+            **{f"average{days}_series": [_rounded(value, 3) for value in _averages(series, calendar, days)[-SERIES_SESSIONS:]]
+               for days in REGIME_SHORT_AVERAGES},
+        })
+    return {"reference": reference, "markets": markets} if markets else None
+
+
 def rotation_state(strength, change) -> str:
     if strength > 0:
         return "LEADING_STRENGTHENING" if change > 0 else "LEADING_WEAKENING"
@@ -242,9 +343,15 @@ def _breadth(rows, stock_closes, calendar, end):
             highs += 1
         if close and low and close <= low * (1 + NEAR_EXTREME):
             lows += 1
+    long_averages = [_averages(closes, calendar, REGIME_AVERAGE) for closes in stock_closes]
     history, line = [], 0
     for index in range(max(BREADTH_AVERAGE, end - BREADTH_HISTORY + 1), end + 1):
         over = counted = advancing = declining = 0
+        long_over = long_counted = 0
+        for closes, averages in zip(stock_closes, long_averages):
+            if averages[index] is not None and (latest := closes.get(calendar[index])) is not None:
+                long_counted += 1
+                long_over += latest >= averages[index]
         for closes in stock_closes:
             window = [closes.get(session) for session in calendar[index - BREADTH_AVERAGE + 1:index + 1]]
             if None not in window:
@@ -258,6 +365,7 @@ def _breadth(rows, stock_closes, calendar, end):
         history.append({
             "session": calendar[index],
             "above_average50": _rounded(over / counted, 4) if counted else None,
+            "above_average200": _rounded(long_over / long_counted, 4) if long_counted else None,
             "advancing": advancing,
             "declining": declining,
             "advance_decline_line": line,
@@ -462,6 +570,7 @@ def build_market_board(summary, daily, monthly, unavailable=None, fallback=None)
         "daily_sessions": len(calendar),
         "instruments": instruments,
         "breadth": _breadth(stock_rows, stock_closes, calendar, end) if calendar else None,
+        "regime": _regime(closes, calendar, end) if calendar else None,
         "seasonality": seasonal,
         "weekdays": {
             ticker: _weekdays(closes[ticker], calendar, end)
@@ -475,6 +584,9 @@ def build_market_board(summary, daily, monthly, unavailable=None, fallback=None)
             "statistics_window": STATISTICS_WINDOW,
             "volatility_window": VOLATILITY_WINDOW,
             "breadth_average": BREADTH_AVERAGE,
+            "regime_average": REGIME_AVERAGE,
+            "usual_move_sessions": USUAL_MOVE_SESSIONS,
+            "usual_move_minimum": USUAL_MOVE_MINIMUM,
         },
         "unavailable": unavailable,
         # Members with no sector: other ETFs, and stocks whose SIC code maps to none. They are in no sector row,

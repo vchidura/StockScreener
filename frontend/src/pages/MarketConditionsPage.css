@@ -19,6 +19,10 @@
 .mb-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
 .mb-grid--season { grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); }
 .mb-grid--lower { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr); }
+/* Dec 5 (user): two sections stacked in one grid column, so a short panel beside a tall one leaves no gap. */
+/* Dec 5 (user): Sector Performance and Sector Intelligence carry five tiles; the row fills its width. */
+@media (min-width: 1101px) { .ov-summary.mb-summary--five { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+.mb-stack { display: grid; gap: 12px; align-content: start; min-width: 0; }
 .mb-section .flow-section__header p { white-space: normal; }
 .mb-focus { flex: 1 1 420px; }
 .mb-focus__stock { border-left: 2px solid var(--mb-focus) !important; }
@@ -33,6 +37,9 @@
 .mb-chart { padding: 8px 6px 4px; }
 .mb-panel-title { fill: var(--tm-muted); font-size: 10px; font-weight: 800; }
 .mb-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+/* Dec 2: a reference line (an average) beside the series it belongs to: ink, thinner and dashed, so it is told apart by
+   more than colour. Ink against the three series colours passed the colour-vision check on both chart surfaces. */
+.mb-line--reference { stroke-width: 1.5; stroke-dasharray: 5 4; }
 .mb-end, .mb-hover-dot { stroke: var(--tm-surface); stroke-width: 2; }
 .mb-end-label { fill: var(--tm-ink); font-size: 10px; font-weight: 800; }
 .mb-end-label tspan { fill: var(--tm-muted); font-weight: 700; }
@@ -49,6 +56,8 @@
 .mb-stats > div:last-child { border-right: 0; }
 .mb-stats span { color: var(--tm-faint); font-size: 9px; font-weight: 800; text-transform: uppercase; }
 .mb-stats b { font-size: 12px; }
+.mb-stats.mb-stats--pair { grid-template-columns: repeat(2, minmax(0, 1fr)); border-top: 0; border-bottom: 1px solid var(--tm-line); }
+.mb-stats--pair small { color: var(--tm-muted); font-size: 9px; }
 
 .mb-quadrant { fill: var(--tm-faint); font-size: 10px; font-weight: 800; }
 .mb-quadrant-fill--lead { fill: color-mix(in srgb, var(--tm-pos) 7%, transparent); }
@@ -69,6 +78,24 @@
 .mb-table th:first-child { text-align: left; }
 .mb-table td small { max-width: none; font-size: 9px; }
 .mb-table--stocks { min-width: 760px; }
+/* Dec 5: Sector Performance's participation by sector. */
+.mb-table--participation { min-width: 640px; }
+.mb-table--participation td small { display: block; color: var(--tm-muted); }
+/* Dec 5 (user): the regime as one compact card per broad index; the selected card is charted below. */
+.mb-regime-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; padding: 10px 12px 4px; }
+.mb-regime-card { display: grid; gap: 5px; padding: 9px 11px; border: 1px solid var(--tm-line-strong); border-radius: 6px; background: var(--tm-surface-raised); color: var(--tm-ink); font: inherit; text-align: left; cursor: pointer; }
+.mb-regime-card:hover, .mb-regime-card:focus-visible { border-color: var(--tm-accent); }
+.mb-regime-card.is-selected { border-color: var(--tm-accent); box-shadow: inset 3px 0 0 var(--tm-accent); }
+.mb-regime-card__name { color: var(--tm-muted); font-size: 10px; }
+.mb-regime-card__name strong { margin-right: 6px; color: var(--tm-ink); font-size: 13px; }
+.mb-regime-card__trend { font-size: 14px; font-weight: 800; }
+.mb-regime-card__trend small { margin-left: 6px; color: var(--tm-muted); font-size: 10px; font-weight: 600; }
+.mb-regime-card__facts { display: flex; flex-wrap: wrap; gap: 4px; }
+.mb-regime-card__facts i { padding: 1px 6px; border: 1px solid var(--tm-line); border-radius: 9px; color: var(--tm-muted); font-size: 10px; font-style: normal; font-weight: 700; }
+.mb-regime-card__facts i.mb-up { color: var(--tm-pos); }
+.mb-regime-card__facts i.mb-down { color: var(--tm-neg); }
+.mb-regime-card__facts i.mb-warn { border-color: color-mix(in srgb, var(--tm-warn) 50%, transparent); color: var(--tm-warn); }
+/* The trend and session columns are words, so they read from the left like the index name. */
 .mb-stock-wrap { max-height: 470px; overflow: auto; }
 .mb-stock-wrap thead th { position: sticky; top: 0; z-index: 1; }
 .mb-stock { display: inline-flex; align-items: baseline; gap: 7px; }
@@ -129,3 +156,26 @@
 .mc-index-band dd { margin: 2px 0 0; font-size: 13px; font-weight: 800; }
 .mc-index-band dd small { display: block; color: var(--tm-muted); font-size: 9px; font-weight: 600; }
 @media (max-width: 760px) { .mc-index-band { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Dec 5 (user): expected moves - SPY / QQQ candles with the options-implied session, week and month ranges. */
+.mb-em-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.mb-em-legend { display: flex; flex-wrap: wrap; gap: 14px; padding: 8px 12px 0; font-size: 12px; color: var(--tm-muted); }
+.mb-em-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.mb-em-candle { display: inline-block; width: 7px; height: 12px; border-radius: 1px; }
+.mb-em-candle--up, .mb-em-bar--up rect { background: var(--tm-pos); fill: var(--tm-pos); }
+.mb-em-candle--down, .mb-em-bar--down rect { background: var(--tm-neg); fill: var(--tm-neg); }
+.mb-em-bar--up line { stroke: var(--tm-pos); stroke-width: 1; }
+.mb-em-bar--down line { stroke: var(--tm-neg); stroke-width: 1; }
+.mb-em-band line { fill: none; stroke-linecap: round; }
+.mb-em-label { font-size: 10.5px; fill: var(--tm-ink); font-variant-numeric: tabular-nums; }
+.mb-em-next { fill: color-mix(in srgb, var(--tm-ink) 4%, transparent); }
+.mb-em-tooltip { width: 250px; }
+.mb-em-note { margin: 8px 12px 12px; font-size: 12px; color: var(--tm-muted); }
+.mb-sector-link { margin-left: auto; align-self: center; white-space: nowrap; }
+
+/* Dec 6 (user): the focus instrument's price beside the picker (Sector Performance, Sector Intelligence), as Stocks Research. */
+.mb-quote { flex: 0 0 auto; }
+.mb-quote > span.mb-quote__name { max-width: 240px; overflow: hidden; color: var(--tm-ink); font-size: 11px; font-weight: 700; text-overflow: ellipsis; text-transform: none; white-space: nowrap; }
+.mb-quote > div { display: flex; align-items: baseline; gap: 9px; height: 30px; white-space: nowrap; }
+.mb-quote strong { font-size: 20px; font-weight: 800; line-height: 30px; font-variant-numeric: tabular-nums; }
+.mb-quote b { font-size: 12px; font-weight: 800; font-variant-numeric: tabular-nums; }

@@ -162,9 +162,13 @@ class _Clock:
 
 
 def _gate(monkeypatch, outcomes):
+    # r207 iso2 E3: these tests pin the r206 gate (block after the wait); REALTIME_V2_TICKER_SET_ASIDE=OFF keeps it
+    # (explicit ON sets the holed members aside instead: test_equity_ticker_set_aside_dec4.py).
+    monkeypatch.setenv("REALTIME_V2_TICKER_SET_ASIDE", "OFF")
     calls = []
 
-    def identity(_database, _context):
+    def identity(_database, _context, *, session_close_work=False):
+        assert session_close_work is False
         calls.append(1)
         outcome = outcomes[min(len(calls), len(outcomes)) - 1]
         if isinstance(outcome, Exception):

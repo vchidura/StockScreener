@@ -82,7 +82,7 @@ test('Pattern Watch follows the running session and opens today\'s chart from it
   assert.match(page, /if \(!realtimeOnly \|\| readingLive\) return scanTickerChartPatterns\(selectedTicker, refresh\)/)
   // a saved date still reads its close, exactly as before
   assert.match(page, /scanChartPatterns\(interval, refresh, undefined, true, sessionDate\)/)
-  assert.match(page, /refetchInterval: readingLive \? 60_000 : false/)
+  assert.doesNotMatch(page, /refetchInterval/)   // Dec 5 (user): manual refresh only
   assert.match(page, /if \(realtimeOnly && readingLive\) \{\r?\n\s+\/\/ Today's chart[^\r\n]*\r?\n\s+query\.delete\('session_date'\)/)
   assert.match(page, /\{ key: 'watch', label: 'Status' \}/)
   assert.match(page, /\{ key: 'close', label: 'Price' \}/)
@@ -92,4 +92,17 @@ test('Pattern Watch follows the running session and opens today\'s chart from it
   assert.match(api, /held_results\?: PatternWatchRow\[\]/)
   assert.match(api, /forming_bar_view\?:/)
   assert.match(api, /last_close: number \| null\r?\n\s+pattern: FormingChartPattern/)
+})
+
+test('Dec 5: rows of the retired pattern types never reach the table, held rows included', async () => {
+  const { patternRows, isShownPattern } = await helpers()
+  const retired = type => ({ ...daily, pattern: { ...pattern, type } })
+  const data = {
+    results: [daily, retired('HEAD_AND_SHOULDERS'), retired('TRIPLE_BOTTOM')],
+    held_results: [retired('INVERSE_HEAD_AND_SHOULDERS'), retired('TRIPLE_TOP'), { ...daily, ticker: 'MSFT' }],
+  }
+  assert.deepEqual(patternRows(data, false).map(row => `${row.ticker}:${row.pattern.type}`),
+    ['AAPL:ASCENDING_TRIANGLE', 'MSFT:ASCENDING_TRIANGLE'])
+  assert.equal(isShownPattern({ type: 'FALLING_WEDGE' }), true)
+  assert.equal(isShownPattern({ type: 'TRIPLE_TOP' }), false)
 })

@@ -214,7 +214,6 @@ export default function StockEodReviewPanel({ params, update, offset, onSessionC
     queryKey: ['stock-alert-eod-review', request],
     queryFn: () => getStockEodReview(request),
     retry: false,
-    refetchInterval: 30_000,
   })
   const data = review.data
   const [selected, setSelected] = useState<StockEodReviewRow | null>(null)

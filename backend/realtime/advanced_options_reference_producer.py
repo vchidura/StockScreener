@@ -60,6 +60,19 @@ from .advanced_options_reference_set_aside import (  # r205 iso
     ReferenceSetAsidePass,
     error_detail,
 )
+from .advanced_options_reference_set_aside import (  # r207 iso2
+    HV_COVERAGE_MISSING,
+    HV_EVIDENCE_KIND,
+    HV_INPUT_INVALID,
+    HV_INPUT_SET_ASIDE,
+    HV_MEMBER,
+    OI_EVIDENCE_KIND,
+    OI_INPUT_SET_ASIDE,
+    OI_MEMBER_PREFIX,
+    OI_SCOPE_MISMATCH,
+    shared_pass,
+    shared_reference_pass,
+)
 
 
 REFERENCE_PRODUCER_VERSION = "advanced-options-reference-producer-v1"
@@ -574,6 +587,16 @@ def _accepted_unavailable_metric(
         and VALUATION_INPUT_SET_ASIDE in row.reason_codes
     ):
         return True
+    if (
+        # r207 iso2: a name's HV / metrics, or one contract's dated OI, set aside for this pass (only on a non-systemic
+        # pass; the code is only ever added by the shared pass) blocks nothing either.
+        row.availability is ReferenceAvailability.UNAVAILABLE
+        and (
+            (row.member_kind == HV_EVIDENCE_KIND and HV_INPUT_SET_ASIDE in row.reason_codes)
+            or (row.member_kind == OI_EVIDENCE_KIND and OI_INPUT_SET_ASIDE in row.reason_codes)
+        )
+    ):
+        return True
     metric = row.member_key.rsplit(":", 1)[-1]
     reason = accepted.get(metric)
     return (
@@ -887,6 +910,10 @@ def _load_open_interest(
     }
     references = []
     missing = False
+    # r207 iso2 (REALTIME_V3_REFERENCE_SET_ASIDE; OFF or no shared pass: as before): one contract's missing, ambiguous
+    # or mismatched dated OI is set aside for the pass (its row stays with OI_INPUT_SET_ASIDE; the state has no OI for
+    # that contract) instead of blocking (or ending) the window for every name; the shared pass's valve decides.
+    shared = shared_pass()
     for contract in contracts:
         contract_id = int(contract["contract_id"])
         candidates = by_contract.get(contract_id, [])
@@ -895,8 +922,7 @@ def _load_open_interest(
             plan.control_plane.session_date,
         )
         if len(terminal) != 1:
-            missing = True
-            evidence.append(_evidence(
+            unavailable = _evidence(
                 "DATED_OPEN_INTEREST",
                 str(contract_id),
                 ReferenceAvailability.UNAVAILABLE,
@@ -908,43 +934,66 @@ def _load_open_interest(
                     if not terminal
                     else "DATED_OI_AMBIGUOUS_OR_SUPERSEDED"
                 ,),
-            ))
+            )
+            entry = data_contracts.get(str(contract["contract_ticker"]))
+            if shared is not None and entry is not None and shared.oi_failed(
+                entry.underlyer, contract_id, None, cause=unavailable.reason_codes[0],
+            ):
+                shared.pending.append((unavailable, _with_set_aside_code(unavailable, OI_INPUT_SET_ASIDE)))
+                continue
+            missing = True
+            evidence.append(unavailable)
             continue
         row = terminal[0]
-        if (
-            row["settlement_session"] != plan.prior_oi_session
-            or str(row["source"]) != _OI_SOURCE
-            or str(row["date_basis"]) != _OI_DATE_BASIS
-            or not row["observed_at"] <= row["received_at"] <= plan.known_at
-            or (
-                row["supersedes_baseline_id"] is not None
-                and str(row["supersedes_baseline_id"])
-                not in {str(value["baseline_id"]) for value in candidates}
+        try:
+            if (
+                row["settlement_session"] != plan.prior_oi_session
+                or str(row["source"]) != _OI_SOURCE
+                or str(row["date_basis"]) != _OI_DATE_BASIS
+                or not row["observed_at"] <= row["received_at"] <= plan.known_at
+                or (
+                    row["supersedes_baseline_id"] is not None
+                    and str(row["supersedes_baseline_id"])
+                    not in {str(value["baseline_id"]) for value in candidates}
+                )
+            ):
+                raise ValueError("dated OI scope, supersession, or clocks changed")
+            data_contract = data_contracts[str(contract["contract_ticker"])]
+            reference = AdvancedOptionsOpenInterestReference(
+                contract_id=contract_id,
+                contract_ticker=str(contract["contract_ticker"]),
+                underlyer=data_contract.underlyer,
+                availability=ReferenceAvailability.AVAILABLE,
+                known_at=plan.known_at,
+                baseline_id=UUID(str(row["baseline_id"])),
+                settlement_session=row["settlement_session"],
+                observed_session=row["observed_session"],
+                open_interest=int(row["open_interest"]),
+                source=str(row["source"]),
+                date_basis=str(row["date_basis"]),
+                observed_at=row["observed_at"],
+                received_at=row["received_at"],
+                payload_sha256=str(row["payload_sha256"]),
+                supersedes_baseline_id=(
+                    None
+                    if row["supersedes_baseline_id"] is None
+                    else UUID(str(row["supersedes_baseline_id"]))
+                ),
             )
-        ):
-            raise ValueError("dated OI scope, supersession, or clocks changed")
-        data_contract = data_contracts[str(contract["contract_ticker"])]
-        reference = AdvancedOptionsOpenInterestReference(
-            contract_id=contract_id,
-            contract_ticker=str(contract["contract_ticker"]),
-            underlyer=data_contract.underlyer,
-            availability=ReferenceAvailability.AVAILABLE,
-            known_at=plan.known_at,
-            baseline_id=UUID(str(row["baseline_id"])),
-            settlement_session=row["settlement_session"],
-            observed_session=row["observed_session"],
-            open_interest=int(row["open_interest"]),
-            source=str(row["source"]),
-            date_basis=str(row["date_basis"]),
-            observed_at=row["observed_at"],
-            received_at=row["received_at"],
-            payload_sha256=str(row["payload_sha256"]),
-            supersedes_baseline_id=(
-                None
-                if row["supersedes_baseline_id"] is None
-                else UUID(str(row["supersedes_baseline_id"]))
-            ),
-        )
+        except ITEM_ERRORS as error:
+            entry = data_contracts.get(str(contract["contract_ticker"]))
+            if shared is None or entry is None or not shared.oi_failed(
+                entry.underlyer, contract_id, error, cause=OI_SCOPE_MISMATCH,
+            ):
+                raise
+            shared.pending.append(_set_aside_rows(
+                plan, OI_EVIDENCE_KIND, str(contract_id), OI_SCOPE_MISMATCH, OI_INPUT_SET_ASIDE,
+                {"contract_id": contract_id, "candidates": tuple(tuple(value.values()) for value in candidates)},
+                error,
+            ))
+            continue
+        if shared is not None:
+            shared.valued.append((data_contract.underlyer, f"{OI_MEMBER_PREFIX}{contract_id}"))
         references.append(reference)
         evidence.append(_evidence(
             "DATED_OPEN_INTEREST",
@@ -955,7 +1004,42 @@ def _load_open_interest(
             known_at=plan.known_at,
             valid_until=plan.valid_until,
         ))
+    if shared is not None and shared.oi_items and not references:
+        shared.nothing_left = True  # no OI at all would be left: systemic (the state needs one)
     return tuple(references), missing
+
+
+def _with_set_aside_code(row: AdvancedOptionsReferenceProducerEvidence, code: str):
+    """r207 iso2: the same evidence row with the accepted set-aside code added (the row a set-aside keeps)."""
+    return AdvancedOptionsReferenceProducerEvidence(
+        member_kind=row.member_kind,
+        member_key=row.member_key,
+        availability=row.availability,
+        evidence_sha256=row.evidence_sha256,
+        observed_at=row.observed_at,
+        known_at=row.known_at,
+        valid_until=row.valid_until,
+        reason_codes=(*row.reason_codes, code),
+    )
+
+
+def _set_aside_rows(plan, kind: str, key: str, blocking_code: str, accepted_code: str, payload, error):
+    """r207 iso2: the (blocking, accepted) rows of an input whose step raised: the blocking one (used only when the pass
+    is systemic and nothing raised, which cannot happen for a raised item) and the one a set-aside keeps. The payload
+    (hashed) names the error type and text."""
+    document = {**dict(payload), "cause": blocking_code, **error_detail(error)}
+    return tuple(
+        _evidence(
+            kind,
+            key,
+            ReferenceAvailability.UNAVAILABLE,
+            {**document, "reason_codes": codes},
+            known_at=plan.known_at,
+            valid_until=plan.valid_until,
+            reason_codes=codes,
+        )
+        for codes in ((blocking_code,), (blocking_code, accepted_code))
+    )
 
 
 def _load_treasury_curve(
@@ -1164,255 +1248,292 @@ def _load_bars_and_metrics(
         plan.control_plane.session_date,
         31,
     )
+    # r207 iso2 (REALTIME_V3_REFERENCE_SET_ASIDE; OFF or no shared pass: as before): a name whose final adjusted daily
+    # bars do not cover the 31 sessions, or whose HV / metric step raises, has its HV20 / HV30 and equity metrics set
+    # aside together for the pass (its row stays with HV_INPUT_SET_ASIDE) instead of blocking (or ending) the window or
+    # the session activation for every name; the shared pass's valve decides.
+    shared = shared_pass()
     for ticker in plan.control_plane.universe.option_underlyings:
         security_id = spots[ticker][1]
-        history = load_equity_history_cursor(
-            cursor,
-            cohort_id=(
-                plan.history_source_cohort_id
-                or plan.enrollment.equity_plan.cohort_id
-            ),
-            security_id=security_id,
-            ticker=ticker,
-            interval="1d",
-            adjusted=True,
-            sessions=required_sessions,
-            checked_at=plan.known_at,
-        )
-        rows = history.rows
-        if (
-            len(rows) != 31
-            or len({row["session_date"] for row in rows}) != 31
-            or tuple(row["session_date"] for row in rows)
-            != required_sessions
-            or any(row["stale_adjustment_lineage"] for row in rows)
-            or any(
-                (row["bar_start"], row["bar_end"])
-                != equity_history_coordinates(
-                    OptionExchangeCalendar(), "1d", row["session_date"],
-                )[0]
-                for row in rows
+        try:
+            unavailable, ticker_volatility, ticker_metrics, ticker_evidence = _bars_and_metrics_for_ticker(
+                cursor, plan, ticker, security_id, required_sessions,
             )
-        ):
-            missing = True
-            evidence.append(_evidence(
-                "HISTORICAL_VOLATILITY",
-                f"{ticker}:HV20/HV30",
-                ReferenceAvailability.UNAVAILABLE,
-                tuple(tuple(row.values()) for row in rows),
-                known_at=plan.known_at,
-                valid_until=plan.valid_until,
-                reason_codes=("FINAL_ADJUSTED_DAILY_BAR_COVERAGE_MISSING",),
+        except ITEM_ERRORS as error:
+            if shared is None or not shared.hv_failed(ticker, error, cause=HV_INPUT_INVALID):
+                raise
+            shared.pending.append(_set_aside_rows(
+                plan, HV_EVIDENCE_KIND, f"{ticker}:HV20/HV30", HV_INPUT_INVALID, HV_INPUT_SET_ASIDE,
+                {"ticker": ticker}, error,
             ))
             continue
-        bars = tuple(
-            AdvancedOptionsAdjustedDailyBarIdentity(
-                bar_revision_id=UUID(str(row["bar_revision_id"])),
-                security_id=security_id,
-                ticker=ticker,
-                session_date=row["session_date"],
-                adjusted_close=Decimal(row["close_price"]),
-                market_close_at=row["bar_end"],
-                known_at=row["observed_at"],
-                adjustment_lineage_sha256=canonical_sha256({
-                    "source_kind": row["source_kind"],
-                    "adjustment_basis": row["adjustment_basis"],
-                    "source_revision_ids": tuple(row["source_revision_ids"]),
-                    "supersedes_revision_id": row["supersedes_revision_id"],
-                }),
-                finality_sha256=canonical_sha256({
-                    "bar_revision_id": row["bar_revision_id"],
-                    "is_final": row["is_final"],
-                    "bar_end": row["bar_end"],
-                    "observed_at": row["observed_at"],
-                    "current_updated_at": row["updated_at"],
-                    "history_binding_sha256": history.binding_sha256,
-                }),
-                payload_sha256=str(row["payload_sha256"]),
-            )
+        if unavailable is not None:
+            if shared is not None and shared.hv_failed(ticker, None, cause=HV_COVERAGE_MISSING):
+                shared.pending.append((unavailable, _with_set_aside_code(unavailable, HV_INPUT_SET_ASIDE)))
+                continue
+            missing = True
+            evidence.append(unavailable)
+            continue
+        volatility.extend(ticker_volatility)
+        metrics.extend(ticker_metrics)
+        evidence.extend(ticker_evidence)
+        if shared is not None:
+            shared.valued.append((ticker, HV_MEMBER))
+    return tuple(volatility), tuple(metrics), missing
+
+
+def _bars_and_metrics_for_ticker(cursor, plan, ticker: str, security_id, required_sessions):
+    """One name's HV20 / HV30 and equity metrics with their evidence rows, in r206's order (r207 iso2 moved the loop
+    body here unchanged): (the unavailable row, (), (), ()) when its bars do not cover the sessions, else (None,
+    volatility, metrics, evidence). Raises what r206 raised."""
+    volatility = []
+    metrics = []
+    evidence = []
+    history = load_equity_history_cursor(
+        cursor,
+        cohort_id=(
+            plan.history_source_cohort_id
+            or plan.enrollment.equity_plan.cohort_id
+        ),
+        security_id=security_id,
+        ticker=ticker,
+        interval="1d",
+        adjusted=True,
+        sessions=required_sessions,
+        checked_at=plan.known_at,
+    )
+    rows = history.rows
+    if (
+        len(rows) != 31
+        or len({row["session_date"] for row in rows}) != 31
+        or tuple(row["session_date"] for row in rows)
+        != required_sessions
+        or any(row["stale_adjustment_lineage"] for row in rows)
+        or any(
+            (row["bar_start"], row["bar_end"])
+            != equity_history_coordinates(
+                OptionExchangeCalendar(), "1d", row["session_date"],
+            )[0]
             for row in rows
         )
-        for window, members in ((20, bars[-21:]), (30, bars)):
-            fact = build_historical_volatility_fact(
-                security_id=security_id,
-                ticker=ticker,
-                window_sessions=window,
-                market_cutoff=members[-1].market_close_at,
-                known_at=plan.known_at,
-                bars=members,
-            )
-            volatility.append(fact)
-            evidence.append(_evidence(
-                "HISTORICAL_VOLATILITY",
-                f"{ticker}:HV{window}",
-                ReferenceAvailability.AVAILABLE,
-                fact,
-                observed_at=max(row.known_at for row in members),
-                known_at=plan.known_at,
-                valid_until=plan.valid_until,
-            ))
-        adv_rows = rows[-30:]
-        adv_sessions = tuple(row["session_date"] for row in adv_rows)
-        adv_member_sha256 = canonical_sha256(tuple(
-            (
-                row["bar_revision_id"],
-                str(row["volume"]),
-                row["payload_sha256"],
-            )
-            for row in adv_rows
-        ))
-        adv_metric = AdvancedOptionsEquityMetric(
+    ):
+        return _evidence(
+            "HISTORICAL_VOLATILITY",
+            f"{ticker}:HV20/HV30",
+            ReferenceAvailability.UNAVAILABLE,
+            tuple(tuple(row.values()) for row in rows),
+            known_at=plan.known_at,
+            valid_until=plan.valid_until,
+            reason_codes=("FINAL_ADJUSTED_DAILY_BAR_COVERAGE_MISSING",),
+        ), (), (), ()
+    bars = tuple(
+        AdvancedOptionsAdjustedDailyBarIdentity(
+            bar_revision_id=UUID(str(row["bar_revision_id"])),
             security_id=security_id,
             ticker=ticker,
-            metric_kind=EquityMetricKind.AVERAGE_DAILY_VOLUME_30,
-            as_of_session=adv_sessions[-1],
-            availability=ReferenceAvailability.AVAILABLE,
-            known_at=plan.known_at,
-            value=sum(
-                (Decimal(row["volume"]) for row in adv_rows),
-                Decimal("0"),
-            ) / Decimal("30"),
-            source="rt.bar_current",
-            source_key=f"{ticker}:ADJUSTED:1d:ADV30",
-            observed_at=max(row["observed_at"] for row in adv_rows),
-            received_at=max(row["observed_at"] for row in adv_rows),
-            payload_sha256=adv_member_sha256,
-            calculation_version="average-daily-volume-30-v1",
-            member_sessions=adv_sessions,
-            member_sha256=adv_member_sha256,
+            session_date=row["session_date"],
+            adjusted_close=Decimal(row["close_price"]),
+            market_close_at=row["bar_end"],
+            known_at=row["observed_at"],
+            adjustment_lineage_sha256=canonical_sha256({
+                "source_kind": row["source_kind"],
+                "adjustment_basis": row["adjustment_basis"],
+                "source_revision_ids": tuple(row["source_revision_ids"]),
+                "supersedes_revision_id": row["supersedes_revision_id"],
+            }),
+            finality_sha256=canonical_sha256({
+                "bar_revision_id": row["bar_revision_id"],
+                "is_final": row["is_final"],
+                "bar_end": row["bar_end"],
+                "observed_at": row["observed_at"],
+                "current_updated_at": row["updated_at"],
+                "history_binding_sha256": history.binding_sha256,
+            }),
+            payload_sha256=str(row["payload_sha256"]),
         )
-        metrics.append(adv_metric)
+        for row in rows
+    )
+    for window, members in ((20, bars[-21:]), (30, bars)):
+        fact = build_historical_volatility_fact(
+            security_id=security_id,
+            ticker=ticker,
+            window_sessions=window,
+            market_cutoff=members[-1].market_close_at,
+            known_at=plan.known_at,
+            bars=members,
+        )
+        volatility.append(fact)
         evidence.append(_evidence(
-            "EQUITY_METRIC",
-            f"{ticker}:{adv_metric.metric_kind.value}",
+            "HISTORICAL_VOLATILITY",
+            f"{ticker}:HV{window}",
             ReferenceAvailability.AVAILABLE,
-            adv_metric,
-            observed_at=adv_metric.observed_at,
+            fact,
+            observed_at=max(row.known_at for row in members),
             known_at=plan.known_at,
             valid_until=plan.valid_until,
         ))
-        cursor.execute(
-            "SELECT revision_id::text,observed_at,payload_sha256,free_float "
-            "FROM ref.security_revisions WHERE security_id=%s "
-            "AND ticker=%s AND effective_from<=%s AND observed_at<=%s "
-            "AND (effective_to IS NULL OR effective_to>%s) "
-            "ORDER BY effective_from DESC,observed_at DESC,revision_id LIMIT 2",
-            (
-                str(security_id),
-                ticker,
-                plan.known_at,
-                plan.known_at,
-                plan.known_at,
-            ),
+    adv_rows = rows[-30:]
+    adv_sessions = tuple(row["session_date"] for row in adv_rows)
+    adv_member_sha256 = canonical_sha256(tuple(
+        (
+            row["bar_revision_id"],
+            str(row["volume"]),
+            row["payload_sha256"],
         )
-        security_rows = tuple(cursor.fetchall())
-        float_rows = tuple(
-            row for row in security_rows if row["free_float"] is not None
+        for row in adv_rows
+    ))
+    adv_metric = AdvancedOptionsEquityMetric(
+        security_id=security_id,
+        ticker=ticker,
+        metric_kind=EquityMetricKind.AVERAGE_DAILY_VOLUME_30,
+        as_of_session=adv_sessions[-1],
+        availability=ReferenceAvailability.AVAILABLE,
+        known_at=plan.known_at,
+        value=sum(
+            (Decimal(row["volume"]) for row in adv_rows),
+            Decimal("0"),
+        ) / Decimal("30"),
+        source="rt.bar_current",
+        source_key=f"{ticker}:ADJUSTED:1d:ADV30",
+        observed_at=max(row["observed_at"] for row in adv_rows),
+        received_at=max(row["observed_at"] for row in adv_rows),
+        payload_sha256=adv_member_sha256,
+        calculation_version="average-daily-volume-30-v1",
+        member_sessions=adv_sessions,
+        member_sha256=adv_member_sha256,
+    )
+    metrics.append(adv_metric)
+    evidence.append(_evidence(
+        "EQUITY_METRIC",
+        f"{ticker}:{adv_metric.metric_kind.value}",
+        ReferenceAvailability.AVAILABLE,
+        adv_metric,
+        observed_at=adv_metric.observed_at,
+        known_at=plan.known_at,
+        valid_until=plan.valid_until,
+    ))
+    cursor.execute(
+        "SELECT revision_id::text,observed_at,payload_sha256,free_float "
+        "FROM ref.security_revisions WHERE security_id=%s "
+        "AND ticker=%s AND effective_from<=%s AND observed_at<=%s "
+        "AND (effective_to IS NULL OR effective_to>%s) "
+        "ORDER BY effective_from DESC,observed_at DESC,revision_id LIMIT 2",
+        (
+            str(security_id),
+            ticker,
+            plan.known_at,
+            plan.known_at,
+            plan.known_at,
+        ),
+    )
+    security_rows = tuple(cursor.fetchall())
+    float_rows = tuple(
+        row for row in security_rows if row["free_float"] is not None
+    )
+    if not float_rows:
+        metric = AdvancedOptionsEquityMetric(
+            security_id=security_id,
+            ticker=ticker,
+            metric_kind=EquityMetricKind.TOTAL_FLOAT,
+            as_of_session=adv_sessions[-1],
+            availability=ReferenceAvailability.UNAVAILABLE,
+            known_at=plan.known_at,
+            reason_codes=("TOTAL_FLOAT_UNAVAILABLE",),
         )
-        if not float_rows:
-            metric = AdvancedOptionsEquityMetric(
-                security_id=security_id,
-                ticker=ticker,
-                metric_kind=EquityMetricKind.TOTAL_FLOAT,
-                as_of_session=adv_sessions[-1],
-                availability=ReferenceAvailability.UNAVAILABLE,
-                known_at=plan.known_at,
-                reason_codes=("TOTAL_FLOAT_UNAVAILABLE",),
-            )
-            metrics.append(metric)
-            evidence.append(_evidence(
-                "EQUITY_METRIC",
-                f"{ticker}:{EquityMetricKind.TOTAL_FLOAT.value}",
-                ReferenceAvailability.UNAVAILABLE,
-                metric,
-                known_at=plan.known_at,
-                valid_until=plan.valid_until,
-                reason_codes=("TOTAL_FLOAT_UNAVAILABLE",),
-            ))
-        else:
-            row = float_rows[0]
-            metric = AdvancedOptionsEquityMetric(
-                security_id=security_id,
-                ticker=ticker,
-                metric_kind=EquityMetricKind.TOTAL_FLOAT,
-                as_of_session=adv_sessions[-1],
-                availability=ReferenceAvailability.AVAILABLE,
-                known_at=plan.known_at,
-                value=Decimal(row["free_float"]),
-                source="ref.security_revisions",
-                source_key=str(row["revision_id"]),
-                observed_at=row["observed_at"],
-                received_at=row["observed_at"],
-                payload_sha256=str(row["payload_sha256"]),
-            )
-            metrics.append(metric)
-            evidence.append(_evidence(
-                "EQUITY_METRIC",
-                f"{ticker}:{metric.metric_kind.value}",
-                ReferenceAvailability.AVAILABLE,
-                metric,
-                observed_at=metric.observed_at,
-                known_at=plan.known_at,
-                valid_until=plan.valid_until,
-            ))
-        cursor.execute(
-            "SELECT report_id::text,observed_at,payload_sha256,"
-            "metrics->>'short_interest_percent' AS value "
-            "FROM ref.fundamental_reports WHERE security_id=%s "
-            "AND availability_time<=%s AND observed_at<=%s "
-            "AND metrics ? 'short_interest_percent' "
-            "ORDER BY availability_time DESC,observed_at DESC,report_id "
-            "LIMIT 2",
-            (str(security_id), plan.known_at, plan.known_at),
+        metrics.append(metric)
+        evidence.append(_evidence(
+            "EQUITY_METRIC",
+            f"{ticker}:{EquityMetricKind.TOTAL_FLOAT.value}",
+            ReferenceAvailability.UNAVAILABLE,
+            metric,
+            known_at=plan.known_at,
+            valid_until=plan.valid_until,
+            reason_codes=("TOTAL_FLOAT_UNAVAILABLE",),
+        ))
+    else:
+        row = float_rows[0]
+        metric = AdvancedOptionsEquityMetric(
+            security_id=security_id,
+            ticker=ticker,
+            metric_kind=EquityMetricKind.TOTAL_FLOAT,
+            as_of_session=adv_sessions[-1],
+            availability=ReferenceAvailability.AVAILABLE,
+            known_at=plan.known_at,
+            value=Decimal(row["free_float"]),
+            source="ref.security_revisions",
+            source_key=str(row["revision_id"]),
+            observed_at=row["observed_at"],
+            received_at=row["observed_at"],
+            payload_sha256=str(row["payload_sha256"]),
         )
-        report_rows = tuple(cursor.fetchall())
-        if not report_rows:
-            metric = AdvancedOptionsEquityMetric(
-                security_id=security_id,
-                ticker=ticker,
-                metric_kind=EquityMetricKind.SHORT_INTEREST_PERCENT,
-                as_of_session=adv_sessions[-1],
-                availability=ReferenceAvailability.UNAVAILABLE,
-                known_at=plan.known_at,
-                reason_codes=("SHORT_INTEREST_PERCENT_UNAVAILABLE",),
-            )
-            metrics.append(metric)
-            evidence.append(_evidence(
-                "EQUITY_METRIC",
-                f"{ticker}:{EquityMetricKind.SHORT_INTEREST_PERCENT.value}",
-                ReferenceAvailability.UNAVAILABLE,
-                metric,
-                known_at=plan.known_at,
-                valid_until=plan.valid_until,
-                reason_codes=("SHORT_INTEREST_PERCENT_UNAVAILABLE",),
-            ))
-        else:
-            row = report_rows[0]
-            metric = AdvancedOptionsEquityMetric(
-                security_id=security_id,
-                ticker=ticker,
-                metric_kind=EquityMetricKind.SHORT_INTEREST_PERCENT,
-                as_of_session=adv_sessions[-1],
-                availability=ReferenceAvailability.AVAILABLE,
-                known_at=plan.known_at,
-                value=Decimal(str(row["value"])),
-                source="ref.fundamental_reports",
-                source_key=str(row["report_id"]),
-                observed_at=row["observed_at"],
-                received_at=row["observed_at"],
-                payload_sha256=str(row["payload_sha256"]),
-            )
-            metrics.append(metric)
-            evidence.append(_evidence(
-                "EQUITY_METRIC",
-                f"{ticker}:{metric.metric_kind.value}",
-                ReferenceAvailability.AVAILABLE,
-                metric,
-                observed_at=metric.observed_at,
-                known_at=plan.known_at,
-                valid_until=plan.valid_until,
-            ))
-    return tuple(volatility), tuple(metrics), missing
+        metrics.append(metric)
+        evidence.append(_evidence(
+            "EQUITY_METRIC",
+            f"{ticker}:{metric.metric_kind.value}",
+            ReferenceAvailability.AVAILABLE,
+            metric,
+            observed_at=metric.observed_at,
+            known_at=plan.known_at,
+            valid_until=plan.valid_until,
+        ))
+    cursor.execute(
+        "SELECT report_id::text,observed_at,payload_sha256,"
+        "metrics->>'short_interest_percent' AS value "
+        "FROM ref.fundamental_reports WHERE security_id=%s "
+        "AND availability_time<=%s AND observed_at<=%s "
+        "AND metrics ? 'short_interest_percent' "
+        "ORDER BY availability_time DESC,observed_at DESC,report_id "
+        "LIMIT 2",
+        (str(security_id), plan.known_at, plan.known_at),
+    )
+    report_rows = tuple(cursor.fetchall())
+    if not report_rows:
+        metric = AdvancedOptionsEquityMetric(
+            security_id=security_id,
+            ticker=ticker,
+            metric_kind=EquityMetricKind.SHORT_INTEREST_PERCENT,
+            as_of_session=adv_sessions[-1],
+            availability=ReferenceAvailability.UNAVAILABLE,
+            known_at=plan.known_at,
+            reason_codes=("SHORT_INTEREST_PERCENT_UNAVAILABLE",),
+        )
+        metrics.append(metric)
+        evidence.append(_evidence(
+            "EQUITY_METRIC",
+            f"{ticker}:{EquityMetricKind.SHORT_INTEREST_PERCENT.value}",
+            ReferenceAvailability.UNAVAILABLE,
+            metric,
+            known_at=plan.known_at,
+            valid_until=plan.valid_until,
+            reason_codes=("SHORT_INTEREST_PERCENT_UNAVAILABLE",),
+        ))
+    else:
+        row = report_rows[0]
+        metric = AdvancedOptionsEquityMetric(
+            security_id=security_id,
+            ticker=ticker,
+            metric_kind=EquityMetricKind.SHORT_INTEREST_PERCENT,
+            as_of_session=adv_sessions[-1],
+            availability=ReferenceAvailability.AVAILABLE,
+            known_at=plan.known_at,
+            value=Decimal(str(row["value"])),
+            source="ref.fundamental_reports",
+            source_key=str(row["report_id"]),
+            observed_at=row["observed_at"],
+            received_at=row["observed_at"],
+            payload_sha256=str(row["payload_sha256"]),
+        )
+        metrics.append(metric)
+        evidence.append(_evidence(
+            "EQUITY_METRIC",
+            f"{ticker}:{metric.metric_kind.value}",
+            ReferenceAvailability.AVAILABLE,
+            metric,
+            observed_at=metric.observed_at,
+            known_at=plan.known_at,
+            valid_until=plan.valid_until,
+        ))
+    return None, tuple(volatility), tuple(metrics), tuple(evidence)
 
 
 def _name_set_aside_rows(plan, ticker: str, cause: str, error):
@@ -1475,12 +1596,12 @@ def _load_valuations(
         )
     # r205 iso: one (ticker, expiry) that cannot be valued is set aside for this pass instead of raising for every
     # name (`advanced_options_reference_set_aside`; REALTIME_V3_REFERENCE_SET_ASIDE=OFF raises as before).
-    set_aside = ReferenceSetAsidePass(
-        stage=getattr(plan, "reference_set_aside_stage", "WINDOW"),
-        session_date=plan.control_plane.session_date,
-        known_at=plan.known_at,
-        underlyings=plan.control_plane.universe.option_underlyings,
-    )
+    # r207 iso2: inside a reference assembly the pass is shared with the HV / metric and OI readers (one valve).
+    # r209 review fix: only when the iso2 gate is ON; OFF / RECORD keep r208's own pass (finished here).
+    shared = shared_pass()
+    if shared is not None and shared.iso2_mode != "ON":
+        shared = None
+    set_aside = shared if shared is not None else _new_set_aside_pass(plan)
     valued: list[tuple[str, str]] = []
     names_aside: list[tuple[AdvancedOptionsReferenceProducerEvidence, AdvancedOptionsReferenceProducerEvidence]] = []
     for ticker in plan.control_plane.universe.option_underlyings:
@@ -1657,12 +1778,42 @@ def _load_valuations(
     # Systemic (more names than `systemic_limit`, or every name): the first error raises as before, or, when nothing
     # raised (dividend coverage unavailable for many names), the names block as before. Otherwise: the line and faults,
     # and the names left without a valuation input are accepted (`_accepted_unavailable_metric`).
+    if shared is not None:
+        # r207 iso2: the assembly finishes the shared pass once every reader ran (`_finish_shared_pass`).
+        shared.valued.extend(valued)
+        shared.pending.extend(names_aside)
+        return tuple(valuations), missing
     accepted = set_aside.finish(valued=valued)
     for blocking, accepted_row in names_aside:
         evidence.append(accepted_row if accepted else blocking)
     if names_aside and not accepted:
         missing = True
     return tuple(valuations), missing
+
+
+def _new_set_aside_pass(plan) -> ReferenceSetAsidePass:
+    """The set-aside pass of one reference assembly (r205: one per valuation loop; r207 iso2: one per assembly)."""
+    return ReferenceSetAsidePass(
+        stage=getattr(plan, "reference_set_aside_stage", "WINDOW"),
+        session_date=plan.control_plane.session_date,
+        known_at=plan.known_at,
+        underlyings=plan.control_plane.universe.option_underlyings,
+    )
+
+
+def _finish_shared_pass(set_aside: ReferenceSetAsidePass, evidence) -> bool:
+    """r207 iso2: after every reader of one assembly. Decides the shared pass (r205's valve over every name that lost an
+    input: valuation, HV, OI), appends each set-aside's kept row (or, systemic without an error, the blocking row as
+    before) and returns whether that blocks (the caller's `missing`). Raises the first error of a systemic pass that
+    raised (exactly as OFF would have).
+    r209 review fix: None (iso2 OFF: no shared pass) or a RECORD pass (nothing was set aside) blocks nothing here: the
+    readers already took their r208 path."""
+    if set_aside is None or set_aside.iso2_mode != "ON":
+        return False
+    accepted = set_aside.finish()
+    for blocking, accepted_row in set_aside.pending:
+        evidence.append(accepted_row if accepted else blocking)
+    return bool(set_aside.pending) and not accepted
 
 
 def load_opening_reference_inputs_cursor(
@@ -1706,36 +1857,39 @@ def load_opening_reference_inputs_cursor(
         reference_set_aside_stage="SESSION_ACTIVATION",
     )
     evidence: list[AdvancedOptionsReferenceProducerEvidence] = []
-    curve, rate_date = _load_treasury_curve(cursor, scope, evidence)
-    volatility, metrics, metric_missing = _load_bars_and_metrics(
-        cursor,
-        scope,
-        spots,
-        evidence,
-    )
-    valuations, valuation_missing = (
-        _load_valuations(
+    # r207 iso2: one set-aside pass shared by the HV / metric and valuation readers (one valve for the activation).
+    with shared_reference_pass(_new_set_aside_pass(scope)) as set_aside:
+        curve, rate_date = _load_treasury_curve(cursor, scope, evidence)
+        volatility, metrics, metric_missing = _load_bars_and_metrics(
             cursor,
             scope,
-            tuple(
-                {"contract_ticker": row.contract_ticker}
-                for row in contracts
-            ),
             spots,
-            curve,
-            rate_date,
             evidence,
         )
-        if curve and rate_date is not None
-        else ((), True)
-    )
+        valuations, valuation_missing = (
+            _load_valuations(
+                cursor,
+                scope,
+                tuple(
+                    {"contract_ticker": row.contract_ticker}
+                    for row in contracts
+                ),
+                spots,
+                curve,
+                rate_date,
+                evidence,
+            )
+            if curve and rate_date is not None
+            else ((), True)
+        )
+    set_aside_missing = _finish_shared_pass(set_aside, evidence)
     missing = tuple(sorted({
         reason
         for row in evidence
         if not _accepted_unavailable_metric(row)
         for reason in _blocking_reasons(row.reason_codes)
     }))
-    if metric_missing or valuation_missing or not curve:
+    if metric_missing or valuation_missing or set_aside_missing or not curve:
         return (), (), (), missing or ("REFERENCE_INPUTS_INCOMPLETE",)
     return volatility, valuations, metrics, missing
 
@@ -1746,40 +1900,44 @@ def assemble_advanced_options_reference_state_cursor(
 ) -> AdvancedOptionsReferenceProducerPreflight:
     _validate_plan(plan)
     evidence: list[AdvancedOptionsReferenceProducerEvidence] = []
-    contracts = _load_active_scope(cursor, plan, evidence)
-    open_interest, oi_missing = _load_open_interest(
-        cursor,
-        plan,
-        contracts,
-        evidence,
-    )
-    curve, rate_date = _load_treasury_curve(cursor, plan, evidence)
-    spots = _load_discovery_spots(cursor, plan, contracts, evidence)
-    volatility, metrics, metric_missing = _load_bars_and_metrics(
-        cursor,
-        plan,
-        spots,
-        evidence,
-    ) if spots else ((), (), True)
-    valuations, valuation_missing = (
-        _load_valuations(
+    # r207 iso2: one set-aside pass shared by the OI, HV / metric and valuation readers (one valve for the window).
+    with shared_reference_pass(_new_set_aside_pass(plan)) as set_aside:
+        contracts = _load_active_scope(cursor, plan, evidence)
+        open_interest, oi_missing = _load_open_interest(
             cursor,
             plan,
             contracts,
-            spots,
-            curve,
-            rate_date,
             evidence,
         )
-        if spots and curve and rate_date is not None
-        else ((), True)
-    )
+        curve, rate_date = _load_treasury_curve(cursor, plan, evidence)
+        spots = _load_discovery_spots(cursor, plan, contracts, evidence)
+        volatility, metrics, metric_missing = _load_bars_and_metrics(
+            cursor,
+            plan,
+            spots,
+            evidence,
+        ) if spots else ((), (), True)
+        valuations, valuation_missing = (
+            _load_valuations(
+                cursor,
+                plan,
+                contracts,
+                spots,
+                curve,
+                rate_date,
+                evidence,
+            )
+            if spots and curve and rate_date is not None
+            else ((), True)
+        )
+    set_aside_missing = _finish_shared_pass(set_aside, evidence)
     if (
         oi_missing
         or not curve
         or not spots
         or metric_missing
         or valuation_missing
+        or set_aside_missing
     ):
         return _result(plan, evidence, None)
     state = build_advanced_options_reference_state(

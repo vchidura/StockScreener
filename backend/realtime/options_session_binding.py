@@ -1,5 +1,5 @@
-"""r207 "bind" (Dec 4 2026): the Options session-level binding at activation, phase A of
-`rollout/r206/SESSION_BINDING_DESIGN.md` (sections 2.2, 2.3, 3 and 6).
+"""r207 "bind" (Dec 4 2026), accepted for ON by r209 item 7: the Options session-level binding at activation, phase A
+of `rollout/r206/SESSION_BINDING_DESIGN.md` (sections 2.2, 2.3, 3 and 6).
 
 Today (r206, BIND permanent) the three resident Options roles - p8-ingress, p8-market-state, p8-flow - wait at the
 session row (~14:32:20) until the scheduler attaches the session's first per-E downstream binding (~14:36:30), and take
@@ -46,8 +46,8 @@ OPTIONS_SESSION_BINDING_ENVIRONMENT = "REALTIME_V3_OPTIONS_SESSION_BINDING"
 SESSION_BINDING_OFF = "OFF"
 SESSION_BINDING_RECORD = "RECORD"
 SESSION_BINDING_ON = "ON"
-# The services on which ON is built and drilled (R4 on fakes). A service not listed refuses ON at its start (the
-# existing ON-refused pattern); OFF and RECORD are accepted everywhere.
+# The services that own the ON path and report it in their startup evidence. The list is descriptive, not an ON
+# rollout gate: r209 accepts the existing switch value, while entry points still decide whether they consume the key.
 SESSION_BINDING_ON_SERVICES = frozenset({"INGRESS", "MARKET_STATE", "FLOW", "SCHEDULER"})
 
 TEMPLATE_SCHEMA = "advanced-options-p8-session-template-v1"
@@ -85,8 +85,11 @@ class SessionTemplateRefused(RuntimeError):
 
 
 def options_session_binding_mode(environment=None, *, service: str | None = None) -> str:
-    """OFF (unset, blank or OFF), RECORD or ON. Any other value raises (the service refuses to start); so does ON on a
-    service that is not in SESSION_BINDING_ON_SERVICES (`service` = INGRESS / MARKET_STATE / FLOW / SCHEDULER)."""
+    """OFF (unset, blank or OFF), RECORD or ON. Any other value raises so the service refuses to start.
+
+    ``service`` is retained for the startup-check interface and evidence, but is not a second rollout gate: r209
+    accepts ON. Only the resident-role and scheduler entry points consume this switch.
+    """
     raw = (os.environ if environment is None else environment).get(OPTIONS_SESSION_BINDING_ENVIRONMENT)
     value = "" if raw is None else str(raw).strip().upper()
     if value in ("", SESSION_BINDING_OFF):
@@ -94,11 +97,6 @@ def options_session_binding_mode(environment=None, *, service: str | None = None
     if value == SESSION_BINDING_RECORD:
         return SESSION_BINDING_RECORD
     if value == SESSION_BINDING_ON:
-        if service is not None and service not in SESSION_BINDING_ON_SERVICES:
-            raise ValueError(
-                f"{OPTIONS_SESSION_BINDING_ENVIRONMENT}=ON is refused on {service}: not built for this service "
-                "(use RECORD)"
-            )
         return SESSION_BINDING_ON
     raise ValueError(
         f"{OPTIONS_SESSION_BINDING_ENVIRONMENT} must be unset, OFF, RECORD or ON, not {str(raw)[:40]!r}"

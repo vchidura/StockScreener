@@ -235,7 +235,7 @@ export default function StockResearchPage() {
   const data = query.data
   // The price beside the picker: the portal's latest stored quote (today's price during a session); the last completed
   // close of the research read stands in when no quote can be read.
-  const quote = useQuery({ queryKey: ['stock-research-quote', ticker], queryFn: () => getLatestQuote(ticker), enabled: Boolean(ticker), staleTime: 60_000, refetchInterval: 60_000, retry: false })
+  const quote = useQuery({ queryKey: ['stock-research-quote', ticker], queryFn: () => getLatestQuote(ticker), enabled: Boolean(ticker), staleTime: 60_000, retry: false })
   // Nov 26 (user): the company name above the price; the price time moves to the tooltip.
   const identity = useQuery({ queryKey: ['security-identity', ticker], queryFn: () => getSecurityIdentity(ticker), enabled: Boolean(ticker), staleTime: 60 * 60_000, retry: false })
   const companyName = identity.data?.ticker?.toUpperCase() === ticker ? identity.data.security?.company_name ?? null : null
@@ -254,10 +254,17 @@ export default function StockResearchPage() {
     <button type="button" className="ov-link" onClick={() => void boardQuery.refetch()}>Try again</button></div></div></div>
 
   const own = rows.find(row => row.ticker === ticker) as StockResearchBoardRow
+  // The stock's sector on Sector Performance: its sector ETF when one is tracked (XLK), else its sector group; an ETF has none.
+  const sectorEtf = data?.reads.relative.sector_etf ?? null
+  const sectorFocus = own.kind === 'ETF' ? null : sectorEtf ?? (own.sector ? `SECTOR:${own.sector}` : null)
+  const sectorLabel = sectorEtf ?? (own.sector ? sectorName(own.sector) : '')
   const benchmarks = data?.reads.relative.benchmarks ?? []
   const benchmarkNames = benchmarks.map(item => item.benchmark)
   const benchmark = benchmarkNames.includes(params.get('bench') ?? '') ? params.get('bench') as string : benchmarkNames[0] ?? 'SPY'
   const against = benchmarks.find(item => item.benchmark === benchmark)
+  // Dec 6 (user): "Measure against" sits on the relative-strength chart, the only part it changes (its lower panel and
+  // the highlighted row). The summary sentence and the strength tile always read against SPY, the market yardstick.
+  const market = benchmarks.find(item => item.benchmark === 'SPY') ?? benchmarks[0]
   const sessions = Number(range)
   const rangeLabel = RANGES.find(item => item.value === range)?.label ?? ''
 
@@ -276,7 +283,7 @@ export default function StockResearchPage() {
                 : <>is in {data.reads.trend.state === 0 ? 'no clear trend' : `${data.reads.trend.state > 0 ? 'an' : 'a'} ${data.reads.trend.label.toLowerCase()}`} ({plural(data.reads.trend.sessions, 'session')}, ADX {data.reads.trend.adx?.toFixed(0) ?? '—'})</>}.{' '}
               <strong>{data.reads.direction.label}</strong>: {data.reads.direction.long} of {data.reads.direction.evidence.length} readings point long, {data.reads.direction.short} short.{' '}
               {data.reads.volatility.state && <>Volatility is {lower(data.reads.volatility.state)}{data.reads.volatility.direction ? ` and ${data.reads.volatility.direction}` : ''} ({formatShare(data.reads.volatility.hv20)} annualised).{' '}</>}
-              {against && <>Over 20 sessions it is <strong className={polarity(against.relative['20'])}>{formatPoints(against.relative['20'], 1)}</strong> against {against.benchmark}. </>}
+              {market && <>Over 20 sessions it is <strong className={polarity(market.relative['20'])}>{formatPoints(market.relative['20'], 1)}</strong> against {market.benchmark}. </>}
               <span>Observation, not a trade signal.</span>
             </p>
             <small className="ov-brief__facts">
@@ -306,9 +313,13 @@ export default function StockResearchPage() {
             </div>
           )
         })()}
-        {benchmarkNames.length > 0 && <Segmented label="Measure against" value={benchmark} onChange={value => setParam('bench', value)}
-          options={benchmarkNames.map(name => ({ value: name, label: name === data?.reads.relative.sector_etf ? `${name} · sector` : name }))} />}
         <Segmented label="Range" value={range} onChange={value => setParam('range', value)} options={RANGES.map(item => ({ ...item }))} />
+        {/* Dec 6 (user): the same stock's overview (chart, trade setup, levels) and its sector, one click away. */}
+        <span className="sr-links">
+          <Link className="ov-link" to={`/ticker/${ticker}`} title={`Open ${ticker} in Stocks Overview: chart, trade setup and levels by interval`}>{ticker} overview →</Link>
+          {sectorFocus && <Link className="ov-link" to={`/sector-performance?${new URLSearchParams({ focus: sectorFocus })}`}
+            title={`Sector Performance with ${sectorLabel} in focus: the sector against the market and the other sectors`}>{sectorLabel} sector →</Link>}
+        </span>
       </section>
 
       {query.isError && <div className="flow-state flow-state--warning" role="alert"><AlertTriangle size={20} /><div><strong>{ticker} could not be read</strong><span>{query.error instanceof Error ? query.error.message : 'The research read failed.'}</span></div></div>}
@@ -321,8 +332,8 @@ export default function StockResearchPage() {
             <small>{data.reads.direction.long} long · {data.reads.direction.short} short · {data.reads.direction.neutral} neutral readings</small></div>
           <div><span>Volatility</span><strong>{formatShare(data.reads.volatility.hv20)} <i className="sr-unit">a year</i></strong>
             <small>{data.reads.volatility.state ?? 'Unranked'}{data.reads.volatility.direction ? `, ${data.reads.volatility.direction}` : ''} · higher than {formatShare(data.reads.volatility.hv_percentile)} of its stored sessions · typical day ±{formatShare(data.reads.volatility.expected_move_1d, 1)}</small></div>
-          <div><span>Strength vs {against?.benchmark ?? '—'}</span><strong className={polarity(against?.relative['20'])}>{formatPoints(against?.relative['20'], 1)}</strong>
-            <small>20 sessions{against?.ratio_trend ? ` · ratio ${against.ratio_trend === 'RISING' ? 'rising' : 'falling'}` : ''}{against?.ratio_high_60 ? ' · at a 60-session high' : against?.ratio_low_60 ? ' · at a 60-session low' : ''}</small></div>
+          <div><span>Strength vs {market?.benchmark ?? '—'}</span><strong className={polarity(market?.relative['20'])}>{formatPoints(market?.relative['20'], 1)}</strong>
+            <small>20 sessions{market?.ratio_trend ? ` · ratio ${market.ratio_trend === 'RISING' ? 'rising' : 'falling'}` : ''}{market?.ratio_high_60 ? ' · at a 60-session high' : market?.ratio_low_60 ? ' · at a 60-session low' : ''}</small></div>
           <div><span>Strategies active</span><strong><i className="mb-up">▲ {own.active_long}</i> <i className="mb-down">▼ {own.active_short}</i></strong>
             <small>{!data.facts.available ? 'No strategy history recorded yet' : own.new_today.length ? `New this session: ${own.new_today.join(', ')}` : 'Nothing new this session'}</small></div>
           <div><span>52-week range</span><strong>{formatShare(data.reads.trend.range_position)}</strong>
@@ -352,7 +363,9 @@ export default function StockResearchPage() {
         </div>
 
         <div className="mb-grid">
-          <Section icon={<Compass size={17} />} title={`Relative strength · ${ticker} against ${benchmarkNames.join(', ')}`} detail={`Change since ${formatSession(data.sessions[Math.max(0, data.sessions.length - sessions - 1)])} · ${rangeLabel} · lower panel: ${ticker} minus ${benchmark}`}>
+          <Section icon={<Compass size={17} />} title={`Relative strength · ${ticker} against ${benchmarkNames.join(', ')}`} detail={`Change since ${formatSession(data.sessions[Math.max(0, data.sessions.length - sessions - 1)])} · ${rangeLabel} · lower panel: ${ticker} minus ${benchmark}`}
+            aside={benchmarkNames.length > 1 ? <Segmented label="Measure against" value={benchmark} onChange={value => setParam('bench', value)}
+              options={benchmarkNames.map(name => ({ value: name, label: name === data.reads.relative.sector_etf ? `${name} · sector` : name }))} /> : undefined}>
             <TimeChart labels={data.sessions.slice(-(sessions + 1))} tick={label => formatSession(label)} describe={label => formatSession(label, true)}
               ariaLabel={`${ticker} against ${benchmarkNames.join(', ')} over ${rangeLabel}`}
               panels={[
@@ -468,10 +481,16 @@ export default function StockResearchPage() {
 
       {/* Nov 27 (user): no table of other stocks here. Market Universe is the place to compare tickers; this page is
           one stock. */}
-      <section className="flow-notes ov-notes" aria-label="How to read this page">
-        <Info size={16} />
-        <div><strong>How to read this page</strong>
-          <p>Everything here is of completed daily sessions: the session in progress is not included. Trend, direction, volatility and relative strength are computed from stored daily bars. Strategy states are each session’s stored scanner result, reduced to long, short or none; a state counts as a setup only when it is active, not when it is background context. “What followed” is hindsight over the stored window, without costs, and small case counts are marked. Nothing here is a trade instruction.</p></div>
+      {/* Dec 5 (user): the same "How to read this page" block as Market Conditions and the sector pages. */}
+      <section className="flow-section ov-notes" role="note" aria-label="How to read this page">
+        <header className="flow-section__header"><div><Info size={17} /><div><h2>How to read this page</h2><p>Definitions, coverage and limits</p></div></div></header>
+        <ul>
+          <li><strong>Research observation, not a trade signal.</strong> Nothing on this page places, suggests or ranks an order.</li>
+          <li><strong>Completed daily sessions.</strong> Everything here is of completed daily sessions; the session in progress is not included.</li>
+          <li><strong>Trend, direction, volatility and relative strength</strong> are computed from the stored daily bars.</li>
+          <li><strong>Strategy states</strong> are each session’s stored scanner result, reduced to long, short or none. A state counts as a setup only when it is active, not when it is background context.</li>
+          <li><strong>What followed</strong> is hindsight over the stored window, without costs; small case counts are marked.</li>
+        </ul>
       </section>
     </div>
   )

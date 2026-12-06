@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import math
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -49,6 +52,23 @@ TREASURY_CURVE_URL = (
 TREASURY_YIELD_XML_URL = (
     "https://home.treasury.gov/sites/default/files/interest-rates/yield.xml"
 )
+# r209: the per-year CSV download behind the "Download CSV" link of the Treasury daily par yield curve page, e.g.
+# .../daily-treasury-rates.csv/2025/all?type=daily_treasury_yield_curve&field_tdr_date_value=2025&page&_format=csv
+# (query from treasury_historical_csv_parameters). A second historical parser beside the Atom feed above.
+TREASURY_HISTORICAL_CSV_URL = (
+    "https://home.treasury.gov/resource-center/data-chart-center/"
+    "interest-rates/daily-treasury-rates.csv/{year}/all"
+)
+
+
+def treasury_historical_csv_parameters(year: int) -> dict[str, str]:
+    """Query of the per-year CSV download, in the order Treasury's own link carries it."""
+    return {
+        "type": "daily_treasury_yield_curve",
+        "field_tdr_date_value": str(int(year)),
+        "page": "",
+        "_format": "csv",
+    }
 TREASURY_TENORS = {
     "BC_1MONTH": 30,
     "BC_1_5MONTH": 45,
@@ -65,6 +85,27 @@ TREASURY_TENORS = {
     "BC_20YEAR": 7300,
     "BC_30YEAR": 10950,
 }
+# Known CSV headers ("1 Mo", "1.5 Month", "2 Mo", ..., "30 Yr"); _csv_tenor_field also accepts spelling variants
+# ("1 Month", "1.5 Mo", "2 Yrs", "10 Year") and ignores unknown columns.
+TREASURY_HISTORICAL_CSV_TENORS = {
+    "1 Mo": "BC_1MONTH",
+    "1.5 Month": "BC_1_5MONTH",
+    "2 Mo": "BC_2MONTH",
+    "3 Mo": "BC_3MONTH",
+    "4 Mo": "BC_4MONTH",
+    "6 Mo": "BC_6MONTH",
+    "1 Yr": "BC_1YEAR",
+    "2 Yr": "BC_2YEAR",
+    "3 Yr": "BC_3YEAR",
+    "5 Yr": "BC_5YEAR",
+    "7 Yr": "BC_7YEAR",
+    "10 Yr": "BC_10YEAR",
+    "20 Yr": "BC_20YEAR",
+    "30 Yr": "BC_30YEAR",
+}
+_CSV_TENOR_PATTERN = re.compile(
+    r"^(\d+(?:\.\d+)?)\s*(mo|mos|mon|month|months|yr|yrs|year|years)\.?$"
+)
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _DATA = "{http://schemas.microsoft.com/ado/2007/08/dataservices}"
 _METADATA = "{http://schemas.microsoft.com/ado/2007/08/dataservices/metadata}"
@@ -238,6 +279,93 @@ def parse_treasury_curve(
     if not parsed:
         raise ValueError("Treasury curve response contains no rates")
     return _treasury_observations(parsed, received=received, source_observed_at=source_observed_at)
+
+
+def _csv_tenor_field(header: str) -> str | None:
+    """Map one CSV column header to its Treasury field ("1.5 Month" / "1.5 Mo" -> BC_1_5MONTH); None if not a tenor."""
+    match = _CSV_TENOR_PATTERN.match(" ".join(str(header or "").split()).lower())
+    if match is None:
+        return None
+    number, unit = match.groups()
+    suffix = "MONTH" if unit.startswith("mo") else "YEAR"
+    field = f"BC_{number.replace('.', '_')}{suffix}"
+    return field if field in TREASURY_TENORS else None
+
+
+_CSV_DATE_FORMATS = ("%m/%d/%Y", "%Y-%m-%d", "%m/%d/%y")
+
+
+def _csv_rate_date(text: str) -> date:
+    for pattern in _CSV_DATE_FORMATS:
+        try:
+            return datetime.strptime(text, pattern).date()
+        except ValueError:
+            continue
+    raise ValueError("Treasury historical CSV Date is not MM/DD/YYYY")
+
+
+def parse_treasury_historical_csv(
+    document: str,
+    *,
+    year: int,
+    received_at: datetime,
+) -> tuple[RiskFreeRateObservation, ...]:
+    """Parse one Treasury annual CSV download (a second historical parser beside the Atom reader)."""
+    if year < 2000 or year > 2100:
+        raise ValueError("Treasury curve year is outside the supported range")
+    received = _utc(received_at)
+    reader = csv.reader(io.StringIO(document.lstrip("\ufeff")))
+    header = next(reader, None)
+    if header is None:
+        raise ValueError("Treasury historical CSV header is invalid")
+    names = [" ".join(str(name).split()) for name in header]
+    date_index = next((index for index, name in enumerate(names) if name.lower() == "date"), None)
+    tenor_columns = tuple(
+        (index, field)
+        for index, field in ((index, _csv_tenor_field(name)) for index, name in enumerate(names))
+        if field is not None
+    )
+    if date_index is None or not tenor_columns:
+        raise ValueError("Treasury historical CSV header is invalid")
+    if len({field for _, field in tenor_columns}) != len(tenor_columns):
+        raise ValueError("Treasury historical CSV repeats a tenor column")
+    parsed: list[tuple[date, int, float, dict[str, object]]] = []
+    seen: set[date] = set()
+    for row in reader:
+        date_text = (row[date_index] if date_index < len(row) else "").strip()
+        if not date_text:
+            continue
+        rate_date = _csv_rate_date(date_text)
+        if rate_date.year != year:
+            raise ValueError("Treasury historical CSV contains a date outside its year")
+        if rate_date in seen:
+            raise ValueError("Treasury historical CSV repeats a curve date")
+        seen.add(rate_date)
+        for index, field in tenor_columns:
+            text = (row[index] if index < len(row) else "").strip()
+            if not text or text.upper() in {"N/A", "NA", "ND"}:
+                continue
+            annual_rate = float(text) / 100.0
+            if not math.isfinite(annual_rate):
+                raise ValueError("Treasury rate must be finite")
+            parsed.append((
+                rate_date,
+                TREASURY_TENORS[field],
+                annual_rate,
+                {
+                    "rate_date": rate_date.isoformat(),
+                    "field": field,
+                    "value": text,
+                    "feed": "historical_csv",
+                },
+            ))
+    if not parsed:
+        raise ValueError("Treasury historical CSV contains no rates")
+    return _treasury_observations(
+        parsed,
+        received=received,
+        source_observed_at=received,
+    )
 
 
 _YIELD_XML_MONTHS = {

@@ -20,11 +20,11 @@ PATTERN_NAMES = {
     "BULL_FLAG": "Bull flag",
     "BEAR_FLAG": "Bear flag",
     "CUP_AND_HANDLE": "Cup and handle",
-    "HEAD_AND_SHOULDERS": "Head and shoulders",
-    "INVERSE_HEAD_AND_SHOULDERS": "Inverse head and shoulders",
-    "TRIPLE_TOP": "Triple top",
-    "TRIPLE_BOTTOM": "Triple bottom",
 }
+# Dec 5 2026 (user): head and shoulders, inverse head and shoulders, triple top and triple bottom were removed. On
+# 2018-2025 daily bars (383 tickers) none of them, nor their confirmed neckline breaks, beat random entries with the same
+# target and stop, and on Pattern Watch they were a third of the rows. Readers drop them from older publications.
+RETIRED_PATTERN_TYPES = frozenset({"HEAD_AND_SHOULDERS", "INVERSE_HEAD_AND_SHOULDERS", "TRIPLE_TOP", "TRIPLE_BOTTOM"})
 
 PATTERN_INTERVAL_ORDER = ("1mo", "1wk", "1d", "1h", "30m", "15m", "5m")
 PATTERN_INTERVAL_TIER = {
@@ -329,87 +329,6 @@ def _forming_convergences(
     return candidates
 
 
-def _forming_head_shoulders(frame: pd.DataFrame, atr: pd.Series, pivots: list[dict]) -> list[dict]:
-    candidates: list[dict] = []
-    frame_end = len(frame) - 1
-    for offset in range(max(0, len(pivots) - 14), len(pivots) - 4):
-        points = pivots[offset:offset + 5]
-        types = [point["type"] for point in points]
-        bearish = types == ["high", "low", "high", "low", "high"]
-        bullish = types == ["low", "high", "low", "high", "low"]
-        if not (bearish or bullish):
-            continue
-        left_shoulder, left_neck, head, right_neck, right_shoulder = points
-        if frame_end - right_shoulder["index"] > 15:
-            continue
-        local_atr = float(atr.iloc[right_shoulder["index"]])
-        shoulder_average = (left_shoulder["price"] + right_shoulder["price"]) / 2
-        shoulder_tolerance = max(abs(shoulder_average) * 0.02, local_atr)
-        neck_average = (left_neck["price"] + right_neck["price"]) / 2
-        neck_tolerance = max(abs(neck_average) * 0.025, local_atr)
-        head_clearance = max(abs(shoulder_average) * 0.015, local_atr * 0.75)
-        if (
-            abs(left_shoulder["price"] - right_shoulder["price"]) > shoulder_tolerance
-            or abs(left_neck["price"] - right_neck["price"]) > neck_tolerance
-        ):
-            continue
-        if bearish and head["price"] - max(left_shoulder["price"], right_shoulder["price"]) < head_clearance:
-            continue
-        if bullish and min(left_shoulder["price"], right_shoulder["price"]) - head["price"] < head_clearance:
-            continue
-        neck_slope = (right_neck["price"] - left_neck["price"]) / (right_neck["index"] - left_neck["index"])
-        neck_end = left_neck["price"] + neck_slope * (frame_end - left_neck["index"])
-        later_positions = np.arange(right_shoulder["index"] + 1, frame_end + 1, dtype=float)
-        later_closes = frame["close"].iloc[right_shoulder["index"] + 1:frame_end + 1].to_numpy(dtype=float)
-        later_neckline = left_neck["price"] + neck_slope * (later_positions - left_neck["index"])
-        broke_neckline = (
-            np.any(later_closes < later_neckline - 0.1 * local_atr)
-            if bearish else
-            np.any(later_closes > later_neckline + 0.1 * local_atr)
-        )
-        if broke_neckline:
-            continue
-        pattern_type = "HEAD_AND_SHOULDERS" if bearish else "INVERSE_HEAD_AND_SHOULDERS"
-        candidates.append({
-            "type": pattern_type,
-            "name": PATTERN_NAMES[pattern_type],
-            "status": "FORMING",
-            "bias": "BEARISH" if bearish else "BULLISH",
-            "grade": "STRONG_GEOMETRY" if abs(left_shoulder["price"] - right_shoulder["price"]) <= shoulder_tolerance * 0.5 else "VALID_GEOMETRY",
-            "start_time": _timestamp(frame.index[left_shoulder["index"]]),
-            "end_time": _timestamp(frame.index[frame_end]),
-            "formation_bars": frame_end - left_shoulder["index"] + 1,
-            "upper_touches": 3 if bearish else 2,
-            "lower_touches": 2 if bearish else 3,
-            "contraction_pct": None,
-            "apex_bars_ahead": None,
-            "fit_error_atr": None,
-            "flagpole_atr": None,
-            "invalidation_price": round(float(
-                right_shoulder["price"] + 0.25 * local_atr
-                if bearish else right_shoulder["price"] - 0.25 * local_atr
-            ), 2),
-            **_edge_metrics(
-                float(frame["close"].iloc[-1]),
-                neck_end,
-                local_atr,
-                "support" if bearish else "resistance",
-            ),
-            "lines": [
-                _line(frame, "neckline", [
-                    (left_neck["index"], left_neck["price"]),
-                    (frame_end, neck_end),
-                ]),
-                _line(frame, "structure", [
-                    (left_shoulder["index"], left_shoulder["price"]),
-                    (head["index"], head["price"]),
-                    (right_shoulder["index"], right_shoulder["price"]),
-                ]),
-            ],
-        })
-    return candidates
-
-
 def _forming_flags(frame: pd.DataFrame, atr: pd.Series, pivots: list[dict]) -> list[dict]:
     """Detect short parallel pullback channels after a directional impulse."""
     candidates: list[dict] = []
@@ -518,88 +437,6 @@ def _forming_flags(frame: pd.DataFrame, atr: pd.Series, pivots: list[dict]) -> l
     return candidates
 
 
-def _forming_triples(frame: pd.DataFrame, atr: pd.Series, pivots: list[dict]) -> list[dict]:
-    """Detect three comparable tests of support or resistance before neckline break."""
-    candidates: list[dict] = []
-    frame_end = len(frame) - 1
-    for offset in range(max(0, len(pivots) - 14), len(pivots) - 4):
-        points = pivots[offset:offset + 5]
-        types = [point["type"] for point in points]
-        triple_top = types == ["high", "low", "high", "low", "high"]
-        triple_bottom = types == ["low", "high", "low", "high", "low"]
-        if not (triple_top or triple_bottom):
-            continue
-        outer = [points[0], points[2], points[4]]
-        necks = [points[1], points[3]]
-        if frame_end - outer[-1]["index"] > 15:
-            continue
-        local_atr = float(atr.iloc[outer[-1]["index"]])
-        outer_average = sum(point["price"] for point in outer) / 3
-        outer_tolerance = max(abs(outer_average) * 0.015, local_atr * 0.75)
-        neck_average = sum(point["price"] for point in necks) / 2
-        neck_tolerance = max(abs(neck_average) * 0.025, local_atr)
-        if (
-            max(point["price"] for point in outer) - min(point["price"] for point in outer) > outer_tolerance
-            or abs(necks[0]["price"] - necks[1]["price"]) > neck_tolerance
-            or abs(outer_average - neck_average) < max(abs(outer_average) * 0.025, local_atr * 1.5)
-        ):
-            continue
-        neck_slope = (necks[1]["price"] - necks[0]["price"]) / (necks[1]["index"] - necks[0]["index"])
-        if abs(neck_slope / local_atr) > 0.10:
-            continue
-        neck_end = necks[0]["price"] + neck_slope * (frame_end - necks[0]["index"])
-        later_positions = np.arange(outer[-1]["index"] + 1, frame_end + 1, dtype=float)
-        later_closes = frame["close"].iloc[outer[-1]["index"] + 1:frame_end + 1].to_numpy(dtype=float)
-        later_neckline = necks[0]["price"] + neck_slope * (later_positions - necks[0]["index"])
-        expected_break = (
-            np.any(later_closes < later_neckline - 0.1 * local_atr)
-            if triple_top else
-            np.any(later_closes > later_neckline + 0.1 * local_atr)
-        )
-        invalidation = (
-            max(point["price"] for point in outer) + 0.25 * local_atr
-            if triple_top else
-            min(point["price"] for point in outer) - 0.25 * local_atr
-        )
-        opposite_break = (
-            np.any(later_closes > invalidation) if triple_top else np.any(later_closes < invalidation)
-        )
-        if expected_break or opposite_break:
-            continue
-        pattern_type = "TRIPLE_TOP" if triple_top else "TRIPLE_BOTTOM"
-        bias = "BEARISH" if triple_top else "BULLISH"
-        boundary_role = "support" if triple_top else "resistance"
-        latest_close = float(frame["close"].iloc[-1])
-        candidates.append({
-            "type": pattern_type,
-            "name": PATTERN_NAMES[pattern_type],
-            "status": "FORMING",
-            "bias": bias,
-            "grade": "STRONG_GEOMETRY" if max(point["price"] for point in outer) - min(point["price"] for point in outer) <= outer_tolerance * 0.5 else "VALID_GEOMETRY",
-            "start_time": _timestamp(frame.index[outer[0]["index"]]),
-            "end_time": _timestamp(frame.index[frame_end]),
-            "formation_bars": frame_end - outer[0]["index"] + 1,
-            "upper_touches": 3 if triple_top else 2,
-            "lower_touches": 2 if triple_top else 3,
-            "contraction_pct": None,
-            "apex_bars_ahead": None,
-            "fit_error_atr": None,
-            "flagpole_atr": None,
-            "invalidation_price": round(float(invalidation), 2),
-            **_edge_metrics(latest_close, neck_end, local_atr, boundary_role),
-            "lines": [
-                _line(frame, "resistance" if triple_top else "support", [
-                    (point["index"], point["price"]) for point in outer
-                ]),
-                _line(frame, boundary_role, [
-                    (necks[0]["index"], necks[0]["price"]),
-                    (frame_end, neck_end),
-                ]),
-            ],
-        })
-    return candidates
-
-
 def _forming_cup_handle(frame: pd.DataFrame, atr: pd.Series, pivots: list[dict]) -> list[dict]:
     candidates: list[dict] = []
     frame_end = len(frame) - 1
@@ -703,8 +540,6 @@ def detect_forming_patterns(
     candidates = [
         *_forming_convergences(completed, atr, pivots),
         *_forming_flags(completed, atr, pivots),
-        *_forming_head_shoulders(completed, atr, pivots),
-        *_forming_triples(completed, atr, pivots),
         *_forming_cup_handle(completed, atr, pivots),
     ]
     readiness_rank = {"AT_EDGE": 0, "NEAR_EDGE": 1, "FORMING": 2}

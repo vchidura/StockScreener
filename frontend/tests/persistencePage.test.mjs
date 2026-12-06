@@ -59,7 +59,9 @@ test('the ticker page no longer requests scanner history; sector intelligence re
     [['symbol', ''], ['location.search', '']])
   assert.ok(attributes.some(attribute => attribute.name?.getText(tickerSource) === 'replace' && !attribute.initializer))
   assert.ok(read('frontend/src/services/api.ts').includes("'/sector-intelligence'"))
-  assert.ok(read('frontend/src/pages/SectorIntelligence.tsx').includes('getSectorIntelligence(5)'))
+  // Dec 5 2026: Sector Intelligence was rebuilt as the one-sector deep dive on the market board and sector earnings.
+  const sectorIntelligence = read('frontend/src/pages/SectorIntelligence.tsx')
+  assert.ok(sectorIntelligence.includes('getMarketBoard') && sectorIntelligence.includes('getSectorEarnings'))
   assert.ok(read('frontend/src/pages/research/PersistenceView.tsx').includes('scanStreak(item.value, PUBLISHED_DAYS)'))
 })
 

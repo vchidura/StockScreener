@@ -2,10 +2,10 @@ import { Fragment, Suspense, lazy, useMemo, useState, type ReactNode } from 'rea
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 import { AlertTriangle, ChevronDown, ChevronUp, Database, ListTree, Settings, Table2 } from 'lucide-react'
-import { getStockResearchBoard, type StockResearchBoardRow } from '../services/api'
+import { getMarketBoard, getStockResearchBoard, type StockResearchBoardRow } from '../services/api'
 import { usePublishPageContext } from '../layout/pageContext'
 import { useSessionDate } from '../layout/sessionDate'
-import { formatCompact, formatPercent, formatPoints, formatPrice, formatSession, formatShare, isNumber, polarity, scaleEnd } from './marketBoardModel'
+import { STATE_LABELS, formatCompact, formatPercent, formatPoints, formatPrice, formatSession, formatShare, isNumber, polarity, scaleEnd } from './marketBoardModel'
 import { Diverging, Section, Segmented } from './MarketConditionsPage'
 import { LaneStrip } from './StockResearchPage'
 import { useTypedFilter } from './typedFilter'
@@ -21,6 +21,8 @@ const TickersOverview = lazy(() => import('./TickersOverview'))
 type Row = StockResearchBoardRow
 type Column = { key: string; label: string; title?: string; live?: boolean; left?: boolean; value: (row: Row) => number | string | null; cell: (row: Row) => ReactNode }
 
+/** Rotation states from strongest to weakest, so a descending sort puts leaders that are pulling ahead first. */
+const ROTATION_ORDER: Record<string, number> = { LEADING_STRENGTHENING: 4, LEADING_WEAKENING: 3, LAGGING_IMPROVING: 2, LAGGING_DETERIORATING: 1 }
 const sectorName = (sector: string | null | undefined) => (sector ?? 'No sector').replace(/^IT - /, '')
 const dash = <span className="mb-faint">—</span>
 const signed = (value: number | null | undefined, digits = 1) => (isNumber(value) ? <span className={polarity(value)}>{formatPercent(value, digits)}</span> : dash)
@@ -160,9 +162,18 @@ const IDEAS: Array<{ key: string; label: string; chips: string[]; title: string 
 ]
 
 /** All Tickers: the latest session's table, or the closing table of a past session chosen in the header. */
+/** The header's coverage line: the counts come from the board, so the sentence stays true when the universe changes. */
+function universeText(rows: Array<{ kind: string }> | undefined): string {
+  if (!rows?.length) return 'Scan and compare the stocks and ETFs this platform tracks (its own universe, not the whole market)'
+  const stocks = rows.filter(row => row.kind === 'STOCK').length
+  const etfs = rows.filter(row => row.kind === 'ETF').length
+  const parts = [stocks ? `${stocks} stock${stocks === 1 ? '' : 's'}` : '', etfs ? `${etfs} ETF${etfs === 1 ? '' : 's'}` : ''].filter(Boolean)
+  return `Scan and compare the ${parts.join(' and ') || `${rows.length} tickers`} this platform tracks (its own universe, not the whole market)`
+}
+
 export default function AllTickers() {
   const { pinned, runningSession } = useSessionDate()
-  const board = useQuery({ queryKey: ['stock-research-board'], queryFn: getStockResearchBoard, staleTime: 60_000, refetchInterval: 60_000, placeholderData: keepPreviousData }).data
+  const board = useQuery({ queryKey: ['stock-research-board'], queryFn: getStockResearchBoard, staleTime: 60_000, placeholderData: keepPreviousData }).data
   const latest = board?.live?.session ?? board?.session ?? null
   if (pinned && pinned !== runningSession && latest && pinned < latest) {
     return <Suspense fallback={<div className="options-flow-page"><div className="flow-state"><Database size={20} /><div><strong>Loading the session of {pinned}</strong></div></div></div>}><TickersOverview /></Suspense>
@@ -190,9 +201,13 @@ function AllTickersBoard() {
   }, { replace: true })
   const setParam = (name: string, value: string) => setParamsTo({ [name]: value })
   // Read again every minute: during a session the API recomputes the price-based columns for each new window (in memory).
-  const query = useQuery({ queryKey: ['stock-research-board'], queryFn: getStockResearchBoard, staleTime: 60_000, refetchInterval: 60_000, placeholderData: keepPreviousData })
+  const query = useQuery({ queryKey: ['stock-research-board'], queryFn: getStockResearchBoard, staleTime: 60_000, placeholderData: keepPreviousData })
   const board = query.data
   const rows = useMemo(() => board?.rows ?? [], [board])
+  // Dec 5 (user): correlation with SPY and the rotation state come from the market board (the same cached read as
+  // Market Conditions and the sector pages); without it the two columns show a dash and nothing else changes.
+  const marketBoard = useQuery({ queryKey: ['market-board'], queryFn: getMarketBoard, staleTime: 60_000, retry: false, placeholderData: keepPreviousData }).data
+  const marketRows = useMemo(() => new Map((marketBoard?.instruments ?? []).filter(item => item.ticker).map(item => [item.ticker as string, item])), [marketBoard])
 
   const view = (VIEWS.find(item => item.value === params.get('view'))?.value ?? 'overview') as View
   const kind = params.get('kind') === 'etfs' ? 'etfs' : params.get('kind') === 'all' ? 'all' : 'stocks'
@@ -203,14 +218,17 @@ function AllTickersBoard() {
   const grouped = params.get('group') === '1'
   const active = new Set((params.get('chips') ?? '').split(',').filter(key => CHIPS.some(chip => chip.key === key)))
   const toggle = (key: string) => { const next = new Set(active); if (next.has(key)) next.delete(key); else next.add(key); setParam('chips', [...next].join(',')) }
-  const sortKey = params.get('sort') ?? 'net'
-  const descending = params.get('dir') !== 'asc'
+  // Dec 6 (user): the page opens in alphabetical order. A column chosen later sorts high to low first (the ticker A to Z);
+  // its second click flips it, so the direction is written to the address both ways.
+  const sortKey = params.get('sort') ?? 'ticker'
+  const descending = params.get('dir') === 'desc' || (params.get('dir') !== 'asc' && sortKey !== 'ticker')
   const moreFilters = params.get('more') === '1' || [...active].some(key => !['Today', 'Trend', 'Strategies'].includes(CHIPS.find(chip => chip.key === key)?.group ?? ''))
 
   usePublishPageContext({
-    eyebrow: 'Market · every tracked ticker',
+    eyebrow: 'Market · the tracked universe',
     title: 'Market Universe',
-    detail: 'Scan and compare every tracked ticker: today’s move, trend, momentum, volatility, strength against SPY, QQQ and the sector ETF, and which strategies are active.',
+    // Dec 6 (user): say what is covered - the platform's own list of stocks and ETFs, not every listed ticker.
+    detail: `${universeText(board?.rows)}: today’s move, trend, momentum, volatility, strength against SPY, QQQ and the sector ETF, and which strategies are active.`,
     status: board?.live
       ? [{ label: 'Prices', value: board.live.as_of ? `${new Date(board.live.as_of).toLocaleString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' })} ET` : formatSession(board.live.session) }, { label: 'Daily results', value: board.session ? formatSession(board.session) : '—' }]
       : [{ label: 'Through', value: board?.session ?? 'Unavailable' }],
@@ -249,6 +267,17 @@ function AllTickersBoard() {
   }
   const distance = (length: string): Column => ({ key: `d${length}`, label: `From ${length}-day`, live: true, title: `Price against its ${length}-day average (the average is that of the last close)`, value: row => row.distance?.[length] ?? null, cell: row => signed(row.distance?.[length]) })
   const ret = (sessions: string): Column => ({ key: `r${sessions}`, label: `${sessions}-session return`, live: true, title: `Return over ${sessions} sessions`, value: row => row.returns?.[sessions] ?? null, cell: row => signed(row.returns?.[sessions]) })
+  const CORR: Column = { key: 'corr', label: 'Corr to SPY', title: 'Correlation of its daily returns with SPY’s over 60 sessions: near 1 it moves with the market, near 0 on its own',
+    value: row => marketRows.get(row.ticker)?.statistics?.SPY?.correlation ?? null, cell: row => {
+      const value = marketRows.get(row.ticker)?.statistics?.SPY?.correlation
+      return isNumber(value) ? value.toFixed(2) : dash
+    } }
+  const ROTATION: Column = { key: 'rotation', label: 'Rotation vs SPY', left: true,
+    title: '20-session strength against SPY (leading or lagging) and its change over 5 sessions (strengthening, weakening, improving, deteriorating)',
+    value: row => ROTATION_ORDER[marketRows.get(row.ticker)?.rotation?.SPY?.state ?? ''] ?? null, cell: row => {
+      const state = marketRows.get(row.ticker)?.rotation?.SPY?.state
+      return state ? <span className={`mb-state ${state.startsWith('LEADING') ? 'mb-up' : 'mb-down'}`}>{STATE_LABELS[state] ?? state}</span> : dash
+    } }
   const RANGE: Column = { key: 'range', label: '52-week range', live: true, value: row => row.range_position, cell: row => <RangeBar position={row.range_position} /> }
   const SPARK: Column = { key: 'spark', label: '20-session line', live: true, title: 'Last 20 sessions of closes', value: row => row.returns?.['20'] ?? null, cell: row => <Sparkline values={row.spark ?? []} label={`${row.ticker} last 20 sessions`} /> }
   // Nov 26 (user): one "Volume" column showed shares but sorted by the multiple of the average; two columns, each sorting
@@ -281,7 +310,7 @@ function AllTickersBoard() {
       { key: 'beta', label: 'Beta to SPY', value: row => row.beta, cell: row => row.beta?.toFixed(2) ?? dash }, VOLUME, RELVOL, RANGE],
     strength: [LAST, CHANGE, against('SPY', '20', true), against('QQQ', '20'), against('sector', '20'), against('SPY', '5'), against('SPY', '60'),
       { key: 'rank', label: '60-session rank', live: true, title: 'Share of tracked stocks it outperformed over 60 sessions', value: row => row.rank_60, cell: row => (row.kind === 'ETF' ? dash : formatShare(row.rank_60)) },
-      { key: 'beta', label: 'Beta to SPY', value: row => row.beta, cell: row => row.beta?.toFixed(2) ?? dash }],
+      { key: 'beta', label: 'Beta to SPY', value: row => row.beta, cell: row => row.beta?.toFixed(2) ?? dash }, CORR, ROTATION],
     strategies: [LAST, CHANGE, ...board.strategies.map(item => strip(item.key, item.label.replace(' 9/21', ''))), SETUPS, NET],
   }
   // Every column any view has, plus the two 52-week distances, by key: what a filter or the Columns menu can add.
@@ -391,7 +420,7 @@ function AllTickersBoard() {
           <thead><tr>{visible.map(column => (
             <th key={column.key} scope="col" title={fromFilters.includes(column.key) ? `${column.title ?? column.label} · shown because a filter that tests it is on` : column.title} className={`${column.left ? 'at-left' : ''}${fromFilters.includes(column.key) ? ' at-fromfilter' : ''}`} aria-sort={sorter.key === column.key ? (descending ? 'descending' : 'ascending') : undefined}>
               <button type="button" className={`flow-sort${sorter.key === column.key ? ' is-active' : ''}`}
-                onClick={() => { if (sorter.key === column.key) setParam('dir', descending ? 'asc' : ''); else setParamsTo({ sort: column.key, dir: column.key === 'ticker' ? 'asc' : '' }) }}>
+                onClick={() => { if (sorter.key === column.key) setParam('dir', descending ? 'asc' : 'desc'); else setParamsTo({ sort: column.key, dir: column.key === 'ticker' ? 'asc' : '' }) }}>
                 {column.live && board.live && <i className="at-live" title="Uses today’s price so far" aria-label="today so far">● </i>}{column.label}{sorter.key === column.key ? (descending ? ' ↓' : ' ↑') : ''}</button>
             </th>
           ))}</tr></thead>

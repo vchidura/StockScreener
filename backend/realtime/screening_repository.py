@@ -153,6 +153,7 @@ def screening_history_window(
     *,
     include_portal_history: bool,
     cutoff: datetime | None = None,
+    complete_session_history: bool | None = None,
 ) -> tuple[date, tuple]:
     """The first daily session and the history-window parameters shared by every bar query. A pure function
     of the session (the portal plan costs about 130 ms), so it is computed once per session."""
@@ -160,10 +161,22 @@ def screening_history_window(
     if not calendar.is_session(str(session)):
         raise ValueError("Screening requires an exchange session")
     history_session = session
+    if (
+        complete_session_history is not None
+        and type(complete_session_history) is not bool
+    ):
+        raise TypeError("complete_session_history must be bool or None")
     if cutoff is not None:
         if cutoff.tzinfo is None or cutoff.utcoffset() is None:
             raise ValueError("Screening cutoff must be timezone-aware")
-        if cutoff < calendar.session_close(str(session)).to_pydatetime():
+        close = calendar.session_close(str(session)).to_pydatetime()
+        if complete_session_history is True and cutoff < close:
+            raise ValueError(
+                "completed session history requires the session close"
+            )
+        if complete_session_history is False or (
+            complete_session_history is None and cutoff < close
+        ):
             history_session = calendar.previous_session(str(session)).date()
     start = calendar.session_offset(str(history_session), -282).date()
     nominal_start = calendar.session_offset(str(history_session), -19).date()
@@ -427,7 +440,8 @@ def load_realtime_screening_input(cursor, *, cohort_id: UUID, session: date,
                                   include_strategy_action_details: bool = False,
                                   known_by: datetime | None = None,
                                   allow_late_identity_continuity: bool = False,
-                                  intraday_depth: IntradayHistoryDepth | None = None) -> RealtimeScreeningInput:
+                                  intraday_depth: IntradayHistoryDepth | None = None,
+                                  complete_session_history: bool | None = None) -> RealtimeScreeningInput:
     """`cutoff` is the market boundary and the identity of the input; `known_by` (timezone-aware, not before
     the cutoff; default the cutoff) is the instant by which a bar must have been recorded (observed_at,
     created_at, replay_available_at, provider_published_at). Bars ending after the cutoff are never loaded.
@@ -440,6 +454,7 @@ def load_realtime_screening_input(cursor, *, cohort_id: UUID, session: date,
         allow_late_identity_continuity=allow_late_identity_continuity,
         bar_loader=load_full_bars,
         intraday_depth=intraday_depth,
+        complete_session_history=complete_session_history,
     )
 
 
@@ -726,7 +741,8 @@ def load_screening_input(cursor, *, cohort_id: UUID, session: date,
                          bar_loader: Callable[[object, BarRequest], tuple],
                          allow_late_identity_continuity: bool = False,
                          bar_shard: tuple[int, int] | None = None,
-                         intraday_depth: IntradayHistoryDepth | None = None) -> RealtimeScreeningInput:
+                         intraday_depth: IntradayHistoryDepth | None = None,
+                         complete_session_history: bool | None = None) -> RealtimeScreeningInput:
     """The screening input with the bar set supplied by `bar_loader` (the full read or a retained one).
     Manifest, members, actions and coverage are read on every call, with the cutoff.
 
@@ -741,6 +757,7 @@ def load_screening_input(cursor, *, cohort_id: UUID, session: date,
         session,
         include_portal_history=include_portal_history,
         cutoff=cutoff,
+        complete_session_history=complete_session_history,
     )
     intraday_history = None
     if intraday_depth is not None:

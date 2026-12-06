@@ -34,7 +34,7 @@ test('both deployment modes retain the full portal shell and shared realtime ada
   assert.equal(app.match(/<SessionDateProvider>/g)?.length, 2)
   assert.doesNotMatch(app, /SessionDateProvider enabled=/)
   for (const route of [
-    '/', '/overview', '/market-conditions', '/sector-intelligence', '/pattern-watch',
+    '/', '/overview', '/market-conditions', '/sector-performance', '/sector-intelligence', '/pattern-watch',
     '/ticker/:symbol', '/stocks/screener', '/stocks/alerts', '/stocks/persistence',
     '/gaps', '/ma-crossover', '/momentum-pullback', '/bearish-bounce', '/fibonacci',
     '/options/overview', '/options/activity', '/options/flow', '/options/screener', '/options/alerts',

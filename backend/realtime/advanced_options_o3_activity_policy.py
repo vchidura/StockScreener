@@ -1,5 +1,5 @@
 """G106 W2 (RB5b next step) and W5 (O3 policy review), r204 (Dec 2 2026): O1 / O3 on the REST activity rows and the
-W1 REST cutoff marks, and the O3 entry-DTE question, RECORD only. Work items W2 / W5 of
+W1 REST cutoff marks, and the O3 entry-DTE question. W2 ON is accepted in r209; W5 remains RECORD only. Work items W2 / W5 of
 rollout/options-work-items-20261201/WORK_ITEMS.md; policy `options/policies/o3_activity_policy_v1.json`.
 
 Why
@@ -22,18 +22,18 @@ What it measures
    with O1 sources and with O1 + REST sources. A pair whose only failure is O3's own entry-DTE check counts as
    would-select for that band; every other check still decides. One `O3_DTE_REVIEW_RECORD` line per window (all
    variants that ran, the DTE histogram of the watched set).
-Nothing here changes a lane, a stored row, an evidence row, an identity, a package or an alert: the walks run in the
-O3 producer after today's pass (inside their own savepoint, like DQ5), and the pin read is a guarded read of X5's
-stored selection in a later native assembly.
+Under RECORD nothing here changes a lane, stored row, evidence row, identity, package or alert: the walks run after
+today's pass. Under W2 ON, O3 applies its REST sources and O1 applies only eligible newer rows from the pinned selection;
+that selection and those row identities join O1's native input identity.
 
 Switches (Options window role; both OFF by default; an invalid value or ON stops the service at start):
 | REALTIME_V3_O1_O3_REST_ACTIVITY OFF | nothing (no read, no line) |
 |                                 RECORD | 1 (a) + (b); needs REALTIME_V3_O1_O3_ACTIVITY_SHADOW and REALTIME_V3_OS_ACTIVITY_INPUT not OFF |
 | REALTIME_V3_O3_DTE_REVIEW       OFF | nothing |
 |                                 RECORD | 2 |
-The ON path of W2 is the shadow's own ON (`REALTIME_V3_O1_O3_ACTIVITY_SHADOW=ON`): built for O3 (the producer pins
-RB5's selection and its records take O1 + REST sources at O3's 7-30 DTE), refused at the window service's start
-until W2's acceptance.
+The ON path of W2 is the shadow's own ON (`REALTIME_V3_O1_O3_ACTIVITY_SHADOW=ON`): the producer pins RB5's selection
+and its records take O1 + REST sources at O3's 7-30 DTE. r209 accepts that paired ON configuration and wires the
+shadow's non-bound promotion legs into X5.
 """
 from __future__ import annotations
 
@@ -79,27 +79,29 @@ ON_NOT_BUILT = ("is RECORD only: the O1 / O3 decision path on REST activity is t
 class RecordMode(str, Enum):
     OFF = "OFF"
     RECORD = "RECORD"
+    ON = "ON"
 
 
-def _mode(setting: str, environ: Mapping[str, str] | None) -> RecordMode:
+def _mode(setting: str, environ: Mapping[str, str] | None, *, accept_on: bool) -> RecordMode:
     raw = (os.environ if environ is None else environ).get(setting)
     value = (raw or "").strip().upper() or RecordMode.OFF.value
-    if value == "ON":
-        raise ValueError(f"{setting} must be OFF or RECORD, not {raw!r}: {setting} {ON_NOT_BUILT}")
     try:
-        return RecordMode(value)
+        mode = RecordMode(value)
     except ValueError:
-        raise ValueError(f"{setting} must be OFF or RECORD, not {raw!r}") from None
+        raise ValueError(f"{setting} must be OFF, RECORD or ON, not {raw!r}") from None
+    if mode is RecordMode.ON and not accept_on:
+        raise ValueError(f"{setting} must be OFF or RECORD, not {raw!r}: {setting} {ON_NOT_BUILT}")
+    return mode
 
 
 def rest_activity_mode(environ: Mapping[str, str] | None = None) -> RecordMode:
-    """`REALTIME_V3_O1_O3_REST_ACTIVITY` (W2); unset or blank is OFF; ON and anything else raise."""
-    return _mode(REST_SETTING, environ)
+    """`REALTIME_V3_O1_O3_REST_ACTIVITY` (W2); unset or blank is OFF."""
+    return _mode(REST_SETTING, environ, accept_on=True)
 
 
 def dte_review_mode(environ: Mapping[str, str] | None = None) -> RecordMode:
     """`REALTIME_V3_O3_DTE_REVIEW` (W5); unset or blank is OFF; ON and anything else raise."""
-    return _mode(REVIEW_SETTING, environ)
+    return _mode(REVIEW_SETTING, environ, accept_on=False)
 
 
 def _or_off(reader: Callable[[], RecordMode]) -> RecordMode:
@@ -111,7 +113,12 @@ def _or_off(reader: Callable[[], RecordMode]) -> RecordMode:
 
 
 def rest_activity_on(environ: Mapping[str, str] | None = None) -> bool:
-    return _or_off(lambda: rest_activity_mode(environ)) is RecordMode.RECORD
+    return _or_off(lambda: rest_activity_mode(environ)) is not RecordMode.OFF
+
+
+def rest_activity_applied(environ: Mapping[str, str] | None = None) -> bool:
+    """True only for W2 ON; RECORD remains evidence-only."""
+    return _or_off(lambda: rest_activity_mode(environ)) is RecordMode.ON
 
 
 def dte_review_on(environ: Mapping[str, str] | None = None) -> bool:
@@ -213,18 +220,33 @@ def prepare_o3_activity_policy(environ: Mapping[str, str] | None = None) -> tupl
     policy; W2 RECORD needs RB5b's shadow (its rows) and RB5's selection (the pin) not OFF."""
     environment = os.environ if environ is None else environ
     rest, review = rest_activity_mode(environment), dte_review_mode(environment)
-    if rest is RecordMode.RECORD or review is RecordMode.RECORD:
+    if rest is not RecordMode.OFF or review is RecordMode.RECORD:
         load_policy()
-    if rest is RecordMode.RECORD:
+    if rest is not RecordMode.OFF:
         from .advanced_options_activity_input import OS_ACTIVITY_INPUT_SETTING, OSActivityInputMode, \
             os_activity_input_mode
         from .advanced_options_o1_o3_activity_shadow import SETTING as SHADOW_SETTING
 
         shadow = (environment.get(SHADOW_SETTING) or "").strip().upper()
-        if shadow in ("", "OFF"):
-            raise ValueError(f"{REST_SETTING}=RECORD needs {SHADOW_SETTING} RECORD (the window's activity rows)")
+        required_shadow = "ON" if rest is RecordMode.ON else "RECORD"
+        if shadow != required_shadow:
+            raise ValueError(
+                f"{REST_SETTING}={rest.value} needs {SHADOW_SETTING}={required_shadow} "
+                "(the window's activity rows)"
+            )
         if os_activity_input_mode(environment) is OSActivityInputMode.OFF:
-            raise ValueError(f"{REST_SETTING}=RECORD needs {OS_ACTIVITY_INPUT_SETTING} not OFF (the stored selection)")
+            raise ValueError(
+                f"{REST_SETTING}={rest.value} needs {OS_ACTIVITY_INPUT_SETTING} not OFF (the stored selection)"
+            )
+        if rest is RecordMode.ON:
+            from .options_rest_cutoff_quotes import (
+                SETTING as X5_SETTING,
+                RestCutoffQuotesMode,
+                rest_cutoff_quotes_mode,
+            )
+
+            if rest_cutoff_quotes_mode(environment) is not RestCutoffQuotesMode.RECORD:
+                raise ValueError(f"{REST_SETTING}=ON needs {X5_SETTING}=RECORD (the pinned cutoff quotes)")
     return rest, review
 
 
@@ -242,7 +264,8 @@ def log_o3_activity_policy_setting(rest: RecordMode, review: RecordMode, emit: C
     try:
         policy = load_policy()
         emit(SETTING_EVENT, {"rest_activity": rest.value, "dte_review": review.value, "settings": [
-            REST_SETTING, REVIEW_SETTING], "version": VERSION, "applied": False, "policy": policy.version,
+            REST_SETTING, REVIEW_SETTING], "version": VERSION, "applied": rest is RecordMode.ON,
+            "policy": policy.version,
             "policy_sha256": policy.sha256, "variants": [variant.name for variant in policy.variants]})
     except Exception:  # noqa: BLE001 - a setting line never stops the service (the start check already ran)
         pass
@@ -1095,6 +1118,8 @@ def record_o3_activity_policy(*, cutoff: datetime, window_id: str | None = None,
         state = dict(_WINDOW) if _WINDOW["key"] is not None and _WINDOW["key"][1] == cutoff.isoformat() else {}
         _WINDOW.update(key=None, producer=None, pin=None, pin_status=None, pin_reads=0, shadow=None)
         document = rest_activity_document(state, cutoff=cutoff, policy=policy)
+        mode = rest_activity_mode(environ)
+        document.update(mode=mode.value, applied=mode is RecordMode.ON)
         document["window_id"] = window_id
         if emit is not None:
             emit(REST_EVENT, document)
@@ -1114,6 +1139,7 @@ __all__ = [
     "is_rest_source", "label_candidates", "load_policy", "log_o3_activity_policy_setting", "note_producer", "o1_rest_gains",
     "o3_rest_gains", "only_dte", "participation_detected", "pick_source", "prefer_o1", "policy_from_document", "prepare_o3_activity_policy",
     "read_producer_activity_cursor", "record_o3_activity_policy", "reference_open_interest", "rest_activity_document",
-    "rest_activity_mode", "rest_activity_on", "rest_activity_sources", "run_review", "run_variants",
+    "rest_activity_applied", "rest_activity_mode", "rest_activity_on", "rest_activity_sources", "run_review",
+    "run_variants",
     "sources_by_contract", "variant_document",
 ]

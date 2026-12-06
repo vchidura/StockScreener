@@ -226,9 +226,8 @@ def _flat(price):
 def pattern_bounds(pattern: dict, interval: str) -> dict:
     """The upper and lower boundary of a forming pattern as (price at its last analyzed bar, slope per bar).
 
-    Triangles, wedges, pennants and flags: the fitted resistance and support lines. Head and shoulders and triple
-    top: the neckline below and the pattern's invalidation level above (an inverse head and shoulders, a triple bottom
-    and a cup and handle mirror it: the neckline / rim above, the invalidation level below)."""
+    Triangles, wedges, pennants and flags: the fitted resistance and support lines. Cup and handle: the rim above and
+    the invalidation level below."""
     kind = pattern.get("type")
     invalidation = pattern.get("invalidation_price")
     upper = lower = None
@@ -244,22 +243,6 @@ def pattern_bounds(pattern: dict, interval: str) -> dict:
             start_matches = support["points"][0]["time"] == pattern.get("start_time")
             lower = _sloped(support, interval, bars if start_matches else None)
             lower_role = "support"
-    elif kind == "HEAD_AND_SHOULDERS":
-        neck = _line(pattern, "neckline")
-        lower, lower_role = (_sloped(neck, interval) if neck else None), "neckline"
-        upper, upper_role = _flat(invalidation), "invalidation"
-    elif kind == "INVERSE_HEAD_AND_SHOULDERS":
-        neck = _line(pattern, "neckline")
-        upper, upper_role = (_sloped(neck, interval) if neck else None), "neckline"
-        lower, lower_role = _flat(invalidation), "invalidation"
-    elif kind == "TRIPLE_TOP":
-        neck = _line(pattern, "support")
-        lower, lower_role = (_sloped(neck, interval) if neck else None), "neckline"
-        upper, upper_role = _flat(invalidation), "invalidation"
-    elif kind == "TRIPLE_BOTTOM":
-        neck = _line(pattern, "resistance")
-        upper, upper_role = (_sloped(neck, interval) if neck else None), "neckline"
-        lower, lower_role = _flat(invalidation), "invalidation"
     elif kind == "CUP_AND_HANDLE":
         rim = _line(pattern, "rim")
         upper, upper_role = (_flat(rim["points"][-1]["price"]) if rim else None), "rim"
@@ -585,6 +568,13 @@ def _row_key(row):
     return "|".join(map(str, _pattern_key(row)))
 
 
+def _retired(row) -> bool:
+    """A row of a pattern type the detector no longer reports (Dec 5): it is not carried into the hold."""
+    from research.forming_patterns import RETIRED_PATTERN_TYPES
+
+    return (row.get("pattern") or {}).get("type") in RETIRED_PATTERN_TYPES
+
+
 def hold_items_from_publication(payload, *, generated_at, session) -> dict:
     """interval -> key -> (row, watch) from one stored Pattern Watch payload: its detected rows (with the carried watch
     when it has one) and its held rows. ON keeps the hold in the views (`watch` on each row, `held_results`); RECORD
@@ -597,6 +587,8 @@ def hold_items_from_publication(payload, *, generated_at, session) -> dict:
         carried = (state.get(interval) or {}).get("watch") or {}
         bucket = items.setdefault(interval, {})
         for row in view.get("results") or ():
+            if _retired(row):
+                continue
             key = _row_key(row)
             watch = row.get("watch") if in_views else carried.get(key)
             bucket[key] = (_stored_row(row),
@@ -604,6 +596,8 @@ def hold_items_from_publication(payload, *, generated_at, session) -> dict:
         held_rows = view.get("held_results") if in_views else (state.get(interval) or {}).get("held")
         waiting = (hold.get("waiting") or {}).get(interval)
         for held in (*(held_rows or ()), *(waiting or ())):
+            if _retired(held):
+                continue
             bucket.setdefault(_row_key(held), (_stored_row(held), _carried_watch(held["watch"])))
     return items
 

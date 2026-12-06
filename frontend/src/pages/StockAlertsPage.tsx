@@ -164,7 +164,7 @@ export default function StockAlertsPage() {
     trade_type: tradeType, combined: alertCombinedResults(params, requestedSource, view),
     run: view === 'latest' ? params.get('run') || undefined : undefined, search,
     interval: params.get('interval') || undefined, ...filters, sort, descending, offset, limit: 100 }
-  const query = useQuery({ queryKey: ['stock-alert-view', args], queryFn: () => getAlertView(args), enabled: view !== 'eod', refetchInterval: requestedSource === 'REPLAY' ? false : 30_000 })
+  const query = useQuery({ queryKey: ['stock-alert-view', args], queryFn: () => getAlertView(args), enabled: view !== 'eod' })
   const data = view === 'eod' ? undefined : query.data
   const source = data?.source || requestedSource
   const sourceLabel = source === 'REPLAY' ? 'Backtested history' : data?.combined ? 'Intraday + swing shadow' : data?.source_id === 'stock_ideas_forward_swing_v1' ? 'Swing shadow' : 'Forward shadow'

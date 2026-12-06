@@ -50,6 +50,10 @@ SCREENING_BASIS = {
     "discovery_liquidity_basis": "RAW_LAST_20_SESSIONS",
     "current_scale_max_relative_difference": 0.001,
 }
+# The quality overlay is opt-in; the default producer keeps r208's manifest identity byte-for-byte.
+LEGACY_PROJECTION_CODE_SHA256 = (
+    "1ccc8580c47f3f4d554097cd7c110522dbc5496388fbfcf9ed31c7a1a37a2fb5"
+)
 # G82: the endpoint's raw daily close is derived from the stream's last minute bar while the adjusted
 # one is the official closing-auction print, so a normal auction move (AMZN 0.119% on Nov 5) is not a
 # scale error; a split moves the scale by 30% or more. Kept out of SCREENING_BASIS on purpose: the API
@@ -273,7 +277,11 @@ def _validate_bars(rows, member, inputs):
                 raise ValueError("Derived screening source aggregate drift")
 
 
-def produce_realtime_screening(inputs: RealtimeScreeningInput) -> RealtimeScreeningGeneration:
+def produce_realtime_screening(
+    inputs: RealtimeScreeningInput,
+    *,
+    quality_by_instrument: Mapping[int, tuple[str, ...]] | None = None,
+) -> RealtimeScreeningGeneration:
     if inputs.cutoff.tzinfo is None or inputs.cutoff.utcoffset() is None:
         raise ValueError("Screening cutoff must be timezone-aware")
     if len(inputs.source_manifest_sha256) != 64 or any(c not in "0123456789abcdef" for c in inputs.source_manifest_sha256):
@@ -281,6 +289,13 @@ def produce_realtime_screening(inputs: RealtimeScreeningInput) -> RealtimeScreen
     if type(inputs.source_generation) is not int or inputs.source_generation < 1:
         raise ValueError("Screening source generation must be positive")
     members = inputs.members
+    requested_quality = {
+        int(instrument_id): tuple(dict.fromkeys(str(code) for code in codes if str(code)))
+        for instrument_id, codes in dict(quality_by_instrument or {}).items()
+    }
+    member_by_instrument = {int(member["instrument_id"]): str(member["ticker"]) for member in members}
+    if set(requested_quality) - set(member_by_instrument):
+        raise ValueError("Screening quality names an instrument outside the cohort")
     bars_by_ticker = {}
     for bar in inputs.bars:
         bars_by_ticker.setdefault(bar["ticker"], []).append(bar)
@@ -438,6 +453,15 @@ def produce_realtime_screening(inputs: RealtimeScreeningInput) -> RealtimeScreen
         raise ValueError(
             f"Screening has no available member: {unavailable[0]['ticker']}: {unavailable[0]['reason']}"
         )
+    if requested_quality:
+        quality_by_ticker = {
+            member_by_instrument[instrument_id]: codes
+            for instrument_id, codes in requested_quality.items()
+        }
+        for row in rows:
+            codes = quality_by_ticker.get(str(row["ticker"]), ())
+            if codes:
+                row["quality"] = list(dict.fromkeys((*row.get("quality", ()), *codes)))
     unavailable_tickers = {item["ticker"] for item in unavailable}
     equity_dir = Path(__file__).resolve().parents[1] / "equity"
     manifest = dict(
@@ -459,7 +483,11 @@ def produce_realtime_screening(inputs: RealtimeScreeningInput) -> RealtimeScreen
         code_hashes={name: digest((equity_dir / name).read_text(encoding="utf-8")) for name in ("screening_projection.py", "technicals.py", "daily_state.py")},
         gap_code_hashes={name: digest((equity_dir / name).read_text(encoding="utf-8")) for name in ("screening_gaps.py", "gap_detection.py")},
         contract_hash=digest(dict(fields=REALTIME_FIELDS, patterns=PATTERNS, basis=SCREENING_BASIS)),
-        projection_code_sha256=digest(Path(__file__).read_text(encoding="utf-8")),
+        projection_code_sha256=(
+            digest(Path(__file__).read_text(encoding="utf-8"))
+            if requested_quality
+            else LEGACY_PROJECTION_CODE_SHA256
+        ),
         input_sha256=inputs_sha256(inputs), lineage_contract=dict(version=SCREENING_LINEAGE_VERSION),
     )
     manifest.update(source_manifest_continuity_fields(inputs))

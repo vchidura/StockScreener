@@ -312,6 +312,7 @@ def _project_ticker_cycle(
     scope,
     should_stop,
     shards=None,
+    screening_quality_by_instrument=None,
 ):
     """Read-only half shared by compute and rehydration: load the inputs and project the cycle.
 
@@ -322,7 +323,21 @@ def _project_ticker_cycle(
     # charts. Unset: no depth is passed anywhere (today's calls, byte-identical). Recovery reads the same switch; a
     # switch changed between the two stages rebuilds another input and fails closed (CycleRehydrationMismatch).
     intraday_depth = intraday_history_depth()
-    depth = {} if intraday_depth is None else {"intraday_depth": intraday_depth}
+    projection_options = {
+        key: scope[key]
+        for key in ("complete_session_history",)
+        if key in scope
+    }
+    depth = (
+        {}
+        if intraday_depth is None
+        else {"intraday_depth": intraday_depth}
+    )
+    quality = (
+        {"screening_quality_by_instrument": screening_quality_by_instrument}
+        if screening_quality_by_instrument
+        else {}
+    )
     _projection_checkpoint(should_stop)
     if shards is not None:
         shards.prepare({**scope, **depth})
@@ -339,7 +354,14 @@ def _project_ticker_cycle(
         _projection_checkpoint(should_stop)
         if shards is not None:
             # Each worker loads its own members' calendar and fundamental rows.
-            projection = shards.project(inputs, state=state, should_stop=should_stop, **depth)
+            projection = shards.project(
+                inputs,
+                state=state,
+                should_stop=should_stop,
+                **quality,
+                **depth,
+                **projection_options,
+            )
         else:
             market_events, market_event_coverage = _load_ticker_calendar_inputs(
                 cursor, inputs.members, inputs.cutoff,
@@ -350,7 +372,10 @@ def _project_ticker_cycle(
             projection = project_realtime_ticker_workspace(
                 inputs, market_events=market_events, market_event_coverage=market_event_coverage,
                 fundamental_reports=fundamental_reports, fundamental_coverage=fundamental_coverage,
-                state=state, should_stop=should_stop, **depth,
+                state=state, should_stop=should_stop,
+                **quality,
+                **depth,
+                **projection_options,
             )
         _projection_checkpoint(should_stop)
         snapshots = projection.snapshots
@@ -441,7 +466,8 @@ def _split_cycle_pages(inputs, projection, *, stage, database=None, should_stop=
 
 def compute_realtime_ticker_cycle(
     compute_database: RealtimeProcessDatabase, *, state: TickerProjectionState | None = None,
-    loader=None, should_stop=None, split_pages=True, **scope,
+    loader=None, should_stop=None, split_pages=True, persist=True,
+    screening_quality_by_instrument=None, **scope,
 ) -> TickerCycle:
     """EQUITY_EVIDENCE half: load inputs, project (incrementally with `state`) and persist the
     evidence. Nothing is published. `loader` is the runner's long-lived `ScreeningInputLoader`
@@ -461,26 +487,34 @@ def compute_realtime_ticker_cycle(
         scope=scope,
         should_stop=should_stop,
         shards=shard_pool(),
+        **(
+            {"screening_quality_by_instrument": screening_quality_by_instrument}
+            if screening_quality_by_instrument
+            else {}
+        ),
     )
     _projection_checkpoint(should_stop)
     snapshots = projection.snapshots
     _verify_ticker_evidence_parity(projection)
-    for writes in _materialization_write_groups(projection, inputs):
-        for offset in range(0, len(writes), TICKER_EVIDENCE_CHUNK_SIZE):
-            _projection_checkpoint(should_stop)
-            with compute_database.transaction() as cursor:
-                persist_realtime_equity_materialization_batch_cursor(
-                    cursor, writes[offset:offset + TICKER_EVIDENCE_CHUNK_SIZE],
-                )
+    if persist:
+        for writes in _materialization_write_groups(projection, inputs):
+            for offset in range(0, len(writes), TICKER_EVIDENCE_CHUNK_SIZE):
+                _projection_checkpoint(should_stop)
+                with compute_database.transaction() as cursor:
+                    persist_realtime_equity_materialization_batch_cursor(
+                        cursor, writes[
+                            offset:offset + TICKER_EVIDENCE_CHUNK_SIZE
+                        ],
+                    )
     generation = projection.screening_generation
-    if generation is not None:
+    if generation is not None and persist:
         _projection_checkpoint(should_stop)
         _require_workspace_generation(inputs, snapshots, generation)
         with compute_database.transaction() as cursor:
             persist_screening_generation_cursor(cursor, generation)
         # Persisted: do not keep its megabytes of lineage alive until the publication half runs.
         projection = replace(projection, screening_generation=None)
-    if not split_pages:
+    if not split_pages or not persist:
         return TickerCycle(inputs, projection, summary, pattern_publication)
     _projection_checkpoint(should_stop)
     page_parts = _split_cycle_pages(inputs, projection, stage="compute", database=compute_database,
@@ -506,7 +540,7 @@ def _require_workspace_generation(inputs, snapshots, generation):
 
 def rehydrate_realtime_ticker_cycle(
     publication_database: RealtimeProcessDatabase, *, input_sha256: str, universe_sha256: str,
-    should_stop=None, **scope,
+    should_stop=None, screening_quality_by_instrument=None, **scope,
 ) -> TickerCycle:
     """PORTAL_PUBLISH recovery when the in-process hand-off is gone (a restart between the two stages).
 
@@ -528,6 +562,11 @@ def rehydrate_realtime_ticker_cycle(
         loader=None,
         scope=scope,
         should_stop=should_stop,
+        **(
+            {"screening_quality_by_instrument": screening_quality_by_instrument}
+            if screening_quality_by_instrument
+            else {}
+        ),
     )
     _projection_checkpoint(should_stop)
     if inputs_sha256(inputs) != input_sha256 or reference_set(inputs.members)["sha256"] != universe_sha256:
@@ -2812,6 +2851,22 @@ class RealtimeTickerWorkspaceRepository(_RealtimeCompatibilityRepository):
             snapshot_id=str(row["snapshot_id"]), payload_sha256=row["payload_sha256"],
         )
         return result
+
+    def raw_daily_bars(self, ticker, *, available_by, cohort_id, start):
+        """Dec 5 (user, Market Conditions expected moves): the final RTH daily bars (raw prices, as the option strikes
+        are) of one ticker from `start` to the cutoff, as chart points (time = bar start, OHLC). The instrument is the
+        current workspace publication's."""
+        from .equity_bar_repository import load_bar_range_cursor
+        from .ticker_references import chart_points
+
+        cutoff = _utc(available_by, "available_by")
+        payload = self._snapshot(ticker, cutoff, cohort_id, None, "current", strict_snapshot=False)
+        instrument_id = int(payload["_chart_source"]["instrument_id"])
+        with self._cursor() as cursor:
+            self._begin(cursor)
+            loaded = load_bar_range_cursor(cursor, instrument_ids=(instrument_id,), interval="1d",
+                                           basis="RAW_UNADJUSTED", start=_utc(start, "start"), end=cutoff)
+        return chart_points(loaded.get(instrument_id, ()))
 
     def raw_five_minute_bars(self, ticker, *, available_by, cohort_id, start):
         """Nov 30 (user, Market Board index band): the final RTH 5-minute bars (raw prices) of one ticker with

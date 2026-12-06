@@ -77,7 +77,9 @@ test('the header shows one market panel and no page-specific status items', () =
   assert.match(panel, /const sessionClose = useMarketSessionClose\(realtimeOnly\)/)
   assert.match(panel, /const open = realtimeOnly && marketSessionOpen\(publication, new Date\(\), sessionClose\)/)
   assert.match(panel, /const closed = historical \|\| \(realtimeOnly && !open\)/)
-  assert.match(panel, /context\.mode \?\? \(closed \? 'Session close' : realtimeOnly \? 'Real-Time' : 'Research'\)/)
+  assert.match(panel, /publication\?\.status === 'CLOSING_PENDING'/)
+  assert.match(panel, /closingPending \? 'Closing pending'/)
+  assert.match(panel, /context\.mode \?\? \(closingPending \? 'Closing pending' : closed \? 'Session close' : realtimeOnly \? 'Real-Time' : 'Research'\)/)
   // A date in the address that is the newest session is not a past session.
   const historical = shell.slice(shell.indexOf('function useHistoricalSelection'), shell.indexOf('function HeaderMarketPanel'))
   assert.match(historical, /date !== sessions\[sessions\.length - 1\]/)

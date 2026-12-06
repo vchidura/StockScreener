@@ -8,7 +8,7 @@ from typing import Mapping
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from options.discovery import OI_CHANGE_CONTRACT_FILTERS, EligibleChainQuery
+from options.discovery import OPTIONAL_CONTRACT_FIELDS, EligibleChainQuery
 from options.domain import ContractType, OptionContractSnapshot
 
 
@@ -46,8 +46,9 @@ def query_stored_eligible_chain(
     request = contract.model_validate(request.model_dump())
     from options.screens import derive_screen_fields
 
-    # Derived fields (day premium) exist for every stored row, whichever producer stored it.
-    rows = tuple(row if "day_premium" in row else {**row, **derive_screen_fields(row)} for row in rows)
+    # Derived fields (day premium, spread) exist for every stored row, whichever producer stored it.
+    rows = tuple(row if "day_premium" in row and "spread_fraction" in row else {**row, **derive_screen_fields(row)}
+                 for row in rows)
     requested = [request.underlyer] if request.underlyer else list(underlyers)
     if any(symbol not in underlyers for symbol in requested):
         return dict(available=False, reason="UNDERLYING_NOT_CONFIGURED",
@@ -59,8 +60,9 @@ def query_stored_eligible_chain(
 
     def numeric_value(row, field):
         exact = (filter_values or {}).get(str(row.get("snapshot_id")), {})
-        # A row from a producer that does not compare with the previous session has no open interest change: no value.
-        value = exact.get(field, row.get(field) if field in OI_CHANGE_CONTRACT_FILTERS else row[field])
+        # A row from a producer that does not compare with the previous session has no open interest change, and an
+        # underlying without IV history has no IV rank: no value.
+        value = exact.get(field, row.get(field) if field in OPTIONAL_CONTRACT_FIELDS else row[field])
         return Decimal(str(value)) if value is not None else None
 
     filtered = []

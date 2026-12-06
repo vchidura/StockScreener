@@ -68,6 +68,48 @@ for name in STATE_FIELDS:
 for name in SHORT_MOMENTUM_FIELDS:
     FIELDS[name].update(introduced_in=FIELD_SET_VERSION, skip_sessions=21,
                         lookback_sessions=FIELDS[name]["warmup_sessions"] - 1)
+# Dec 6 (user, screener rebuild): context fields. They are not part of the stored screening publication (its manifest
+# fixes the field contract); the API joins them to the rows of the session it reads, from stored data it already
+# serves: the Stocks Research board (indicators, 52-week range, bias, active setups), the dated security reference
+# (sector, market cap) and the published earnings calendars. A row whose source is missing, stale or for another
+# session has no value and says why. New comparisons are not enabled for rules that use them.
+CONTEXT_VERSION = "screening_context_v1"
+# Dec 6 (user): the fields realtime/screening_live.py overlays with the running session's 1-minute bars.
+LIVE_FIELDS = ("price", "change", "volume")
+SECTORS = ["Communication Services", "Consumer Discretionary", "Consumer Staples", "Energy", "Financials",
+           "Health Care", "IT - Semiconductors & Hardware", "IT - Software & Services", "Industrials", "Materials",
+           "Real Estate", "Utilities"]
+
+
+def context_field(label, group, unit, warmup, source, *, kind="number", options=None):
+    spec = field(label, group, unit, warmup, kind=kind, options=options, source=source)
+    spec.update(context=CONTEXT_VERSION, price_basis="RESEARCH_DAILY_BARS" if source == "stock_research_board" else "NOT_PRICE")
+    return spec
+
+
+CONTEXT_FIELDS = {
+    "return_5": context_field("5-day change", "Momentum", "fraction", 6, "stock_research_board"),
+    "return_20": context_field("20-day change", "Momentum", "fraction", 21, "stock_research_board"),
+    "return_60": context_field("60-day change", "Momentum", "fraction", 61, "stock_research_board"),
+    "rsi_14": context_field("RSI (14)", "Momentum", "index", 15, "stock_research_board"),
+    "adx_14": context_field("ADX (14)", "Trend", "index", 28, "stock_research_board"),
+    "atr_pct_14": context_field("ATR % (14)", "Volatility", "fraction", 15, "stock_research_board"),
+    "range_position_52w": context_field("Position in 52-week range", "Trend", "fraction", 252, "stock_research_board"),
+    "from_high_52w": context_field("% from 52-week high", "Trend", "fraction", 252, "stock_research_board"),
+    "bias": context_field("Direction bias", "Setups", "category", 200, "stock_research_board", kind="category",
+                          options=["LONG_BIAS", "LEANING_LONG", "MIXED", "LEANING_SHORT", "SHORT_BIAS"]),
+    "active_setup": context_field("Active setup", "Setups", "category", 2, "stock_research_board", kind="category",
+                                  options=["LONG", "SHORT", "BOTH", "NONE"]),
+    "sector": context_field("Sector", "Company & calendar", "category", 0, "security_reference", kind="category",
+                            options=SECTORS),
+    "market_cap": context_field("Market cap", "Company & calendar", "USD", 0, "security_reference"),
+    "earnings_in_days": context_field("Days to earnings", "Company & calendar", "days", 0, "earnings_calendar"),
+    "earnings_window": context_field("Next earnings", "Company & calendar", "category", 0, "earnings_calendar",
+                                     kind="category",
+                                     options=["NEXT_7_DAYS", "DAYS_8_30", "NOT_IN_30_DAYS"]),
+}
+FILTER_FIELDS = {**FIELDS, **CONTEXT_FIELDS}
+
 PATTERNS = {
     "bullish_engulfing": dict(label="Bullish engulfing", direction=1),
     "bearish_engulfing": dict(label="Bearish engulfing", direction=-1),
@@ -130,7 +172,7 @@ class Filter(StrictModel):
 
     @model_validator(mode="after")
     def valid_filter(self):
-        spec = FIELDS.get(self.field)
+        spec = FILTER_FIELDS.get(self.field)
         if spec is None:
             raise ValueError("Unsupported screening field")
         if spec["type"] == "number":
@@ -251,7 +293,7 @@ class Query(StrictModel):
 
     @model_validator(mode="after")
     def supported_sort(self):
-        if self.sort not in {"ticker", *FIELDS}:
+        if self.sort not in {"ticker", *FILTER_FIELDS}:
             raise ValueError("Unsupported sort field")
         return self
 
@@ -334,7 +376,7 @@ def gap_summary(context, predicate):
 
 
 def evaluate(row, predicate):
-    explanations = evaluate_conditions(row["values"], row.get("missing", {}), predicate.filters, FIELDS)
+    explanations = evaluate_conditions(row["values"], row.get("missing", {}), predicate.filters, FILTER_FIELDS)
     if predicate.patterns:
         observations = []
         for selected in predicate.patterns:
@@ -419,7 +461,7 @@ def new_membership(row, prior, predicate, current_lineage, prior_lineage):
         return "UNAVAILABLE", "SOURCE_LINEAGE_UNAVAILABLE"
     if "bar_lineage" in current_lineage and "bar_lineage" in prior_lineage:
         return _head_membership(state, row, prior, current_lineage, prior_lineage)
-    warmup = max([GAP_WINDOW if predicate.gap is not None else 2] + [FIELDS[condition.field]["warmup_sessions"] for condition in predicate.filters])
+    warmup = max([GAP_WINDOW if predicate.gap is not None else 2] + [FILTER_FIELDS[condition.field]["warmup_sessions"] for condition in predicate.filters])
     current_bars, prior_bars = current_lineage.get("bars", []), prior_lineage.get("bars", [])
     if current_lineage.get("historical_price_basis") == "PROVIDER_SPLIT_ADJUSTED":
         if prior_lineage.get("historical_price_basis") != current_lineage["historical_price_basis"]:
@@ -455,6 +497,11 @@ def query_generation(generation, request, previous=None):
     availability = comparison_status(generation, previous)
     if request.predicate.hourly is not None:
         availability = "HOURLY_COMPARISON_NOT_ENABLED"
+    elif any(condition.field in CONTEXT_FIELDS for condition in request.predicate.filters):
+        availability = "CONTEXT_COMPARISON_NOT_ENABLED"
+    elif (generation.get("live") or {}).get("status") == "LIVE" and any(condition.field in LIVE_FIELDS for condition in request.predicate.filters):
+        # Dec 6 (user): price / change / volume are the running session's; the previous session has no such values.
+        availability = "LIVE_COMPARISON_NOT_ENABLED"
     if availability == "READY" and request.predicate.gap is not None and (generation.get("gap_contract") != previous.get("gap_contract") or generation.get("gap_code_hashes") != previous.get("gap_code_hashes")):
         availability = "INCOMPATIBLE_PUBLICATIONS"
     prior_rows = {row["security_id"]: row for row in previous["rows"]} if availability == "READY" else {}

@@ -6,7 +6,7 @@ import axios from 'axios'
 export interface PortalPublicationIdentity {
   cohort_id: string
   session_date: string
-  status: 'CURRENT' | 'PRIOR_SESSION' | 'AWAITING_FIRST_RELEASE'
+  status: 'CURRENT' | 'PRIOR_SESSION' | 'AWAITING_FIRST_RELEASE' | 'CLOSING_PENDING'
   latest_session_date: string
   release_id: string | null
   cutoff: string | null
@@ -40,12 +40,13 @@ export const realtimeOptionsCohortId = (sessionDate?: string) =>
 export const realtimeOptionsReadsEnabled = () => identity?.options_reads_enabled === true
 export const usePortalIdentity = () => useSyncExternalStore(subscribe, snapshot)
 
-/** Returns true when a served cohort changed, so cached reads must be refetched. */
+/** Returns true when a served cohort or its pending close changed, so cached reads must be refetched. */
 export async function refreshPortalIdentity(signal?: AbortSignal): Promise<boolean> {
   const next = (await axios.get<PortalIdentity>(`${API_BASE_URL}/realtime/portal/current`, { signal, timeout: 15000 })).data
   const changed = identity !== null && (
     identity.equity?.cohort_id !== next.equity?.cohort_id
     || identity.options?.cohort_id !== next.options?.cohort_id
+    || (identity.equity?.status === 'CLOSING_PENDING' && next.equity?.status !== 'CLOSING_PENDING')
   )
   identity = next
   listeners.forEach(listener => listener())

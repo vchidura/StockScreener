@@ -12,12 +12,17 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from uuid import UUID
 
+import exchange_calendars
+
+from .session_close_run import MODE_ON, session_close_run_mode
+
 
 PORTAL_IDENTITY_CONTRACT = "realtime-portal-current-v1"
 PORTAL_IDENTITY_SESSION_LIMIT = 32
 CURRENT = "CURRENT"
 PRIOR_SESSION = "PRIOR_SESSION"
 AWAITING_FIRST_RELEASE = "AWAITING_FIRST_RELEASE"
+CLOSING_PENDING = "CLOSING_PENDING"
 
 
 def _utc(value: datetime, name: str) -> datetime:
@@ -104,6 +109,7 @@ _EQUITY_NAMES = (
     "cutoff",
     "release_session_date",
 )
+_EQUITY_CLOSE_NAMES = (*_EQUITY_NAMES, "session_close_published")
 _OPTIONS_NAMES = ("cohort_id", "release_id", "cutoff", "session_date")
 
 
@@ -115,11 +121,23 @@ def load_portal_identity_cursor(
     """Only desired-state cohorts are served; one-shot and diagnostic cohorts are
     reachable solely by naming them."""
     available = _utc(available_by, "available_by")
+    split_close = session_close_run_mode() == MODE_ON
+    close_status = (
+        ",EXISTS (SELECT 1 FROM rt.portal_releases AS closing "
+        "WHERE closing.cohort_id=snapshot.cohort_id "
+        "AND closing.provider_tier='MASSIVE_ADVANCED' "
+        "AND closing.release_class='SESSION_CLOSE' "
+        "AND closing.session_date=snapshot.session_date "
+        "AND closing.created_at<=%s) AS session_close_published "
+        if split_close
+        else " "
+    )
     cursor.execute(
         "SELECT snapshot.cohort_id::text AS cohort_id,snapshot.session_date,"
         "pointer.release_id::text AS release_id,pointer.cutoff,"
-        "pointer.session_date AS release_session_date "
-        "FROM rt.realtime_desired_session_snapshots AS snapshot "
+        "pointer.session_date AS release_session_date"
+        + close_status
+        + "FROM rt.realtime_desired_session_snapshots AS snapshot "
         "LEFT JOIN rt.portal_release_current AS pointer "
         "ON pointer.cohort_id=snapshot.cohort_id "
         "AND pointer.provider_tier='MASSIVE_ADVANCED' "
@@ -127,9 +145,15 @@ def load_portal_identity_cursor(
         "WHERE snapshot.materialized_at<=%s "
         "ORDER BY snapshot.session_date DESC,snapshot.materialized_at DESC,"
         "snapshot.cohort_id LIMIT %s",
-        (available, available, PORTAL_IDENTITY_SESSION_LIMIT),
+        (
+            *((available,) if split_close else ()),
+            available,
+            available,
+            PORTAL_IDENTITY_SESSION_LIMIT,
+        ),
     )
-    rows = tuple(_row(row, _EQUITY_NAMES) for row in cursor.fetchall())
+    equity_names = _EQUITY_CLOSE_NAMES if split_close else _EQUITY_NAMES
+    rows = tuple(_row(row, equity_names) for row in cursor.fetchall())
     session_cohorts: dict[str, UUID] = {}
     for row in rows:
         session_cohorts.setdefault(
@@ -151,17 +175,10 @@ def load_portal_identity_cursor(
                 latest_session_date=latest,
             )
             if published is None
-            else PortalPublicationIdentity(
-                cohort_id=UUID(str(published["cohort_id"])),
-                session_date=published["release_session_date"],
-                status=(
-                    CURRENT
-                    if published["session_date"] == latest
-                    else PRIOR_SESSION
-                ),
-                latest_session_date=latest,
-                release_id=UUID(str(published["release_id"])),
-                cutoff=_utc(published["cutoff"], "release cutoff"),
+            else _published_equity_identity(
+                published,
+                latest=latest,
+                split_close=split_close,
             )
         )
     # Options readers require an enabled read pin, so only a pinned release
@@ -204,6 +221,37 @@ def load_portal_identity_cursor(
         options,
         session_cohorts,
         options_session_cohorts,
+    )
+
+
+def _published_equity_identity(
+    published: Mapping[str, object],
+    *,
+    latest: date,
+    split_close: bool,
+) -> PortalPublicationIdentity:
+    cutoff = _utc(published["cutoff"], "release cutoff")
+    status = (
+        CURRENT
+        if published["session_date"] == latest
+        else PRIOR_SESSION
+    )
+    if status == CURRENT and split_close:
+        close = exchange_calendars.get_calendar("XNYS").session_close(
+            str(published["session_date"])
+        ).to_pydatetime()
+        if (
+            cutoff >= close
+            and not published["session_close_published"]
+        ):
+            status = CLOSING_PENDING
+    return PortalPublicationIdentity(
+        cohort_id=UUID(str(published["cohort_id"])),
+        session_date=published["release_session_date"],
+        status=status,
+        latest_session_date=latest,
+        release_id=UUID(str(published["release_id"])),
+        cutoff=cutoff,
     )
 
 

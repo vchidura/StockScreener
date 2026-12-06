@@ -8,6 +8,7 @@ export interface FieldSpec {
 export interface PatternSpec { label: string; direction: -1 | 0 | 1; interval: '1d'; state: 'OCCURRENCE'; source: string; version: string }
 export interface ScreeningCatalog {
   version: string; fields: Record<string, FieldSpec>; patterns: Record<string, PatternSpec>; deferred: Record<string, string>
+  context?: { version: string; fields: string[]; comparison: string }
   publications: { generation: string; session: string; observed_at: string; fields?: string[] }[]; status: string
   gaps?: { version: typeof GAP_VERSION; interval: '1d'; max_formation_age: number; warmup_sessions: number; fields: Record<string, FieldSpec> } | null
   hourly?: { version: typeof HOURLY_VERSION; interval: '1h'; fields: Record<string, FieldSpec> } | null
@@ -42,8 +43,21 @@ export interface GapEpisode {
   values: { direction: string; state: string; formation_age: number; fill_fraction: number; price_location: string; distance_fraction: number }
 }
 export interface GapDetails { generation: string; security_id: string; session: string; source_cutoff: string; status: string; reason: string; episode_count: number; matching_episodes: GapEpisode[] }
+export interface ScreeningLive { version: string; status: 'LIVE' | 'NO_LIVE_BARS' | 'LIVE_READ_FAILED' | 'PUBLICATION_CURRENT' | 'SESSION_CLOSED'; fields: string[]; session?: string; base_session?: string; as_of?: string | null; covered?: number; total?: number }
+
+/** Dec 6 (user): what the results bar says about live values; null when nothing needs saying (no session running). */
+export function liveNotice(live: ScreeningLive | undefined, timeLabel: (iso: string) => string): { tone: 'live' | 'warn'; text: string } | null {
+  if (!live || live.status === 'SESSION_CLOSED' || live.status === 'PUBLICATION_CURRENT') return null
+  const base = live.base_session ? `the ${live.base_session} close` : 'the last close'
+  if (live.status === 'LIVE') return { tone: 'live', text: `Live: price, % change and volume as of ${live.as_of ? timeLabel(live.as_of) : 'the latest minute'} ET (final 1-minute bars, ${live.covered}/${live.total} stocks); every other field is from ${base}. Refresh for newer prices.` }
+  return { tone: 'warn', text: `Live prices unavailable (${live.status === 'NO_LIVE_BARS' ? 'no 1-minute bars stored yet this session' : 'the 1-minute read failed'}); price, % change and volume are from ${base}.` }
+}
+
 export interface ScreeningResult {
-  generation: { generation: string; daily_generation?: string; session: string; market_time: string; observed_at: string; source_cutoff: string; source_publication_id: string; source_publication_status?: string; source_selected_members?: number; source_unavailable_members?: Array<{ ticker: string; security_id: string; status: string }>; rank_population: number; expected_members: number; field_coverage: Record<string, number>; pattern_coverage: Record<string, number>; capture_mode: string; action_coverage: string; persistence_status: string; hourly_source?: HourlySource; hourly_coverage?: Record<string, number> }
+  generation: { generation: string; daily_generation?: string; session: string; market_time: string; observed_at: string; source_cutoff: string; source_publication_id: string; source_publication_status?: string; source_selected_members?: number; source_unavailable_members?: Array<{ ticker: string; security_id: string; status: string }>; rank_population: number; expected_members: number; field_coverage: Record<string, number>; pattern_coverage: Record<string, number>; capture_mode: string; action_coverage: string; persistence_status: string; hourly_source?: HourlySource; hourly_coverage?: Record<string, number>
+    context?: { version: string; coverage: Record<string, number>; research_session: string | null; research_status: string; earnings_status: string; earnings_as_of: string | null }
+    // Dec 6 (user): price / change / volume from the running session's final 1-minute bars (backend screening_live).
+    live?: ScreeningLive }
   rows: ScreeningRow[]; matched_count: number; unknown_count: number; nonmatch_count: number; universe_count: number; predicate_hash: string; stale: boolean
   result_count?: number; new_only?: boolean
   hourly_stale?: boolean
@@ -54,7 +68,9 @@ export const screeningDetailGroups = [
   { title: 'Snapshot', fields: ['price', 'change', 'volume', 'instrument_type'] },
   { title: 'Trend and location', fields: ['discovery_state', 'discovery_trend', 'vs_ema20', 'vs_ema50', 'vs_sma200', 'vs_prior_high20'] },
   { title: 'Momentum', fields: ['momentum_12_1', 'momentum_6_1', 'momentum_3_1', 'momentum_percentile'] },
-  { title: 'Liquidity and risk', fields: ['dollar_volume_20', 'relative_volume_20', 'realized_volatility_21'] },
+  { title: 'Liquidity and risk', fields: ['dollar_volume_20', 'relative_volume_20', 'realized_volatility_21', 'atr_pct_14'] },
+  { title: 'Indicators and range', fields: ['rsi_14', 'adx_14', 'return_5', 'return_20', 'return_60', 'from_high_52w', 'range_position_52w', 'bias', 'active_setup'] },
+  { title: 'Company and calendar', fields: ['sector', 'market_cap', 'earnings_window', 'earnings_in_days'] },
 ] as const
 
 export function screeningDetailFacts(row: Pick<ScreeningRow, 'values' | 'missing'>, catalog: Pick<ScreeningCatalog, 'fields'>) {
@@ -62,9 +78,9 @@ export function screeningDetailFacts(row: Pick<ScreeningRow, 'values' | 'missing
     const spec = catalog.fields[field]
     const value = row.values[field]
     const label = field === 'relative_volume_20' ? 'Daily relative volume (20-session)' : spec?.label || field.replace(/_/g, ' ')
-    return { field, label, value: formatValue(value, spec),
+    return { field, label, value: field === 'market_cap' ? formatMarketCap(value) : formatValue(value, spec),
       missing: value == null ? row.missing[field] || 'UNAVAILABLE' : null, tone: screeningValueClass(field, value) }
-  }).filter(fact => fact.field in catalog.fields) }))
+  }).filter(fact => fact.field in catalog.fields) })).filter(group => group.facts.length)
 }
 
 export function dailyCoverageNotice(generation?: Pick<ScreeningResult['generation'], 'session' | 'expected_members' | 'source_publication_status' | 'source_selected_members' | 'source_unavailable_members'>): string | null {
@@ -87,6 +103,8 @@ export function newComparisonReason(reason?: string): string {
     PRIOR_SESSION_UNAVAILABLE: 'Previous expected session is unavailable', INCOMPATIBLE_PUBLICATIONS: 'Publication contracts are not comparable',
     REVISION_POLICY_UNAVAILABLE: 'Source revisions cannot be compared under this policy',
     HOURLY_COMPARISON_NOT_ENABLED: 'New comparison is not enabled for hourly-filtered rules',
+    CONTEXT_COMPARISON_NOT_ENABLED: 'New comparison is not enabled for rules on indicators, sector or earnings',
+    LIVE_COMPARISON_NOT_ENABLED: 'New comparison is not enabled for live price, change or volume rules during the session',
   } as Record<string, string>)[reason || ''] || 'New comparison unavailable'
 }
 
@@ -103,6 +121,21 @@ export function hourlyContextTiming(dailyTime: string | undefined, source: Hourl
 export const emptyPredicate = (): Predicate => ({ version: SCREENING_VERSION, universe: 'CONFIGURED_TRACKED_EQUITIES', interval: '1d', filters: [], patterns: [], pattern_mode: 'ANY' })
 export const emptyDraft = (): Draft => ({ fields: {}, patterns: [], pattern_mode: 'ANY' })
 export const DEFAULT_COLUMNS = ['ticker', 'price', 'change', 'volume']
+
+// Dec 6 (user, screener rebuild).
+/** Removed from the panel (Dec 6 review): still valid in saved and built-in screens, shown as retired chips. */
+export const STOCK_RETIRED_FIELDS = ['momentum_3_1', 'realized_volatility_21'] as const
+
+/** Display names; the stored catalog labels stay as published (they are part of the publication contract). */
+export const STOCK_FIELD_LABELS: Record<string, string> = {
+  price: 'Price', change: '% change (1 day)', volume: 'Volume', relative_volume_20: 'Relative volume (20d)',
+  dollar_volume_20: 'Avg $ volume (20d)', instrument_type: 'Stocks or funds',
+  vs_ema20: '% from EMA20', vs_ema50: '% from EMA50', vs_sma200: '% from SMA200', vs_prior_high20: '% from 20-day high',
+  momentum_12_1: '12-1 momentum', momentum_percentile: '12-1 momentum rank', momentum_6_1: '6-1 momentum',
+  momentum_3_1: '3-1 momentum', realized_volatility_21: 'Realized volatility (21d)',
+  discovery_state: 'Daily state', discovery_trend: 'Daily trend', patterns: 'Candles', gap: 'Daily gap', hourly: 'Hourly (1h)',
+}
+
 
 export function hasDraftFilter(input?: Draft['fields'][string]): boolean {
   return !!input && (input.min.trim() !== '' || input.max.trim() !== '' || input.values.length > 0)
@@ -147,6 +180,20 @@ const fieldHelp: Record<FieldHelpScope, Record<string, ScreeningFieldHelp>> = {
     discovery_trend: { purpose: 'Keep a shortlist aligned with a chosen broad daily direction before adding more specific price, gap or hourly conditions.', title: 'Daily discovery trend', meaning: 'Up, Down, or Mixed according to the existing daily discovery trend calculation.', note: 'A derived category, not a slope, strength score or prediction. It shares the original discovery state\'s 253-session, price and liquidity eligibility requirements.' },
     patterns: { purpose: 'Flag recent candle formations for chart review alongside trend and price location. A candle observation alone does not confirm a reversal.', title: 'Candle occurrences', meaning: 'Candlestick observations detected on completed daily bars, such as engulfing candles, hammer, shooting star and doji.', note: 'These are occurrences, not active setups or verified trade signals. Any/All/None applies to the selected observations; unavailable pattern data is not the same as a known absence.' },
     gaps: { purpose: 'Find stocks near a recent gap zone and distinguish remaining gaps from completed fills, so you can review meaningful price levels.', title: 'Daily gap context', meaning: 'Opening gaps formed within 0-20 trading sessions. An up gap opens at least 1% above the prior high; a down gap opens at least 1% below the prior low.', note: 'All gap conditions must match the same episode. The summary selects the matching episode nearest its fixed zone edge, then the youngest, then episode ID. Fill percentage and current distance to the zone measure different things.' },
+    rsi_14: { purpose: 'Find stretched or washed-out names and check momentum without leaving the screen.', title: 'RSI (14)', meaning: "Wilder's 14-session Relative Strength Index of daily closes, 0 to 100.", formula: '100 - 100 / (1 + average gain / average loss), Wilder smoothing over 14 sessions', example: 'Below 30 is commonly read as oversold, above 70 as overbought.', note: 'Computed by Stocks Research from the stored daily bars of the same session. A reading, not a reversal signal.' },
+    adx_14: { purpose: 'Separate trending names from range-bound ones before applying trend filters.', title: 'ADX (14)', meaning: 'Average Directional Index over 14 sessions: how strong the trend is, not its direction.', example: 'Above 25 is usually read as trending; below 20 as weak or ranging.', note: 'From Stocks Research, same session as the screen. Direction comes from the moving-average filters or the daily trend.' },
+    atr_pct_14: { purpose: 'Size expectations and stops: how far the stock typically moves in a day, as a share of its price.', title: 'ATR % (14)', meaning: 'Average True Range over 14 sessions divided by the latest close.', formula: 'Wilder ATR(14) / close x 100', example: '3% on a $100 stock is about $3 of typical daily range.', note: 'Past range, not a forecast. From Stocks Research, same session as the screen.' },
+    return_5: { purpose: 'Spot the last week\'s movers.', title: '5-day change', meaning: 'Close-to-close change over the last 5 sessions.', formula: '(Close / close 5 sessions ago - 1) x 100', note: 'Price change only; dividends are not included.' },
+    return_20: { purpose: 'Spot the last month\'s movers.', title: '20-day change', meaning: 'Close-to-close change over the last 20 sessions.', formula: '(Close / close 20 sessions ago - 1) x 100', note: 'Price change only; dividends are not included.' },
+    return_60: { purpose: 'Check the quarter\'s move.', title: '60-day change', meaning: 'Close-to-close change over the last 60 sessions.', formula: '(Close / close 60 sessions ago - 1) x 100', note: 'Price change only; dividends are not included.' },
+    from_high_52w: { purpose: 'Find names near their highs or deep in a drawdown.', title: '% from 52-week high', meaning: 'Distance of the close below the highest high of the last 252 sessions.', formula: '(Close / 252-session high - 1) x 100', example: '-5% means 5% below the 52-week high; 0% is at the high.', note: 'Uses the stored daily bars; never positive.' },
+    range_position_52w: { purpose: 'Place the close inside its yearly range at a glance.', title: 'Position in 52-week range', meaning: 'Where the close sits between the 252-session low (0%) and high (100%).', formula: '(Close - 52w low) / (52w high - 52w low) x 100', note: 'A location, not a trend.' },
+    bias: { purpose: 'Keep the shortlist on one side using the same read as Stocks Research.', title: 'Direction bias', meaning: 'Long bias, Leaning long, Mixed, Leaning short or Short bias: the Stocks Research summary of trend, momentum and strength readings.', note: 'A summary of the readings, not a recommendation or a forecast.' },
+    active_setup: { purpose: 'Find names where one of the daily strategy scanners has an active setup.', title: 'Active setup', meaning: 'Whether any daily strategy (gaps, fair value gaps, moving averages, momentum, bearish, Fibonacci) has an active long or short setup on this session.', note: 'From the recorded strategy states. Open Stocks Research or the ticker page for which strategy it is.' },
+    sector: { purpose: 'Narrow the list to one or a few sectors.', title: 'Sector', meaning: 'The sector in the dated security reference as of the screen time.', note: 'Funds have no sector.' },
+    market_cap: { purpose: 'Keep to large, mid or small companies.', title: 'Market cap', meaning: 'Market capitalization in the dated security reference as of the screen time, in USD.', note: 'Refreshed with the reference data, not intraday. Funds have none.' },
+    earnings_window: { purpose: 'Avoid or target names reporting soon.', title: 'Next earnings', meaning: 'Next 7 days, 8-30 days, or Not in 30 days, counted in calendar days from the screen\'s session.', note: 'From the published earnings calendars. "Not in 30 days" is said only where the calendar covers 30 days; otherwise the value is unknown, never "none". Funds have no earnings.' },
+    earnings_in_days: { purpose: 'Sort by how soon earnings come.', title: 'Days to earnings', meaning: 'Calendar days from the screen\'s session to the next scheduled earnings, up to 60 days.', note: 'Empty when none is scheduled in the covered window.' },
     hourly: { purpose: 'Check recent completed-hour price action alongside the last completed daily trend. This is delayed context, not a live quote or reversal confirmation.', title: 'Hourly context (1h)', meaning: 'Completed hourly close, last-bar change, distance from a 20-bar EMA and that EMA\'s percentage change over three bars.', note: 'The hourly publisher pairs newer completed hours with an unchanged daily anchor; both source times are displayed. Older snapshots can remain frozen at their daily cutoff. The final regular-session slot can be 30 minutes. New comparisons remain unavailable for hourly-filtered rules.' },
   },
   hourly: {
@@ -245,9 +292,11 @@ export function hourlyObservedBehavior(row: Pick<ScreeningRow, 'values' | 'hourl
 export function screeningColumnGroup(field: string, spec?: Pick<FieldSpec, 'group'>): string {
   if (['ticker', 'instrument_type', 'price', 'change'].includes(field)) return 'Stock & price'
   if (['volume', 'dollar_volume_20', 'relative_volume_20'].includes(field)) return 'Liquidity & activity'
-  if (['momentum_12_1', 'momentum_6_1', 'momentum_3_1', 'momentum_percentile'].includes(field)) return 'Momentum'
-  if (['vs_ema20', 'vs_ema50', 'vs_sma200', 'discovery_trend'].includes(field)) return 'Trend'
-  if (['discovery_state', 'patterns', 'gaps', 'hourly', 'hourly_behavior'].includes(field)) return 'Setups & context'
+  if (['momentum_12_1', 'momentum_6_1', 'momentum_3_1', 'momentum_percentile', 'rsi_14', 'return_5', 'return_20', 'return_60'].includes(field)) return 'Momentum'
+  if (['vs_ema20', 'vs_ema50', 'vs_sma200', 'discovery_trend', 'adx_14', 'from_high_52w', 'range_position_52w', 'vs_prior_high20'].includes(field)) return 'Trend'
+  if (['realized_volatility_21', 'atr_pct_14'].includes(field)) return 'Volatility'
+  if (['discovery_state', 'patterns', 'gaps', 'hourly', 'hourly_behavior', 'bias', 'active_setup'].includes(field)) return 'Setups & context'
+  if (['sector', 'market_cap', 'earnings_window', 'earnings_in_days'].includes(field)) return 'Company & calendar'
   return spec?.group || 'Other'
 }
 
@@ -265,7 +314,8 @@ export function screeningColumnPresets(catalog: ScreeningCatalog | undefined, sc
   const fixed = constantScreeningColumns(predicate)
   const presets = {
     screen: { label: 'Screen default', columns: screenColumns },
-    overview: { label: 'Overview', columns: DEFAULT_COLUMNS },
+    overview: { label: 'Overview', columns: [...DEFAULT_COLUMNS, ...OVERVIEW_CONTEXT_COLUMNS] },
+    indicators: { label: 'Indicators', columns: ['ticker', 'price', 'change', 'rsi_14', 'adx_14', 'atr_pct_14', 'return_20', 'from_high_52w', 'bias'] },
     trend: { label: 'Trend', columns: ['ticker', 'price', 'discovery_state', 'discovery_trend', 'vs_ema20', 'vs_ema50', 'vs_sma200'] },
     momentum: { label: 'Momentum', columns: ['ticker', 'price', 'change', 'momentum_12_1', 'momentum_percentile', 'relative_volume_20'] },
     liquidity: { label: 'Liquidity', columns: ['ticker', 'price', 'volume', 'dollar_volume_20', 'relative_volume_20', 'realized_volatility_21'] },
@@ -285,9 +335,12 @@ export interface BuiltInScreen extends ScreenLayout {
 }
 
 const momentumColumns = ['ticker', 'price', 'momentum_12_1', 'momentum_percentile', 'dollar_volume_20', 'relative_volume_20']
+/** Dec 6: columns a screen shows when the catalog serves them (context fields); never a reason to mark it unavailable. */
+export const OVERVIEW_CONTEXT_COLUMNS = ['relative_volume_20', 'rsi_14', 'from_high_52w', 'sector', 'earnings_window']
+const optionalColumns = new Set(OVERVIEW_CONTEXT_COLUMNS.filter(column => column !== 'relative_volume_20'))
 const builtInScreens: BuiltInScreen[] = [
   { id: 'all', name: 'All equities', group: 'DEFAULT', summary: 'All eligible common stocks, ETFs and ETVs.', qualification: 'Current field-level universe',
-    predicate: emptyPredicate(), sort: { field: 'ticker', descending: false }, columns: DEFAULT_COLUMNS, unavailable: null },
+    predicate: emptyPredicate(), sort: { field: 'ticker', descending: false }, columns: [...DEFAULT_COLUMNS, ...OVERVIEW_CONTEXT_COLUMNS], unavailable: null },
   { id: 'leaders', name: 'Long interest', group: 'DEFAULT', summary: 'Top 10% momentum percentile; 12-1 return >= 0.01%; price >= $5; prior average dollar volume >= $20M.', qualification: 'Current daily recipe, not the former discovery cohort',
     predicate: { ...emptyPredicate(), filters: [{ field: 'price', min: 5 }, { field: 'dollar_volume_20', min: 20_000_000 }, { field: 'momentum_percentile', min: .9 }, { field: 'momentum_12_1', min: .0001 }] },
     sort: { field: 'momentum_12_1', descending: true }, columns: momentumColumns, unavailable: null },
@@ -327,7 +380,7 @@ export function getBuiltInScreens(catalog: ScreeningCatalog | undefined, search 
   const query = search.trim().toLowerCase()
   return structuredClone(builtInScreens).filter(screen => `${screen.name} ${screen.summary}`.toLowerCase().includes(query)).map(screen => {
     if (screen.unavailable) return screen
-    const required = new Set([...(screen.predicate?.filters.map(filter => filter.field) || []), ...screen.columns.filter(column => !['ticker', 'patterns', 'hourly'].includes(column)), ...(screen.sort.field === 'ticker' ? [] : [screen.sort.field])])
+    const required = new Set([...(screen.predicate?.filters.map(filter => filter.field) || []), ...screen.columns.filter(column => !['ticker', 'patterns', 'hourly'].includes(column) && !optionalColumns.has(column)), ...(screen.sort.field === 'ticker' ? [] : [screen.sort.field])])
     const hourly = screen.predicate?.hourly
     const hourlyUnavailable = !!hourly && (catalog?.hourly?.version !== HOURLY_VERSION || catalog.hourly.interval !== '1h'
       || hourly.filters.some(filter => !catalog.hourly!.fields[filter.field]?.versions.includes(SCREENING_VERSION) || catalog.hourly!.fields[filter.field]?.interval !== '1h'))
@@ -335,7 +388,7 @@ export function getBuiltInScreens(catalog: ScreeningCatalog | undefined, search 
       : [...required].some(field => !catalog.fields[field]?.versions.includes(SCREENING_VERSION)) ? 'Required fields are not supported by this daily screening catalog.'
       : hourlyUnavailable ? 'Requires compatible published hourly context and fields.' : null
     const fixed = constantScreeningColumns(screen.predicate || undefined)
-    return { ...screen, columns: screeningColumns(screen.columns.filter(column => !fixed.includes(column))), unavailable }
+    return { ...screen, columns: screeningColumns(screen.columns.filter(column => !fixed.includes(column) && (!optionalColumns.has(column) || !!catalog?.fields[column]))), unavailable }
   })
 }
 
@@ -414,7 +467,7 @@ export function removeDraftFilter(draft: Draft, field: string): Draft {
   return { ...draft, fields: Object.fromEntries(Object.entries(draft.fields).filter(([key]) => key !== field)) }
 }
 
-const signedScreeningFields = new Set(['change', 'momentum_12_1', 'momentum_6_1', 'momentum_3_1', 'vs_ema20', 'vs_ema50', 'vs_sma200', 'vs_prior_high20'])
+const signedScreeningFields = new Set(['change', 'momentum_12_1', 'momentum_6_1', 'momentum_3_1', 'vs_ema20', 'vs_ema50', 'vs_sma200', 'vs_prior_high20', 'return_5', 'return_20', 'return_60', 'from_high_52w'])
 
 export function screeningValueClass(field: string, value: unknown): string {
   if (!signedScreeningFields.has(field) || typeof value !== 'number' || !Number.isFinite(value) || value === 0) return ''
@@ -423,15 +476,30 @@ export function screeningValueClass(field: string, value: unknown): string {
 
 export function formatValue(value: number | string | null | undefined, spec?: Pick<FieldSpec, 'unit'>): string {
   if (value == null) return 'Unavailable'
-  if (typeof value === 'string') return ({ CS: 'Common stock', ETF: 'ETF', ETV: 'ETV', PULLBACK: 'Pullback', BOUNCE: 'Bounce', RESUMING_UP: 'Resuming up', RESUMING_DOWN: 'Resuming down', TRENDING: 'Trending', MIXED: 'Mixed', UP: 'Up', DOWN: 'Down', OPEN: 'Open', PARTIALLY_FILLED: 'Partially filled', FILLED: 'Filled', SAME_SESSION_FADE: 'Formation-session fade', FAILED: 'Failed at current close', ABOVE: 'Above', INSIDE: 'Inside', BELOW: 'Below' } as Record<string, string>)[value] || value
+  if (typeof value === 'string') return ({ LONG_BIAS: 'Long bias', LEANING_LONG: 'Leaning long', LEANING_SHORT: 'Leaning short', SHORT_BIAS: 'Short bias', LONG: 'Long', SHORT: 'Short', BOTH: 'Long and short', NONE: 'None', NEXT_7_DAYS: 'Next 7 days', DAYS_8_30: '8-30 days', NOT_IN_30_DAYS: 'Not in 30 days', CS: 'Common stock', ETF: 'ETF', ETV: 'ETV', PULLBACK: 'Pullback', BOUNCE: 'Bounce', RESUMING_UP: 'Resuming up', RESUMING_DOWN: 'Resuming down', TRENDING: 'Trending', MIXED: 'Mixed', UP: 'Up', DOWN: 'Down', OPEN: 'Open', PARTIALLY_FILLED: 'Partially filled', FILLED: 'Filled', SAME_SESSION_FADE: 'Formation-session fade', FAILED: 'Failed at current close', ABOVE: 'Above', INSIDE: 'Inside', BELOW: 'Below' } as Record<string, string>)[value] || value
   const numeric = spec?.unit === 'fraction' ? value * 100 : value
-  return numeric.toLocaleString('en-US', { maximumFractionDigits: 2 }) + (spec?.unit === 'fraction' ? '%' : spec?.unit === 'ratio' ? 'x' : '')
+  return numeric.toLocaleString('en-US', { maximumFractionDigits: spec?.unit === 'index' ? 1 : spec?.unit === 'days' || spec?.unit === 'shares' ? 0 : 2 }) + (spec?.unit === 'fraction' ? '%' : spec?.unit === 'ratio' ? 'x' : spec?.unit === 'days' ? 'd' : '')
 }
 
-export function filterLabel(filter: ScreeningFilter, catalog: ScreeningCatalog): string {
+/** Dec 6: market cap as $1.2T / $45.3B / $820M. */
+export function formatMarketCap(value: unknown): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'Unavailable'
+  const [divisor, suffix] = value >= 1e12 ? [1e12, 'T'] : value >= 1e9 ? [1e9, 'B'] : value >= 1e6 ? [1e6, 'M'] : [1, '']
+  return `$${(value / divisor).toLocaleString('en-US', { maximumFractionDigits: divisor === 1 ? 0 : 1 })}${suffix}`
+}
+
+/** Dec 6: the name a field shows in the panel, chips and columns (the catalog's published label otherwise). */
+export function screeningLabel(field: string, catalog?: Pick<ScreeningCatalog, 'fields'>): string {
+  return STOCK_FIELD_LABELS[field] || catalog?.fields[field]?.label || field.replace(/_/g, ' ')
+}
+
+/** `scope` 'nested': a gap or hourly condition (its own field names, published labels). */
+export function filterLabel(filter: ScreeningFilter, catalog: ScreeningCatalog, scope: 'daily' | 'nested' = 'daily'): string {
   const spec = catalog.fields[filter.field]
-  if (filter.values?.length) return `${spec.label}: ${filter.values.map(value => formatValue(value)).join(', ')}`
-  return `${spec.label}: ${filter.min == null ? 'any' : formatValue(filter.min, spec)} to ${filter.max == null ? 'any' : formatValue(filter.max, spec)}`
+  const label = scope === 'daily' ? screeningLabel(filter.field, catalog) : spec.label
+  const show = (value: number) => filter.field === 'market_cap' ? formatMarketCap(value) : formatValue(value, spec)
+  if (filter.values?.length) return `${label}: ${filter.values.map(value => formatValue(value)).join(', ')}`
+  return `${label}: ${filter.min == null ? 'any' : show(filter.min)} to ${filter.max == null ? 'any' : show(filter.max)}`
 }
 
 export function downloadText(text: string, filename: string, type: string) {
@@ -601,7 +669,12 @@ export function mergeDefinitions(workspace: ScreenWorkspace, imported: SavedScre
   for (const screen of imported) {
     const index = screens.findIndex(existing => existing.id === screen.id)
     if (index >= 0 && conflict === 'REPLACE') screens[index] = screen
-    else screens.push(index >= 0 ? { ...screen, id: crypto.randomUUID(), name: `${screen.name.slice(0, 73)} (copy)` } : screen)
+    const added = index >= 0 ? { ...screen, id: crypto.randomUUID(), name: `${screen.name.slice(0, 73)} (copy)` } : screen
+    if (index >= 0 && conflict === 'REPLACE') continue
+    // Dec 6 (user): names stay unique; an imported name already in use gets a number.
+    let name = added.name, number = 2
+    while (screens.some(existing => existing.id !== added.id && existing.name.trim().toLowerCase() === name.trim().toLowerCase())) name = `${added.name.slice(0, 74)} (${number++})`
+    screens.push({ ...added, name })
   }
   if (screens.length > 100) throw new Error('Browser library is limited to 100 screens')
   return { ...workspace, screens }

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Eraser, Layers, ScanLine, TrendingUp, X } from 'lucide-react'
+import { ChevronDown, ChevronUp, Eraser, Layers, ScanLine, TrendingUp, X } from 'lucide-react'
 import {
   createChart,
   IChartApi,
@@ -35,7 +35,7 @@ import {
 } from '../services/api'
 import { getStockContext } from '../services/stockContext'
 import { TickerEquityContext } from './EquityContextPanels'
-import { formingPatternRead } from '../utils/formingPatterns'
+import { formingPatternRead, isShownPattern } from '../utils/formingPatterns'
 
 import {
   INFO,
@@ -88,7 +88,7 @@ import {
   trendTone,
 } from './ticker/tickerShared'
 import { NO_TREND_ADX, trendLabel } from './setupPresentation'
-import { buildTradePlan, evaluatePlan } from './ticker/tickerPlan'
+import { MAX_STOP_PCT, buildTradePlan, evaluatePlan } from './ticker/tickerPlan'
 import PriceLadder, { type LadderBadge, type LadderRow } from './ticker/PriceLadder'
 import { Abbr, AbbreviationLegend, TIMEFRAME_TERMS } from './ticker/tickerGlossary'
 import { VolumeFlowRead } from './ticker/VolumeFlow'
@@ -260,7 +260,7 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
   const patternErrorMessage = formatTickerReadError(patternError, publication?.session)
   const channelErrorMessage = formatTickerReadError(channelError, publication?.session)
   const channelReadVisible = showPriceChannel && !(chartReadError && channelError?.message === chartReadError.message)
-  const availablePatterns = patternSupported ? chartPatterns?.patterns ?? [] : []
+  const availablePatterns = patternSupported ? (chartPatterns?.patterns ?? []).filter(isShownPattern) : []
   const displayedPatterns = useMemo(() => selectChartPatterns(availablePatterns, interval, patternSelection),
     [availablePatterns, interval, patternSelection])
   const selectedPatternChoice = parsePatternChoice(patternSelection)
@@ -342,7 +342,12 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
   const stockContext = !equityContextError && equityContext?.rows.length === 1 ? equityContext.rows[0] : null
 
   const techSide = tradeSetup ? sideOfBias(tradeSetup.direction.bias) : null
-  const plan = tradeSetup ? buildTradePlan(tradeSetup) : null
+  // Dec 5 (user): during the session the plan follows the live price (newer than the analysis) and also reads the
+  // multi-timeframe confluence zones; see buildTradePlan.
+  const plan = tradeSetup ? buildTradePlan(tradeSetup, {
+    livePrice: latestQuote?.price ?? null, liveAsOf: latestQuote?.as_of ?? null, liveTradeDate: latestQuote?.trade_date ?? null,
+    setupMarketTime: setupReadMetrics?.market_time ?? null, zones: multiSetup?.confluence_zones ?? null,
+  }) : null
 
   useEffect(() => {
     intervalRef.current = interval
@@ -996,27 +1001,19 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
             aria-label="Chart interval"
             value={interval}
             onChange={(e) => handleChartIntervalChange(e.target.value)}
+            title="Chart interval (bar length)"
           >
-            <option value="1m">1 Minute</option>
-            <option value="5m">5 Minutes</option>
-            <option value="15m">15 Minutes</option>
-            <option value="30m">30 Minutes</option>
-            <option value="1h">1 Hour</option>
+            <option value="1m">1 min</option>
+            <option value="5m">5 min</option>
+            <option value="15m">15 min</option>
+            <option value="30m">30 min</option>
+            <option value="1h">1 hour</option>
             <option value="1d">Daily</option>
             <option value="1wk">Weekly</option>
             <option value="1mo">Monthly</option>
           </select>
-          <button type="button" className="tk-action" onClick={handleRefresh} disabled={loading || setupLoading}>
-            {loading ? 'Loading…' : 'Refresh'}
-          </button>
-          <button
-            type="button"
-            className="tk-toggle"
-            aria-expanded={!chartCollapsed}
-            onClick={() => setChartOverrides(current => ({ ...current, [view]: !chartCollapsed }))}
-          >
-            {chartCollapsed ? 'Show chart' : 'Hide chart'}
-          </button>
+          {/* Dec 6 (user): no Refresh here; the header's refresh reloads every read of the page (the publication included).
+              Hide chart is an icon at the right end of this row, so the close and period stats fit on one line. */}
           {/* Nov 13 (user): no "Developing candle" pill; the developing bar still draws on the chart, and the close and
               period stats stay on the interval row. */}
           {visibleChartData.length > 0 && (
@@ -1028,8 +1025,9 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                   {/* The price and its day change take the change's colour: green up, red down. */}
                   <strong style={Number.isFinite(priceChange) ? { color: priceChange >= 0 ? POS : NEG } : undefined}>
                     {money(displayPrice)}
+                    {/* Dec 6 (user): the dollar change after the price, then the percent, as Stocks Research shows it. */}
                     {Number.isFinite(priceChangePercent) && (
-                      <small>{` ${priceChangePercent >= 0 ? '+' : ''}${priceChangePercent.toFixed(2)}%`}</small>
+                      <small>{Number.isFinite(priceChange) ? ` ${priceChange >= 0 ? '+' : '−'}${money(Math.abs(priceChange))}` : ''}{` (${priceChangePercent >= 0 ? '+' : ''}${priceChangePercent.toFixed(2)}%)`}</small>
                     )}
                   </strong>
                 </div>
@@ -1038,15 +1036,24 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                 { label: 'Period high', value: `$${Math.max(...visibleChartData.map(d => d.high)).toFixed(2)}`, color: POS },
                 { label: 'Period low', value: `$${Math.min(...visibleChartData.map(d => d.low)).toFixed(2)}`, color: NEG },
                 { label: 'Avg vol', value: `${(visibleChartData.reduce((s, d) => s + d.volume, 0) / visibleChartData.length / 1000000).toFixed(2)}M`, color: undefined },
-                { label: 'Bars', value: `${visibleChartData.length}`, color: undefined },
               ].map(stat => (
-                <div key={stat.label}>
+                <div key={stat.label} title={`Over the ${visibleChartData.length} bars on the chart`}>
                   <span>{stat.label}</span>
                   <strong style={stat.color ? { color: stat.color } : undefined}>{stat.value}</strong>
                 </div>
               ))}
             </div>
           )}
+          <button
+            type="button"
+            className="tk-collapse"
+            aria-expanded={!chartCollapsed}
+            aria-label={chartCollapsed ? 'Show chart' : 'Hide chart'}
+            title={chartCollapsed ? 'Show chart' : 'Hide chart'}
+            onClick={() => setChartOverrides(current => ({ ...current, [view]: !chartCollapsed }))}
+          >
+            {chartCollapsed ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronUp size={15} aria-hidden="true" />}
+          </button>
         </div>
 
       {/* Chart */}
@@ -1665,13 +1672,21 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                       <Pill text={verdict.label} tone={verdict.tone} solid />
                     </div>
                     <span style={{ fontSize: '0.72rem', color: MUTED }}>
-                      Nearest technical stop and first target on {INTERVAL_NOUN[setupInterval] ?? setupInterval} bars
+                      Stop beyond 1 ATR · target at the first {isLong ? 'strong resistance' : 'strong support'} (else 2R), on {INTERVAL_NOUN[setupInterval] ?? setupInterval} levels
+                      {plan.anchor === 'LIVE' ? ' · from the live price' : ''}
                       {analysis.snapped ? ` · nearest published to the ${interval} chart` : ''}
                     </span>
                   </div>
 
                   <div style={{ padding: '0.9rem 0.85rem 0.5rem' }}>
                     <TickerEquityContext context={equityContextError ? null : equityContext} />
+                    {/* Dec 5: a plan wider than MAX_STOP_PCT is not drawn; its stop and target would be far from anything to act on. */}
+                    {plan.riskPct > MAX_STOP_PCT ? (
+                      <p style={{ margin: '0.25rem 0 0.5rem', fontSize: '0.78rem', color: INK }}>
+                        No usable {INTERVAL_NOUN[setupInterval] ?? setupInterval} plan: one ATR on these bars is {plainPct(((tradeSetup?.technicals.atr ?? 0) / plan.entry) * 100)} of the price,
+                        so the nearest stop beyond normal noise is {plainPct(plan.riskPct)} away. A daily or shorter interval gives a plan to act on.
+                      </p>
+                    ) : <>
                     <div style={{ display: 'flex', justifyContent: 'space-between', gap: '1rem', marginBottom: '0.5rem' }}>
                       {isLong
                         ? endCap(plan.stop, 'Stop', NEG, plan.stopLabel, 'left')
@@ -1708,7 +1723,7 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                         textAlign: 'center',
                         whiteSpace: 'nowrap',
                       }}>
-                        <div style={LABEL}>Entry · last close</div>
+                        <div style={LABEL}>{plan.anchor === 'LIVE' ? 'Entry · live price' : 'Entry · last close'}</div>
                         <div style={{ fontSize: '1rem', fontWeight: 700, color: INK }}>{money(plan.entry)}</div>
                       </div>
                       {nowPct !== null && (
@@ -1727,6 +1742,14 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                       )}
                     </div>
 
+                    {plan.published && (
+                      // Dec 5 (user): the plan as published at the analysis close, and what the price has done to it since.
+                      <div style={{ fontSize: '0.72rem', color: plan.published.status === 'STOP_CROSSED' ? NEG : plan.published.status === 'TARGET_REACHED' ? WARN : MUTED, marginBottom: '0.4rem' }}>
+                        Published at the {INTERVAL_NOUN[setupInterval] ?? setupInterval} close {money(plan.published.entry)}: stop {money(plan.published.stop)}, target {money(plan.published.target)}
+                        {' · '}{plan.published.status === 'STOP_CROSSED' ? 'the price has crossed that stop'
+                          : plan.published.status === 'TARGET_REACHED' ? 'the price has reached that target' : 'the price is still inside it'}
+                      </div>
+                    )}
                     <div style={{
                       display: 'flex', gap: '1.25rem', flexWrap: 'wrap',
                       fontSize: '0.72rem', color: MUTED,
@@ -1736,6 +1759,7 @@ function TickerDetail({ view, publication, readsEnabled = true, publicationLoadi
                       <span>Reward <strong style={{ color: POS }}>{money(plan.reward)}</strong> ({plainPct(plan.rewardPct)})</span>
                       <span>Ratio <strong style={{ color: INK }}>{plan.rr.toFixed(2)}R</strong></span>
                     </div>
+                    </>}
                   </div>
 
                   <div

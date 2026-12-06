@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -8,16 +9,20 @@ import pytest
 
 from test_advanced_options_control_plane import _plan as _control_plane
 from test_advanced_options_cycle import (
+    EVENT,
     NOW,
     _complete,
     _gate_and_receipt,
     _reference_repository,
 )
+from test_option_portal_adapter import _package, _policy
+from realtime.advanced_options_cycle import AdvancedOptionsNativeEvaluation
 from realtime.advanced_options_cycle import run_advanced_options_cycle
 from realtime.advanced_options_projection import (
     AdvancedOptionsAlertsPagePublication,
     AdvancedOptionsCanaryPublicationAuthorization,
     AdvancedOptionsPublicationAuthorization,
+    AdvancedOptionsPageSource,
     OPTIONS_PAGE_CONTRACTS,
     OPTIONS_PAGE_SNAPSHOT_TYPES,
     OPTIONS_PROJECTION_TYPES,
@@ -26,12 +31,14 @@ from realtime.advanced_options_projection import (
     authorize_advanced_options_canary_publication,
     authorize_advanced_options_publication,
     build_advanced_options_projection_batch,
+    _current_mark_row,
     build_advanced_options_publisher_handoff,
     load_advanced_options_page_release_cursor,
     load_advanced_options_page_source_cursor,
     persist_advanced_options_projection_cursor,
     read_advanced_options_projection_cursor,
 )
+from realtime.options_rest_cutoff_quotes import HOLD_FRESHNESS, HOLD_MONITORING
 from realtime.contracts import canonical_sha256
 from realtime.option_alert_projection import DetectorEvaluationQuery
 from realtime.orchestration_repository import OPTIONS_PORTAL_READY
@@ -56,6 +63,114 @@ def _cycle():
         reference_repository=_reference_repository(),
         build_id="p4-build",
     )
+
+
+def _selected_cycle():
+    control = _control_plane()
+    gate, receipt = _gate_and_receipt()
+    package = replace(
+        _package(_policy().policy_sha256),
+        cohort_id=control.cohort_id,
+    )
+    selected = AdvancedOptionsNativeEvaluation(
+        EVENT,
+        "SPY",
+        "SELECTED",
+        NOW,
+        {"native": "O1", "score": "1.0"},
+        package,
+    )
+    executors = {
+        detector: (
+            (lambda _context: _complete(selected))
+            if detector is DetectorFamily.O1
+            else (lambda _context: _complete())
+        )
+        for detector in control.manifest_policy.required_detectors
+        if detector is not DetectorFamily.O2
+    }
+    return control, run_advanced_options_cycle(
+        control_plane=control,
+        input_gate=gate,
+        input_receipt=receipt,
+        executors=executors,
+        cutoff=NOW,
+        reference_generation=7,
+        reference_repository=_reference_repository(),
+        build_id="p4-build",
+    ), package
+
+
+def test_an_unheld_mark_row_is_r208_shaped():
+    """With W1/W2 off nothing is held: the mark row has no hold key, so the page source hashes as in r208."""
+    mark = {"computed_at": NOW.isoformat(), "outcome": {"mark": "1.25"}}
+    r208_shape = {
+        "candidate_id": "c-1",
+        "computed_at": NOW.isoformat(),
+        "management_status": None,
+        "mark": "1.25",
+    }
+    assert _current_mark_row(("c-1", mark)) == r208_shape
+    assert _current_mark_row({"candidate_id": "c-1", "package_mark": mark}) == r208_shape
+    assert _current_mark_row(
+        {"candidate_id": "c-1", "package_mark": mark, "degraded_reason_codes": ["OTHER_CODE"]}
+    ) == r208_shape
+
+
+def test_rest_mark_holds_survive_evidence_projection_but_emit_no_alert_row():
+    control, cycle, package = _selected_cycle()
+    held_mark = _current_mark_row({
+        "candidate_id": str(package.candidate_id),
+        "package_mark": {
+            "computed_at": NOW.isoformat(),
+            "outcome": {},
+        },
+        "degraded_reason_codes": [HOLD_FRESHNESS, HOLD_MONITORING],
+    })
+    assert held_mark["publication_hold_reasons"] == (
+        HOLD_FRESHNESS,
+        HOLD_MONITORING,
+    )
+
+    written = []
+    batch = build_advanced_options_projection_batch(
+        control_plane=control,
+        cycle=cycle,
+        generated_at=NOW,
+        build_id="p4-build",
+        page_source=AdvancedOptionsPageSource(current_marks=(held_mark,)),
+    )
+    diagnostic = next(
+        snapshot for snapshot in batch.snapshots
+        if snapshot.snapshot_type == "OPTIONS_ALERTS"
+    )
+    alerts = next(
+        snapshot for snapshot in batch.snapshots
+        if snapshot.payload.get("artifact_kind") == "ALERTS"
+    )
+    assert diagnostic.payload["evaluations"] == []
+    assert diagnostic.payload["publication_holds"] == {
+        str(package.candidate_id): [HOLD_FRESHNESS, HOLD_MONITORING],
+    }
+    assert alerts.payload["alert_rows"] == []
+    held_evaluation = next(
+        row for row in alerts.payload["evaluation_rows"]
+        if row["candidate_id"] == str(package.candidate_id)
+    )
+    assert held_evaluation["publication_hold_reasons"] == [
+        HOLD_FRESHNESS,
+        HOLD_MONITORING,
+    ]
+
+    persist_advanced_options_projection_cursor(
+        MagicMock(),
+        batch,
+        snapshot_repository=lambda *_args: None,
+        session_alert_writer=lambda *_args, **kwargs: written.append(
+            kwargs["alert_rows"]
+        ),
+    )
+    assert written == [[]]
 
 
 def test_page_release_loader_uses_the_selected_release_identity():

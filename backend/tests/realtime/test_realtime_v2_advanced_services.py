@@ -1,5 +1,6 @@
 import importlib
 import inspect
+import json
 import os
 import re
 import shutil
@@ -768,6 +769,103 @@ def test_rendered_v3_profile_has_exactly_the_runtime_role_services():
     assert not any(
         name.startswith("realtime-v2-options-p8") for name in services
     )
+
+
+@pytest.mark.skipif(
+    shutil.which("docker") is None,
+    reason="the Docker CLI is required to render Compose",
+)
+def test_compose_config_passes_r209_switches_to_their_owning_services():
+    root = Path(__file__).resolve().parents[3]
+    sentinels = {
+        "REALTIME_V2_CLOSE_RECOVERY_BUDGET_SECONDS": "347",
+        "REALTIME_V2_SESSION_CLOSE_RUN": "RECORD",
+        "REALTIME_V3_0DTE_SELECTION_ANCHOR": "RECORD",
+        "REALTIME_V3_OPEN_SET_ASIDE": "RECORD",
+        "REALTIME_V3_OPEN_SET_ASIDE_MINUTES": "9",
+        "REALTIME_V3_REFERENCE_SET_ASIDE": "OFF",
+        "REALTIME_V3_OPTIONS_SESSION_BINDING": "RECORD",
+        "REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES": "RECORD",
+        "REALTIME_V3_REST_CUTOFF_MARK": "ON",
+        "REALTIME_V3_REST_CUTOFF_MARK_FEED": "RECORD",
+        "REALTIME_V3_OS_ACTIVITY_INPUT": "ON",
+        "REALTIME_V3_O1_O3_ACTIVITY_SHADOW": "ON",
+        "REALTIME_V3_O1_O3_REST_ACTIVITY": "ON",
+    }
+    completed = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "--file",
+            str(root / "docker-compose.realtime-v2.yml"),
+            "--profile",
+            ADVANCED_REALTIME_V3_COMPOSE_PROFILE,
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=root,
+        env={
+            **{
+                name: value
+                for name, value in os.environ.items()
+                if not name.startswith("COMPOSE_")
+                and name != "REALTIME_V2_TICKER_SET_ASIDE"
+            },
+            "REALTIME_V2_BACKEND_IMAGE": "sha256:" + "0" * 64,
+            "REALTIME_V2_DOCKER_SECRET_DIR": str(root),
+            **sentinels,
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    services = json.loads(completed.stdout)["services"]
+
+    def environment(service):
+        return services[service]["environment"]
+
+    for service in (
+        "realtime-v2-advanced-scheduler",
+        "realtime-v2-advanced-api",
+    ):
+        assert environment(service)["REALTIME_V2_CLOSE_RECOVERY_BUDGET_SECONDS"] == "347"
+        assert environment(service)["REALTIME_V2_SESSION_CLOSE_RUN"] == "RECORD"
+    for service in (
+        "realtime-v2-advanced-scheduler",
+        "realtime-v2-advanced-preparation",
+    ):
+        assert environment(service)["REALTIME_V2_TICKER_SET_ASIDE"] == "RECORD"
+
+    lifecycle = environment("realtime-v3-options-lifecycle")
+    for name in (
+        "REALTIME_V3_0DTE_SELECTION_ANCHOR",
+        "REALTIME_V3_OPEN_SET_ASIDE",
+        "REALTIME_V3_OPEN_SET_ASIDE_MINUTES",
+        "REALTIME_V3_REFERENCE_SET_ASIDE",
+    ):
+        assert lifecycle[name] == sentinels[name]
+    for service in (
+        "realtime-v3-options-scheduler",
+        "realtime-v3-options-p8-ingress",
+        "realtime-v3-options-p8-market-state",
+        "realtime-v3-options-p8-flow",
+    ):
+        assert environment(service)["REALTIME_V3_OPTIONS_SESSION_BINDING"] == "RECORD"
+
+    window = environment("realtime-v3-options-p8-window")
+    for name in (
+        "REALTIME_V3_OPTIONS_REST_CUTOFF_QUOTES",
+        "REALTIME_V3_REST_CUTOFF_MARK",
+        "REALTIME_V3_REST_CUTOFF_MARK_FEED",
+        "REALTIME_V3_OS_ACTIVITY_INPUT",
+        "REALTIME_V3_O1_O3_ACTIVITY_SHADOW",
+        "REALTIME_V3_O1_O3_REST_ACTIVITY",
+    ):
+        assert window[name] == sentinels[name]
 
 
 def test_process_environments_scope_provider_and_database_secrets():

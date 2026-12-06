@@ -93,8 +93,8 @@ test('the Flow page reads by its release and, on breadth, its chain capture', as
   assert.equal(flowWindowMs(envelope('2026-11-12T15:35:00Z', '2026-11-12T15:32:05Z')), at('2026-11-12T15:30:00Z'))
   assert.equal(flowWindowMs(envelope('2026-11-12T15:35:00Z', '2026-11-12T15:32:05Z', 'STREAM')), at('2026-11-12T15:35:00Z'))
   assert.equal(flowWindowMs(undefined), null)
-  assert.match(page, /refetchInterval: current => msUntilWindowRead\(Date\.now\(\), flowWindowMs\(current\.state\.data\), OPTIONS_FIRST_CHECK_MS,/)
-  assert.doesNotMatch(page, /refetchInterval: 60_000/)
+  // Dec 5 (user): the page no longer re-reads on its own (manual refresh); the window helpers stay for the ticker page.
+  assert.doesNotMatch(page, /refetchInterval/)
 })
 
 test('the ticker page wires the timing in', () => {
@@ -106,13 +106,6 @@ test('the ticker page wires the timing in', () => {
   assert.match(workspace, /marketWarning && !marketWindowBuilding\(Date\.now\(\), publication\?\.market_time\) \? marketWarning : null/)
 })
 
-test('Options Activity and Options Alerts follow the Options run like Flow (RF1, Nov 12)', () => {
-  const activity = read('pages/OptionsActivityPage.tsx')
-  assert.match(activity, /refetchInterval: current => msUntilWindowRead\(Date\.now\(\), flowWindowMs\(current\.state\.data\), OPTIONS_FIRST_CHECK_MS,/)
-  assert.doesNotMatch(activity, /refetchInterval: 60_000/)
-  const alerts = read('pages/OptionsAlertsPage.tsx')
-  assert.match(alerts, /const optionRunRefetch = [\s\S]{0,160}msUntilWindowRead\(Date\.now\(\), windowTimeMs\(current\.state\.data\?\.as_of\), OPTIONS_FIRST_CHECK_MS, 30_000\)/)
-  // The run inventory, the alert list and the evaluations list follow the run; only the schedule keeps its plain 30 s.
-  assert.equal((alerts.match(/refetchInterval: optionRunRefetch/g) || []).length, 4)
-  assert.equal((alerts.match(/refetchInterval: 30_000/g) || []).length, 2)
+test('Options Activity and Options Alerts read on load and on the header refresh only (Dec 5, user; was RF1 Nov 12)', () => {
+  for (const page of ['pages/OptionsActivityPage.tsx', 'pages/OptionsAlertsPage.tsx']) assert.doesNotMatch(read(page), /refetchInterval/, page)
 })

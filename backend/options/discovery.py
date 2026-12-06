@@ -48,12 +48,37 @@ def contract_filters(*, oi_change: bool = False) -> dict[str, dict]:
     """The Screener's filter and sort fields; the open interest change fields only when the caller serves them."""
     return {**CONTRACT_FILTERS, **OI_CHANGE_CONTRACT_FILTERS} if oi_change else CONTRACT_FILTERS
 
+
+# Dec 6 (user, screener rebuild): fields only the realtime Options Screener serves, kept out of CONTRACT_FILTERS (which
+# also builds SQL over stored columns in `contract_filter_sql`):
+#   spread_fraction  (ask - bid) / midpoint of the row's retained quote, derived per row (options/screens.py);
+#   iv_rank / iv_percentile  the underlying's 30-day at-the-money IV rank and percentile over 252 sessions
+#                    (realtime/index_volatility.py), the same value on every contract of that underlying. Only the
+#                    underlyings with that history carry a value (SPY, QQQ, IWM until the IV history backfill covers
+#                    the rest); every other row is null, so a bound on these fields leaves those rows out.
+SCREENER_EXTRA_FILTERS = {
+    "spread_fraction": {"label": "Bid/ask spread", "unit": "fraction", "minimum": 0},
+    "iv_rank": {"label": "IV rank", "unit": "fraction", "minimum": 0, "maximum": 1, "scope": "UNDERLYING"},
+    "iv_percentile": {"label": "IV percentile", "unit": "fraction", "minimum": 0, "maximum": 1, "scope": "UNDERLYING"},
+}
+# A row may lack these keys (a producer that does not derive them, or an underlying without IV history): no value.
+OPTIONAL_CONTRACT_FIELDS = frozenset({*OI_CHANGE_CONTRACT_FILTERS, *SCREENER_EXTRA_FILTERS})
+
+
+def screener_contract_filters(*, oi_change: bool = False) -> dict[str, dict]:
+    """The realtime Options Screener's catalog: the contract filters, its own fields, and the open interest change
+    fields when served."""
+    return {**CONTRACT_FILTERS, **SCREENER_EXTRA_FILTERS, **(OI_CHANGE_CONTRACT_FILTERS if oi_change else {})}
+
+
 ContractField = Literal[
     "calendar_dte", "model_mark", "spot", "absolute_delta", "local_iv", "local_gamma",
     "local_theta_per_day", "local_vega_per_vol_point", "otm_fraction", "day_volume",
     "open_interest", "volume_open_interest_ratio", "day_premium",
 ]
-OiChangeContractField = Literal[get_args(ContractField) + tuple(OI_CHANGE_CONTRACT_FILTERS)]  # type: ignore[valid-type]
+ScreenerContractField = Literal[get_args(ContractField) + tuple(SCREENER_EXTRA_FILTERS)]  # type: ignore[valid-type]
+OiChangeContractField = Literal[  # type: ignore[valid-type]
+    get_args(ContractField) + tuple(SCREENER_EXTRA_FILTERS) + tuple(OI_CHANGE_CONTRACT_FILTERS)]
 
 
 class ContractRange(BaseModel):
@@ -115,8 +140,20 @@ class EligibleChainQuery(BaseModel):
         return self
 
 
+class ScreenerContractRange(ContractRange):
+    specifications: ClassVar[Mapping[str, dict]] = screener_contract_filters()
+    field: ScreenerContractField
+
+
+class ScreenerEligibleChainQuery(EligibleChainQuery):
+    """The realtime Screener's request with REALTIME_V2_OPTIONS_SCREEN_OI_CHANGE off: the base query plus the
+    Screener's own fields (spread, IV rank, IV percentile)."""
+    filters: tuple[ScreenerContractRange, ...] = Field(default=(), max_length=len(ScreenerContractRange.specifications))
+    sort: ScreenerContractField = "day_volume"
+
+
 class OiChangeContractRange(ContractRange):
-    specifications: ClassVar[Mapping[str, dict]] = contract_filters(oi_change=True)
+    specifications: ClassVar[Mapping[str, dict]] = screener_contract_filters(oi_change=True)
     field: OiChangeContractField
 
 

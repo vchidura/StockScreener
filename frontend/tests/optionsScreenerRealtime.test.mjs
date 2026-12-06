@@ -15,7 +15,8 @@ test('Options Screener keeps its original catalog and explicit unavailable chain
   assert.match(library, /No complete active-policy option matrix was retained/)
   assert.match(library, /query\.data\?\.available === false \? 'Data unavailable'/)
   assert.match(library, /\['session_date', 'cohort_id', 'snapshot_id'\]/)
-  assert.match(library, /'screen', 'builtin', 'session_date', 'cohort_id', 'snapshot_id'/)
+  // Dec 6 (user, save flow): Apply lives in the workspace and keeps the opened screen, the new-screen flag and the pins.
+  assert.match(workspace, /'screen', 'builtin', 'new', 'session_date', 'cohort_id', 'snapshot_id'/)
   assert.doesNotMatch(workspace + library, /AdvancedOptionsV2|getAdvancedOptionsV2Projection/)
   assert.match(workspace, /<OptionsChainResults catalog=\{catalog\}/)
   // Nov 12 (user): a ticker opens its Options Flow.

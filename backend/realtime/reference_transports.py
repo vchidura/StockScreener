@@ -19,8 +19,10 @@ from market_events import (
 )
 from options.model_inputs import (
     TREASURY_CURVE_URL,
+    TREASURY_HISTORICAL_CSV_URL,
     TREASURY_YIELD_XML_URL,
     parse_treasury_curve,
+    treasury_historical_csv_parameters,
     parse_treasury_yield_xml,
 )
 from provider_endpoints import REST_BASE_URL, REST_HOSTS
@@ -536,6 +538,22 @@ class TreasuryReferenceTransport(_BoundedReferenceTransport):
             return response.body.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError("Treasury curve response is not UTF-8") from exc
+
+    def fetch_historical_csv(self, year: int) -> str:
+        """r209: one bounded request to the per-year CSV download (second historical source beside fetch_xml)."""
+        if year < 2000 or year > 2100:
+            raise ValueError("Treasury curve year is outside the supported range")
+        response = self._get(
+            TREASURY_HISTORICAL_CSV_URL.format(year=year),
+            treasury_historical_csv_parameters(year),
+            {"User-Agent": "StockScreener/1.0 realtime-reference"},
+        )
+        try:
+            return response.body.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "Treasury historical CSV response is not UTF-8"
+            ) from exc
 
     def fetch_feed(self, feed: str, year: int) -> "TreasuryFeedDocument":
         """r206: one bounded request to one Treasury curve document. An answer that is not a usable document of

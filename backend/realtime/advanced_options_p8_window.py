@@ -14,6 +14,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from options.config import load_valuation_policy
 from options.calendar import OptionExchangeCalendar
+from options.domain import MarkSource
 
 from .advanced_options_input import (
     AdvancedOptionsInputDependencyStatus,
@@ -455,26 +456,68 @@ def _flow_runtime_policy_sha256(
     ).policy_sha256()
 
 
-def _package_mark(package, marks, valuation_policy, cutoff):
+def _package_mark(package, marks, valuation_policy, cutoff, rest_marks=()):
     """The package's mark at the cutoff, or None when it cannot be marked (Nov 10: a package that cannot be marked,
     for a missing, stale or refused quote, is shown with an UNAVAILABLE mark instead of failing the whole window)."""
     mark_by_instrument = {row.instrument_id: row for row in marks}
+    rest_by_instrument = {
+        int(row.instrument_id): row
+        for row in rest_marks
+        if getattr(row, "instrument_id", None) is not None
+    }
+    rest_by_ticker = {
+        str(row.contract_ticker).strip().upper(): row
+        for row in rest_marks
+    }
+    stream_context = next(
+        (mark_by_instrument[leg.instrument_id] for leg in package.legs if leg.instrument_id in mark_by_instrument),
+        None,
+    )
     quotes = {}
+    chosen = []
     for leg in package.legs:
-        mark = mark_by_instrument.get(leg.instrument_id)
+        mark = (
+            mark_by_instrument.get(leg.instrument_id)
+            or rest_by_instrument.get(leg.instrument_id)
+            or rest_by_ticker.get(str(leg.contract_ticker).strip().upper())
+        )
         if mark is None:
             _LOGGER.warning(
                 "Options package %s not marked at %s: no mark for instrument %s",
                 package.candidate_id, cutoff.isoformat(), leg.instrument_id,
             )
             return None
+        if getattr(mark, "instrument_id", None) is None and hasattr(mark, "with_instrument"):
+            mark = mark.with_instrument(leg.instrument_id)
+        chosen.append(mark)
+        is_rest = str(getattr(mark, "mark_source", "")) == MarkSource.REST_CUTOFF.value
+        journal_generation = (
+            (
+                stream_context.journal_generation
+                if stream_context is not None
+                else uuid5(NAMESPACE_URL, f"stockscreener:rest-cutoff-journal:{mark.selection_sha256}")
+            )
+            if is_rest else mark.journal_generation
+        )
+        stream_session_id = (
+            (
+                stream_context.stream_session_id
+                if stream_context is not None
+                else uuid5(NAMESPACE_URL, f"stockscreener:rest-cutoff-session:{mark.selection_sha256}")
+            )
+            if is_rest else mark.stream_session_id
+        )
+        source_offset = (
+            leg.leg_index + 1
+            if is_rest else mark.source_offset
+        )
         quotes[mark.instrument_id] = MaterializedQuote(
-            journal_generation=mark.journal_generation,
-            stream_session_id=mark.stream_session_id,
+            journal_generation=journal_generation,
+            stream_session_id=stream_session_id,
             instrument_id=mark.instrument_id,
             provider_symbol=leg.contract_ticker,
             source_session=cutoff.date(),
-            source_sequence=mark.source_offset,
+            source_sequence=source_offset,
             source_timestamp=int(mark.market_time.timestamp() * 1000),
             source_timestamp_unit="ms",
             event_at=mark.market_time,
@@ -488,7 +531,7 @@ def _package_mark(package, marks, valuation_policy, cutoff):
             ask_exchange=302,
             quality="GOOD",
             reason_codes=(),
-            source_offset=mark.source_offset,
+            source_offset=source_offset,
             payload_sha256=mark.payload_sha256,
         )
     result = materialize_realtime_option_package_mark(
@@ -503,7 +546,68 @@ def _package_mark(package, marks, valuation_policy, cutoff):
             package.candidate_id, cutoff.isoformat(), ",".join(result.reason_codes),
         )
         return None
-    return result.mark
+    if not any(str(getattr(mark, "mark_source", "")) == MarkSource.REST_CUTOFF.value for mark in chosen):
+        return result.mark
+    evidence_batch_id = uuid5(
+        NAMESPACE_URL,
+        "stockscreener:rest-cutoff-package-mark:"
+        + str(package.candidate_id)
+        + ":"
+        + ":".join(str(mark.evidence_id) for mark in chosen),
+    )
+    outcome = replace(
+        result.mark.outcome,
+        observed_time=max(mark.observed_time for mark in chosen),
+        source_snapshot_ids=tuple(mark.evidence_id for mark in chosen),
+        source_batch_id=evidence_batch_id,
+        availability_flag="REST_CUTOFF_HELD",
+        quality_flags=tuple(dict.fromkeys((*result.mark.outcome.quality_flags, MarkSource.REST_CUTOFF.value))),
+    )
+    return replace(
+        result.mark,
+        computed_at=max(cutoff, *(mark.observed_time for mark in chosen)),
+        outcome=outcome,
+        evidence_batch_id=evidence_batch_id,
+        mark_evidence=tuple(chosen),
+    )
+
+
+def _rest_package_hold_reasons(package_mark) -> tuple[str, ...]:
+    """REST-marked packages carry explicit non-publication reasons until freshness and monitoring exist."""
+    from .options_rest_cutoff_quotes import rest_mark_publication_hold
+
+    return tuple(dict.fromkeys(
+        reason
+        for mark in (() if package_mark is None else package_mark.mark_evidence)
+        if str(getattr(mark, "mark_source", "")) == MarkSource.REST_CUTOFF.value
+        for reason in rest_mark_publication_hold(mark)
+    ))
+
+
+def _rest_mark_preflight_or_first(provider, native_candidate, *, first, window_id, loader=None):
+    """r209 W1 ON: the second assembly (after X5 pinned its quotes) carries the REST marks. A W1 or pin problem never
+    blocks the window: a second assembly that raises or is not READY keeps the first, READY one (no REST marks, so the
+    window runs as under RECORD) with one DEGRADED fault line."""
+    loader = PostgresAdvancedOptionsNativeInputLoader if loader is None else loader
+    try:
+        second = loader(provider, native_candidate).preflight()
+        if second.status is NativeInputPlanStatus.READY:
+            return second
+        reason = f"second preflight {getattr(second.status, 'value', second.status)}"
+    except Exception as error:  # noqa: BLE001 - W1 is an addition; the first preflight already passed
+        reason = f"second preflight raised {type(error).__name__}: {error}"
+    _LOGGER.warning(
+        "advanced_options_rest_cutoff_mark_fallback window_id=%s reason=%s kept=FIRST_PREFLIGHT",
+        window_id,
+        reason[:200],
+    )
+    try:
+        emit_fault(kind="REST_CUTOFF_MARK_FALLBACK", severity="DEGRADED", recoverable=True,
+                   action="FIRST_PREFLIGHT_KEPT", service="options-window", key="rest-cutoff-mark-fallback",
+                   message=reason[:300], context={"window_id": str(window_id)})
+    except Exception:  # noqa: BLE001 - the fault line never changes the window
+        pass
+    return first
 
 
 def _evidence_builder(
@@ -514,6 +618,7 @@ def _evidence_builder(
     valuation_policy,
     cutoff,
     control,
+    rest_marks=(),
 ):
     events, flow_observations = _flow_evidence(
         provider,
@@ -634,6 +739,7 @@ def _evidence_builder(
                 marks,
                 valuation_policy,
                 cutoff,
+                rest_marks,
             )
         )
         try:
@@ -693,6 +799,7 @@ def _evidence_builder(
         return build_flow_package_evidence_batch(cycle, tuple(values))
 
     def evidence(evaluation, package_mark, *extra_reasons):
+        rest_holds = _rest_package_hold_reasons(package_mark)
         return build_flow_package_evidence(
                 evaluation,
                 flow_observations=observations_for(evaluation),
@@ -729,6 +836,7 @@ def _evidence_builder(
                         else ()
                     ),
                     *extra_reasons,
+                    *rest_holds,
                 ),
             )
 
@@ -1250,6 +1358,17 @@ def build_and_run_p8_serial_window(
     # G106 W1 (Dec 2): the first assembly feeds REALTIME_V3_REST_CUTOFF_MARK=RECORD (OFF: not read).
     run_window_rest_cutoff_quotes(provider, native_candidate, window_id=binding.window_id, preflight=native_preflight)
     # --- end G106 X5 ---
+    # r209 W1 ON: X5's immutable pin now exists, so this assembly includes its REST marks in the native identity and
+    # lane admission. RECORD and OFF retain the first assembly exactly.
+    from .options_rest_cutoff_mark import RestCutoffMarkMode, rest_cutoff_mark_mode
+
+    if rest_cutoff_mark_mode() is RestCutoffMarkMode.ON:
+        native_preflight = _rest_mark_preflight_or_first(
+            provider,
+            native_candidate,
+            first=native_preflight,
+            window_id=binding.window_id,
+        )
     native_plan = freeze_advanced_options_native_input_plan(
         native_candidate,
         native_preflight,
@@ -1298,6 +1417,7 @@ def build_and_run_p8_serial_window(
             valuation_policy,
             cutoff,
             control,
+            rest_marks=native_preflight.rest_cutoff_marks,
         ),
         close_data_loader=lambda _context, _projection: (
             (_ for _ in ()).throw(

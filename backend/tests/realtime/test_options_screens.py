@@ -73,14 +73,17 @@ def test_tiers_lanes_premium_and_caps_decide_what_the_screen_shows():
         _row("O:SPY_H", volume=9000, oi=2000, mark="5.00", kind="PUT"),  # a put
         _row("O:NVDA_A", "NVDA", volume=800, oi=200, mark="8.00"),       # OI under 500
         _row("O:NVDA_B", "NVDA", volume=2000, oi=600, mark="3.00"),      # high-beta: 750 contracts, $0.6M: in
-        _row("O:XYZ_A", "XYZ", volume=99999, oi=1000, mark="9.00"),      # untiered: excluded, reported
+        _row("O:XYZ_A", "XYZ", volume=99999, oi=1000, mark="9.00"),      # not in the tier map: default tier (Dec 6), in
         _row("O:SPY_I", volume=9000, oi=2000, mark=None),                # no mark, no premium: out
     ]
     shown, note = evaluate_screen(screen, rows)
-    assert [row["contract_ticker"] for row in shown] == ["O:SPY_A", "O:SPY_B", "O:SPY_D", "O:NVDA_B"]
-    assert note["matched"] == 5 and note["shown"] == 4 and note["untiered_underlyings"] == ["XYZ"]
-    assert shown[0]["day_premium"] == "6000000.00" and shown[0]["screen_tier"] == "ETF"
-    assert derive_screen_fields({"day_volume": 10, "mark": "0"}) == {"day_premium": None}
+    assert [row["contract_ticker"] for row in shown] == ["O:XYZ_A", "O:SPY_A", "O:SPY_B", "O:SPY_D", "O:NVDA_B"]
+    assert note["matched"] == 6 and note["shown"] == 5
+    # Dec 6 (user): like the O1 flow policy (O-3) and U-SCAN, an unlisted underlying gets the middle tier, not excluded.
+    assert note["untiered_underlyings"] == [] and note["default_tier_underlyings"] == ["XYZ"]
+    assert shown[0]["screen_tier"] == "CORE_MEGA_CAP"
+    assert shown[1]["day_premium"] == "6000000.00" and shown[1]["screen_tier"] == "ETF"
+    assert derive_screen_fields({"day_volume": 10, "mark": "0"}) == {"day_premium": None, "spread_fraction": None}
 
 
 def test_the_screener_runs_a_builtin_screen_beside_the_users_filters(monkeypatch):
@@ -260,10 +263,10 @@ def test_the_uscan_screens_split_at_zero_dte_and_use_the_tier_minimums_for_all_s
         _row("O:MU_B", "MU", volume=1600, oi=500, mark="3.00", dte=2),             # $0.48M: under the premium minimum
         _row("O:NVDA_A", "NVDA", volume=800, oi=250, mark="9.00", dte=0),          # OI under 500
         _row("O:NVDA_B", "NVDA", volume=2000, oi=600, mark="3.00", dte=0),         # high beta, today: in
-        _row("O:XYZ_A", "XYZ", volume=99999, oi=1000, mark="9.00", dte=1),         # no tier: not screened, reported
+        _row("O:XYZ_A", "XYZ", volume=99999, oi=1000, mark="9.00", dte=1),         # no listed tier: default tier, in
     ]
     shown, note = _shown("uscan-unusual-activity", rows)
-    assert shown == ["O:SPY_A", "O:SPY_C", "O:MU_A"] and note["untiered_underlyings"] == ["XYZ"]
+    assert shown == ["O:XYZ_A", "O:SPY_A", "O:SPY_C", "O:MU_A"] and note["default_tier_underlyings"] == ["XYZ"]
     today, note = _shown("uscan-zero-dte", rows)
     assert today == ["O:SPY_B", "O:NVDA_B"] and note["caps"] == {"per_underlying": 2, "total": 5}
     assert builtin_screens()["uscan-unusual-activity"].caps.model_dump() == {"per_underlying": 3, "total": 20}
@@ -360,3 +363,21 @@ def test_page_edits_to_upper_bounds_of_a_builtin_screen():
     with pytest.raises(ValueError, match="maximum"):
         customize_screen(puts, ScreenOverrides(maximums={"local_iv": 1.0}))
     assert all(item["maximums_editable"] is True for item in builtin_screen_catalog(oi_change=True))
+
+
+def test_unlisted_underlyings_get_the_same_default_tier_as_the_flow_and_uscan_detectors_and_hashes_stay():
+    """Dec 6 (user): the screens' default for an underlying outside the tier map is the flow policy's (O-3); the screen
+    documents (and so the U-SCAN policy hash built from the two Unusual-activity screens) are unchanged."""
+    from options.screens import DEFAULT_UNDERLYING_TIER
+    from realtime.advanced_options_flow_policy import DEFAULT_FLOW_UNDERLYING_TIER
+    from realtime import advanced_options_uscan as uscan
+
+    assert DEFAULT_UNDERLYING_TIER == DEFAULT_FLOW_UNDERLYING_TIER.value == uscan.DEFAULT_TIER
+    screens = builtin_screens()
+    assert {name: screens[name].sha256 for name in UNUSUAL_ACTIVITY_SHA256} == UNUSUAL_ACTIVITY_SHA256
+    dec4 = ("SPY", "QQQ", "IWM", "AAPL", "AMD", "AMZN", "AVGO", "COIN", "GOOGL", "MSFT", "MSTR", "MU", "NFLX", "NVDA", "PLTR",
+            "TSLA", "APP", "BAC", "CRM", "DELL", "LLY", "META", "NOW", "SNOW", "WMT")
+    rows = [_row(f"O:{name}_A", name, volume=200000, oi=1000, mark="9.00", dte=1) for name in dec4]
+    for screen_id in ("unusual-activity-calls", "uscan-unusual-activity"):
+        shown, note = evaluate_screen(screens[screen_id], rows)
+        assert note["untiered_underlyings"] == [] and note["matched"] == len(dec4), screen_id

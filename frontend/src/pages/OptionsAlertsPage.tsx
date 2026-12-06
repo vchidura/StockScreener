@@ -14,7 +14,6 @@ import {
 import { Modal } from './ScreenLibrary'
 import { optionContractExpired, optionFlowPath, optionModelExitView, optionSetupFollowView, optionDetectorSort, optionDetectorSortChange, optionPackageStrategyName, detectorAlertColumns, detectorAlertColumnsForView, detectorObservationFieldStates, detectorColumnPresets, detectorViewPreset, readDetectorPresets, writeDetectorPresets, type DetectorViewPreset } from './optionsAlertPresentation'
 import { emptyOptionAlertForm, optionAlertTabParams, optionCandidateBoardFacts, optionContractSummary, optionCurrentPackagePrice, optionLegMarketValues, optionMarketColumns, optionMarkAge, optionPackagePremium, optionPackagePrice, optionPlanTerms, optionAlertCategoryName, optionAlertTriggerBasis, optionAlertLabel as label, optionAlertMoney as money, optionAlertPercent, optionAlertPreviewRequest, optionAlertTime as time, optionEntryWindow, optionGateTimeframe, optionGateValue, type OptionAlertForm, type OptionAlertView } from './optionsAlertPresentation'
-import { msUntilWindowRead, OPTIONS_FIRST_CHECK_MS, windowTimeMs } from '../utils/refreshTiming'
 import './StockDiscoveryPage.css'
 import './StockScreeningPage.css'
 import './OptionsAlertsPage.css'
@@ -22,11 +21,6 @@ import './OptionsAlertsPage.css'
 // Nov 30 2026: list and run reads retry twice (2 s, 4 s) so one slow read after a publication or an API restart does
 // not show the page as unavailable until the next poll; candidate detail / preview stay single-shot.
 const LIST_RETRY = { retry: 2, retryDelay: (attempt: number) => Math.min(2_000 * 2 ** attempt, 10_000) } as const
-
-/** Nov 12 (user, RF1 for Alerts): read when the next Options run lands (its envelope's `as_of` is the run's window
- * time): 50 s after each 5-minute mark, then every 10 s until it does; 30 s when no live run is expected. */
-const optionRunRefetch = (current: { state: { data?: { as_of?: string | null } } }) =>
-  msUntilWindowRead(Date.now(), windowTimeMs(current.state.data?.as_of), OPTIONS_FIRST_CHECK_MS, 30_000)
 
 const pageSize = 50
 const capabilityLabels: Record<string, string> = { OBSERVATION: 'Observation evidence', INDICATIVE: 'Indicative package', QUOTE_PAPER: 'Quote-qualified paper', EXECUTION: 'Execution' }
@@ -539,7 +533,7 @@ function DetectorAlertsPanel({ view, params, update, offset, onSessionContext, t
     catch (error) { setPresetError(error instanceof Error ? error.message : 'Saved presets unavailable') }
   }, [])
   const inventory = useQuery({ queryKey: ['option-detector-datasets'], queryFn: getOptionDetectorDatasets,
-    ...LIST_RETRY, refetchInterval: optionRunRefetch })
+    ...LIST_RETRY })
   const index = inventory.data?.available ? inventory.data.data : undefined
   const requestedSession = params.get('session_date') || ''
   const explicitDataset = params.get('evaluation_dataset') || ''
@@ -553,10 +547,10 @@ function DetectorAlertsPanel({ view, params, update, offset, onSessionContext, t
     detector, underlyer: underlyer || undefined,
     ...optionDetectorSort(params), limit: pageSize, offset } as const
   const review = useQuery({ queryKey: ['option-detector-alerts', request], queryFn: () => getOptionDetectorAlerts(request),
-    enabled: Boolean(dataset), ...LIST_RETRY, refetchInterval: optionRunRefetch })
+    enabled: Boolean(dataset), ...LIST_RETRY })
   const data = review.data?.available ? review.data.data : undefined
   const incompleteAttempt = Boolean(data && ['RUNNING', 'FAILED', 'INCOMPLETE', 'UNVERIFIED'].includes(data.status))
-  const scheduleQuery = useQuery({ queryKey: ['option-alert-schedule'], queryFn: getOptionAlertSchedule, ...LIST_RETRY, refetchInterval: 30_000 })
+  const scheduleQuery = useQuery({ queryKey: ['option-alert-schedule'], queryFn: getOptionAlertSchedule, ...LIST_RETRY })
   const schedule = scheduleQuery.data?.available ? scheduleQuery.data.data : undefined
   const scheduleSession = schedule ? new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(schedule.scheduled_cycle)) : ''
   const showNextWindow = Boolean(view === 'behavior' && schedule && scheduleSession !== data?.session_date)
@@ -728,7 +722,7 @@ function DetectorEvaluationPanel({ params, update, offset, onSessionContext }: {
   const detector = params.get('evaluation_detector')
   const status = params.get('evaluation_status')
   const underlyer = useDeferredValue((params.get('underlyer') || '').trim().toUpperCase())
-  const inventory = useQuery({ queryKey: ['option-detector-datasets'], queryFn: getOptionDetectorDatasets, ...LIST_RETRY, refetchInterval: optionRunRefetch })
+  const inventory = useQuery({ queryKey: ['option-detector-datasets'], queryFn: getOptionDetectorDatasets, ...LIST_RETRY })
   const index = inventory.data?.available ? inventory.data.data : undefined
   const [observationDetail, setObservationDetail] = useState<OptionDetectorEvaluationReview['rows'][number] | null>(null)
   const requestedSession = params.get('session_date') || ''
@@ -738,7 +732,7 @@ function DetectorEvaluationPanel({ params, update, offset, onSessionContext }: {
     selection_status: status === 'SELECTED' || status === 'NOT_SELECTED' || status === 'REPEAT' || status === 'OBSERVATION' ? status : undefined,
     underlyer: underlyer || undefined, ...optionDetectorSort(params), limit: pageSize, offset } as const
   const review = useQuery({ queryKey: ['option-detector-evaluations', request], queryFn: () => getOptionDetectorEvaluations(request), ...LIST_RETRY,
-    enabled: Boolean(index), refetchInterval: optionRunRefetch })
+    enabled: Boolean(index) })
   const data = review.data?.available ? review.data.data : undefined
   const detectorChoices: readonly OptionDetectorId[] = data?.models?.length
     ? [...data.models.map(model => model.detector_id), ...(data.models.some(model => model.detector_id === 'O1') ? ['F0DTE' as const] : [])]
@@ -838,7 +832,7 @@ function DetectorEvaluationPanel({ params, update, offset, onSessionContext }: {
 export default function OptionsAlertsPage() {
   const [params, setParams] = useSearchParams()
   const [sessionContext, setSessionContext] = useState<NonNullable<PageContextValue['alertSessions']>>({ dates: [], selected: '', source: 'OPTIONS_DETECTIONS', emptyLabel: 'No completed runs' })
-  const tier = useQuery({ queryKey: ['option-detector-datasets'], queryFn: getOptionDetectorDatasets, ...LIST_RETRY, refetchInterval: 30_000 })
+  const tier = useQuery({ queryKey: ['option-detector-datasets'], queryFn: getOptionDetectorDatasets, ...LIST_RETRY })
   const activeView: OptionAlertView = params.get('view') === 'daily' ? 'daily' : params.get('view') === 'day_history' ? 'day_history' : 'behavior'
   const offsetValue = Number(params.get('offset') || 0)
   const offset = Number.isSafeInteger(offsetValue) && offsetValue >= 0 ? offsetValue : 0

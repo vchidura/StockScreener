@@ -17,7 +17,7 @@ from equity.calendar import market_notification_window
 from equity.plan_switches import setup_grade_rule
 from equity.setup_composition import regrade_stored_setups
 from options.discovery import (
-    CONTRACT_FILTERS, EligibleChainQuery, OiChangeEligibleChainQuery, contract_filters,
+    OiChangeEligibleChainQuery, ScreenerEligibleChainQuery, screener_contract_filters,
     options_screen_oi_change_enabled,
 )
 from options.strategies.registry import build_discovery_catalog
@@ -37,6 +37,10 @@ from .database_access import RealtimeDatabaseRole
 from .migrations import EXPECTED_DATABASE_NAME
 from .portal_identity import PortalIdentity, PortalIdentityRepository
 from .market_board import SERIES_LOOKBACKS, MarketBoardReader, member_fallback_mode
+from .sector_earnings import MAXIMUM_DAYS_FORWARD as SECTOR_EARNINGS_MAXIMUM_DAYS, SectorEarningsCache
+from .sector_earnings import MAXIMUM_TICKERS as SECTOR_EARNINGS_MAXIMUM_TICKERS
+from .screening_context import EARNINGS_DAYS_FORWARD as SCREENING_EARNINGS_DAYS, ContextSourceCache
+from .sector_earnings import normalize_tickers as normalize_earnings_tickers, summarize_calendars as summarize_sector_earnings
 from .stock_research import SERIES_LOOKBACKS_DAYS, StockResearchReader
 from .strategy_board import PAGES as STRATEGY_BOARD_PAGES, StrategyBoardReader, StrategyBoardUnavailable
 from .retained_market_context import (
@@ -643,13 +647,46 @@ def create_realtime_portal_app(
     def screening_catalog(cohort_id: UUID | None = None):
         return screening_read("catalog", cohort_id=cohort_id)
 
+    screening_context_cache = ContextSourceCache()
+
+    def screening_context_sources(cohort_id):
+        """Dec 6 (user, Stocks Screener): the sources of the screening context fields - the Stocks Research board and
+        the published earnings calendars of its stocks (in batches within the calendar read's ticker limit). Kept ten
+        minutes per cohort and day; a source that cannot be read is named, never an error on the screen."""
+        def load():
+            sources = {"research": None, "research_reason": None, "earnings": None, "earnings_reason": None}
+            try:
+                sources["research"] = stock_research_read(cohort_id)
+            except Exception as error:  # noqa: BLE001 - the screen answers without its context
+                logging.getLogger(__name__).warning("Screening context: research board unavailable", exc_info=True)
+                sources["research_reason"] = f"RESEARCH_UNAVAILABLE:{type(error).__name__}"
+                return sources
+            stocks = sorted({row["ticker"] for row in sources["research"].get("rows", ()) if row.get("kind") == "STOCK"})
+            members, events, as_of = {}, [], None
+            try:
+                for start in range(0, len(stocks), SECTOR_EARNINGS_MAXIMUM_TICKERS):
+                    batch = stocks[start:start + SECTOR_EARNINGS_MAXIMUM_TICKERS]
+                    read = stocks_earnings_calendar(tickers=",".join(batch), days_forward=SCREENING_EARNINGS_DAYS,
+                                                    cohort_id=cohort_id)
+                    members.update(read.get("members") or {})
+                    events.extend(read.get("events") or ())
+                    as_of = read.get("as_of") or as_of
+                sources["earnings"] = {"members": members, "events": events, "as_of": as_of}
+            except Exception as error:  # noqa: BLE001
+                logging.getLogger(__name__).warning("Screening context: earnings calendars unavailable", exc_info=True)
+                sources["earnings_reason"] = f"EARNINGS_UNAVAILABLE:{type(error).__name__}"
+            return sources
+
+        return screening_context_cache.read((str(cohort_id), cutoff().date().isoformat()), load)
+
     @app.post("/api/stocks/screening/query")
     def screening_query(
         request: ScreeningQuery,
         cohort_id: UUID | None = None,
         read_mode: Literal["current", "retained"] = "current",
     ):
-        return screening_read("query", request, cohort_id, read_mode=read_mode)
+        return screening_read("query", request, cohort_id, read_mode=read_mode,
+                              context_sources=screening_context_sources(cohort_id))
 
     @app.get("/api/stocks/screening/status")
     def screening_status(
@@ -1079,6 +1116,74 @@ def create_realtime_portal_app(
                 logging.getLogger(__name__).exception("Realtime Options index band chain read failed")
         return index_band_answer(underlyer, state, same_day)
 
+    expected_moves_cache: dict = {}
+
+    @app.get("/api/stocks/expected-moves")
+    def index_expected_moves(underlyer: Literal["SPY", "QQQ", "IWM"], cohort_id: UUID | None = None):
+        """Dec 5 (user, Market Conditions): SPY / QQQ daily bars with the options-implied range of each next session,
+        week and month (`index_expected_moves`). Completed sessions only; an answer is kept per name, cohort, newest
+        stored daily bar and five minutes. Bars or a chain that cannot be read are an answer with a reason, not an error. A
+        stocks path, so the cohort middleware names the Equity cohort the bar read needs."""
+        from .index_expected_moves import BAR_LOOKBACK_DAYS, answer
+
+        if repositories.ticker_workspace is None:
+            return answer(underlyer, [], None, reason="BARS_UNAVAILABLE")
+        now = cutoff()
+        try:
+            bars = repositories.ticker_workspace.raw_daily_bars(
+                underlyer, available_by=now, cohort_id=cohort_id, start=now - timedelta(days=BAR_LOOKBACK_DAYS))
+        except Exception as error:  # noqa: BLE001 - an answer with a reason, never an error on the page
+            logging.getLogger(__name__).warning("Expected moves bars unavailable: %s", type(error).__name__)
+            return answer(underlyer, [], None, reason=f"BARS_UNAVAILABLE:{type(error).__name__}")
+        # Kept five minutes at most: the close's final chain capture can land after the session's daily bar.
+        key = (underlyer, str(cohort_id), bars[-1]["time"] if bars else None, int(now.timestamp()) // 300)
+        if key in expected_moves_cache:
+            return expected_moves_cache[key]
+        if repositories.option_flow is None:
+            return answer(underlyer, bars, None, reason="CHAIN_UNAVAILABLE")
+        try:
+            read = repositories.option_flow.index_expected_moves(available_by=now, underlyer=underlyer, bars=bars)
+        except Exception as error:  # noqa: BLE001
+            logging.getLogger(__name__).exception("Expected moves chain read failed")
+            return answer(underlyer, bars, None, reason=f"CHAIN_UNAVAILABLE:{type(error).__name__}")
+        result = answer(underlyer, bars, read)
+        while len(expected_moves_cache) >= 8:
+            expected_moves_cache.pop(next(iter(expected_moves_cache)))
+        expected_moves_cache[key] = result
+        return result
+
+    index_volatility_cache: dict = {}
+
+    @app.get("/api/options/index-volatility")
+    def index_volatility(underlyer: Literal["SPY", "QQQ", "IWM"]):
+        """Dec 5 (user, Market Conditions): 30-day implied volatility of SPY / QQQ / IWM with its IV rank and percentile
+        over 252 sessions (`index_volatility`): the Nov 27 reconstructed history from a fixed file (G102 IV1), the
+        stored close chains from Nov 9, and the session's latest capture. Kept five minutes per name; a chain that
+        cannot be read leaves the file's history with a reason, never an error on the page."""
+        from .index_volatility import answer
+
+        now = cutoff()
+        key = (underlyer, int(now.timestamp()) // 300)
+        if key in index_volatility_cache:
+            return index_volatility_cache[key]
+        if repositories.option_flow is None:
+            return answer(underlyer, None, reason="CHAIN_UNAVAILABLE")
+        try:
+            chain = repositories.option_flow.index_iv_history(available_by=now, underlyer=underlyer)
+        except Exception as error:  # noqa: BLE001
+            logging.getLogger(__name__).exception("Index volatility chain read failed")
+            return answer(underlyer, None, reason=f"CHAIN_UNAVAILABLE:{type(error).__name__}")
+        try:
+            live = repositories.option_flow.iv_summary(available_by=now, underlyer=underlyer)
+        except Exception:  # noqa: BLE001 - the close history still answers
+            logging.getLogger(__name__).warning("Index volatility live summary unavailable", exc_info=True)
+            live = None
+        result = answer(underlyer, chain, live)
+        while len(index_volatility_cache) >= 6:
+            index_volatility_cache.pop(next(iter(index_volatility_cache)))
+        index_volatility_cache[key] = result
+        return result
+
     @app.get("/api/options/exposure/names")
     def option_exposure_names():
         """Nov 26 (user, ticker chart): the names with a COMPLETE chain capture in the newest captured session, i.e. the
@@ -1098,12 +1203,36 @@ def create_realtime_portal_app(
             raise HTTPException(422, "Options Screener requires an explicit realtime cohort")
         from options.screens import builtin_screen_catalog
 
-        if screen_oi_change:
-            return {
-                **build_discovery_catalog(), "contract_filters": contract_filters(oi_change=True),
-                "screens": builtin_screen_catalog(oi_change=True),
+        # Dec 6: the Screener's own fields; IV rank / percentile say which underlyings carry a value, so the page can
+        # grey them while none does and name the ones it covers.
+        filters = {key: dict(value) for key, value in screener_contract_filters(oi_change=screen_oi_change).items()}
+        context = screener_iv_context()
+        ranked = sorted(name for name, values in context.items() if values.get("iv_rank") is not None)
+        for key in ("iv_rank", "iv_percentile"):
+            filters[key]["availability"] = {
+                "underlyings": ranked, "lookback_sessions": 252, "source": "index-volatility-v1",
+                "reason": None if ranked else "IV_HISTORY_NOT_AVAILABLE",
             }
-        return {**build_discovery_catalog(), "contract_filters": CONTRACT_FILTERS, "screens": builtin_screen_catalog()}
+        return {**build_discovery_catalog(), "contract_filters": filters,
+                "screens": builtin_screen_catalog(oi_change=screen_oi_change)}
+
+    def screener_iv_context() -> dict[str, dict]:
+        """Dec 6 (user): underlying -> 30-day IV rank and percentile for the Options Screener, from the Market
+        Conditions read (`index_volatility`, kept five minutes per name). Only names with a 252-session history (SPY,
+        QQQ, IWM until the IV history backfill covers the rest); a failed read leaves that name out."""
+        context = {}
+        for name in ("SPY", "QQQ", "IWM"):
+            try:
+                read = index_volatility(name)
+            except Exception:  # noqa: BLE001 - IV rank is additive; the chain is served without it
+                logging.getLogger(__name__).warning("Screener IV rank unavailable for %s", name, exc_info=True)
+                continue
+            lookback = (read or {}).get("lookback") or {}
+            if read.get("available") and lookback.get("iv_percentile") is not None:
+                context[name] = {"iv_rank": lookback.get("iv_rank"), "iv_percentile": lookback.get("iv_percentile"),
+                                 "session": (read.get("current") or {}).get("session"),
+                                 "reason": None if lookback.get("iv_rank") is not None else "IV_RANGE_FLAT"}
+        return context
 
     def option_eligible_chain(
         request,
@@ -1122,7 +1251,7 @@ def create_realtime_portal_app(
             )
         try:
             return repositories.option_screener.eligible_chain(
-                request, available_by=cutoff(), cohort_id=cohort_id,
+                request, available_by=cutoff(), cohort_id=cohort_id, underlying_context=screener_iv_context(),
             )
         except ValueError as error:
             raise HTTPException(422, str(error)) from error
@@ -1131,9 +1260,9 @@ def create_realtime_portal_app(
             raise unavailable(error) from error
 
     # The request contract is fixed when the app is built: the open interest change fields can be filtered and sorted
-    # only with the switch ON; off, the route takes EligibleChainQuery exactly as before.
+    # only with the switch ON; off, the route takes ScreenerEligibleChainQuery (the base query plus spread and IV rank).
     option_eligible_chain.__annotations__["request"] = (
-        OiChangeEligibleChainQuery if screen_oi_change else EligibleChainQuery
+        OiChangeEligibleChainQuery if screen_oi_change else ScreenerEligibleChainQuery
     )
     app.post("/api/options/eligible-chain/query")(option_eligible_chain)
 
@@ -1301,6 +1430,49 @@ def create_realtime_portal_app(
             raise unavailable(error) from error
         except Exception as error:
             logging.getLogger(__name__).exception("Realtime market board read failed")
+            raise unavailable(error) from error
+
+    sector_earnings_cache = SectorEarningsCache()
+
+    @app.get("/api/stocks/earnings-calendar")
+    def stocks_earnings_calendar(
+        tickers: str = Query(..., min_length=1, max_length=1600),
+        days_forward: int = Query(30, ge=1, le=SECTOR_EARNINGS_MAXIMUM_DAYS),
+        cohort_id: UUID | None = None,
+    ):
+        """Dec 5 (user, Sector Intelligence): the earnings dates of up to 150 stocks (one sector's members) from their
+        published Ticker Workspace calendars - the ticker page's own calendar read, per stock - summarised in one
+        answer and cached 10 minutes per (tickers, window, cohort, day). Read-only; no direct ref.market_event read
+        (not an API relation)."""
+        try:
+            names = normalize_earnings_tickers(tickers)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        if repositories.ticker_workspace is None:
+            raise HTTPException(503, "Realtime Ticker Workspace repository is unavailable")
+        available_by = cutoff()
+
+        def load():
+            calendars = {}
+            for ticker in names:
+                try:
+                    read = repositories.ticker_workspace.read(
+                        ticker, "calendar", available_by=available_by, cohort_id=cohort_id,
+                        days_forward=days_forward, read_mode="current")
+                    calendars[ticker] = (read or {}).get("data")
+                except PortalReadCapacityTimeout:
+                    raise
+                except Exception:  # noqa: BLE001 - a ticker without a published workspace never fails the others
+                    calendars[ticker] = None
+            return summarize_sector_earnings(calendars, names, cutoff=available_by, days_forward=days_forward)
+
+        try:
+            return sector_earnings_cache.read(
+                (names, days_forward, str(cohort_id), available_by.date().isoformat()), load)
+        except PortalReadCapacityTimeout as error:
+            raise unavailable(error) from error
+        except Exception as error:
+            logging.getLogger(__name__).exception("Realtime earnings calendar read failed")
             raise unavailable(error) from error
 
     stock_research_reader = StockResearchReader()

@@ -48,9 +48,34 @@ The same switch also covers (all OFF = today):
   lane evidence names it), with the same systemic limit;
 - a package recorded unmarked because a leg's expiry (or its name) was set aside names VALUATION_INPUT_SET_ASIDE in its
   degraded codes (`package_set_aside_codes`, `advanced_options_p8_window`).
+
+r207 iso2 (Dec 4, the r205 survey's O2 / O4 / O3): the same pass, switch, valve and line also cover the other per-name
+and per-contract reference inputs that still blocked (or crashed) every name, in both roles. r209 review fix: everything
+in this paragraph also needs `REALTIME_V2_TICKER_SET_ASIDE=ON` (`options_iso2_mode`); unset / OFF = r208 exactly (no
+shared pass), RECORD = r208 outcomes plus one WOULD_* preview line per assembly:
+- HV20 / HV30 and the equity metrics of one name (`_load_bars_and_metrics`): its final adjusted daily bars do not cover
+  the 31 sessions (FINAL_ADJUSTED_DAILY_BAR_COVERAGE_MISSING: today every name waits / the window defers), or one of its
+  steps raises (a bar identity, a session gap in `_close_to_close_hv`, a metric row: today a crash / session retry). The
+  name's HV and metrics are set aside together for the pass (`hv_names`, member `<T>:HV`): its row stays (codes plus
+  HV_INPUT_SET_ASIDE), the state holds the name without HV and metrics (it keeps its valuation inputs), its packages are
+  recorded unmarked (the package evidence needs HV20 / HV30), vcrush skips it (RECORD).
+- the dated OI of one contract in the window (`_load_open_interest`): no terminal row (DATED_OI_MISSING), an ambiguous
+  one (DATED_OI_AMBIGUOUS_OR_SUPERSEDED), or a terminal row whose scope / clocks / supersession do not match
+  (DATED_OI_SCOPE_MISMATCH: today a ValueError and a role restart). The contract's OI is set aside for the pass
+  (`oi_items`, member `<T>:OI:<contract_id>`): its row stays (codes plus OI_INPUT_SET_ASIDE), the state has no OI for
+  that contract, its packages are recorded unmarked, O3 reads it as no OI.
+Valuation, HV and OI each have their own max(1, n // 5) valve. Mixed partial causes do not manufacture a raise; only a
+cause that is itself systemic falls back to that cause's r208 outcome. A pass that would leave no HV or no OI at all is
+systemic too. With no failing item: nothing changes (byte-identical evidence/state).
+
+SESSION_ACTIVATION is intentionally session-frozen: a name set aside while opening is not re-evaluated in later passes,
+and the opening state's HV/metrics are not read by a later consumer. Re-adding it needs a separate allocation/session
+policy; r209 documents rather than changes that behavior (review finding 8).
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import os
 import sys
@@ -64,6 +89,16 @@ VALUATION_INPUT_SET_ASIDE = "VALUATION_INPUT_SET_ASIDE"
 VALUATION_INPUT_INVALID = "VALUATION_INPUT_INVALID"
 VALUATION_EVIDENCE_KIND = "VALUATION_MODEL_INPUT"
 ALL_EXPIRIES = "ALL"
+# r207 iso2: a name's HV20 / HV30 and equity metrics, and one contract's dated OI (module doc).
+HV_INPUT_SET_ASIDE = "HV_INPUT_SET_ASIDE"
+HV_INPUT_INVALID = "HV_INPUT_INVALID"
+HV_EVIDENCE_KIND = "HISTORICAL_VOLATILITY"
+HV_COVERAGE_MISSING = "FINAL_ADJUSTED_DAILY_BAR_COVERAGE_MISSING"
+HV_MEMBER = "HV"
+OI_INPUT_SET_ASIDE = "OI_INPUT_SET_ASIDE"
+OI_SCOPE_MISMATCH = "DATED_OI_SCOPE_MISMATCH"
+OI_EVIDENCE_KIND = "DATED_OPEN_INTEREST"
+OI_MEMBER_PREFIX = "OI:"
 MEMBER_SET_ASIDE = "MEMBER_SET_ASIDE"
 MEMBER_RECOVERED = "MEMBER_RECOVERED"
 # What one bad item may raise. A database error (psycopg2.Error) is not one of these: it aborts the transaction and
@@ -87,6 +122,28 @@ def reference_set_aside_mode(environ: Mapping[str, str] | None = None) -> str:
         _emit(REFERENCE_SET_ASIDE_SETTING_EVENT, {"setting": REFERENCE_SET_ASIDE_SETTING, "refused": str(raw)[:40],
                                                   "mode": "ON"})
     return "ON"
+
+
+def options_iso2_mode(environ: Mapping[str, str] | None = None) -> str:
+    """r209 review fix: the gate of every NEW r207 iso2 Options behaviour (HV / metric and dated-OI set-asides, O9
+    Equity-context set-aside, O16(c) open stuck-stage set-aside and its evidence count, the loosened reference-state
+    membership check). OFF unless `REALTIME_V3_REFERENCE_SET_ASIDE` is not OFF (r205's kill switch) AND
+    `REALTIME_V2_TICKER_SET_ASIDE` (the r209 iso2 switch, shared with Equity) says RECORD or ON:
+    - OFF (unset / blank / OFF / refused value): r208 exactly, including r208's REFERENCE / OPEN set-aside behaviour;
+    - RECORD: r208 outcomes; where it is straightforward, one line names what ON would set aside (HV / OI: one
+      `REFERENCE_SET_ASIDE` WOULD_SET_ASIDE line per assembly; O9: one `OPTIONS_ITEM_SET_ASIDE` WOULD_SET_ASIDE line per
+      lane and window). O16(c) treats RECORD as OFF (its stuck count needs a durable evidence write that changes the
+      work row, so a preview would not be r208);
+    - ON: the iso2 behaviour.
+    Never raises (OFF on any failure)."""
+    try:
+        if reference_set_aside_mode(environ) == "OFF":
+            return "OFF"
+        from .equity_ticker_set_aside import ticker_set_aside_mode
+
+        return ticker_set_aside_mode(environ)
+    except Exception:  # noqa: BLE001 - not proven: r208
+        return "OFF"
 
 
 def systemic_limit(underlying_count: int) -> int:
@@ -135,20 +192,38 @@ class ReferenceSetAsidePass:
         self.items: list[dict[str, str]] = []   # (ticker, expiry) set aside
         self.names: list[dict[str, str]] = []   # whole names without a valuation input this pass
         self.first_error: BaseException | None = None
+        self.first_errors: dict[str, BaseException | None] = {
+            "VALUATION": None,
+            "HV": None,
+            "OI": None,
+        }
+        # r207 iso2: names whose HV / metrics, and contracts whose dated OI, are set aside; the (blocking, accepted)
+        # evidence rows the caller appends after `finish` (shared pass only); what was valued (RECOVERED lines); and
+        # whether the pass would leave no HV or no OI at all (systemic).
+        self.hv_names: list[dict[str, str]] = []
+        self.oi_items: list[dict[str, str]] = []
+        self.pending: list[tuple[object, object]] = []
+        self.valued: list[tuple[str, str]] = []
+        self.nothing_left = False
+        # r209 review fix: the iso2 gate (`options_iso2_mode`). Only ON sets an HV / OI input aside; RECORD collects
+        # what ON would set aside (the hv_names / oi_items lists) and returns False (the caller blocks / raises as r208).
+        self.iso2_mode = options_iso2_mode(environ) if self.mode == "ON" else "OFF"
 
     @property
     def enabled(self) -> bool:
         return self.mode == "ON"
 
-    def _note(self, error: BaseException) -> None:
+    def _note(self, error: BaseException, category: str) -> None:
         if self.first_error is None:
             self.first_error = error
+        if self.first_errors[category] is None:
+            self.first_errors[category] = error
 
     def failed(self, ticker: str, expiration, error: BaseException) -> bool:
         """One (ticker, expiry) failed. False when OFF (the caller raises the error as today)."""
         if not self.enabled:
             return False
-        self._note(error)
+        self._note(error, "VALUATION")
         expiry = expiration.isoformat() if hasattr(expiration, "isoformat") else str(expiration)
         self.items.append({"ticker": str(ticker), "expiration": expiry, "reason_code": VALUATION_INPUT_SET_ASIDE,
                            **error_detail(error)})
@@ -159,7 +234,7 @@ class ReferenceSetAsidePass:
         if not self.enabled:
             return False
         if error is not None:
-            self._note(error)
+            self._note(error, "VALUATION")
         detail = {"error_type": "", "error": ""} if error is None else error_detail(error)
         self.names.append({"ticker": str(ticker), "expiration": ALL_EXPIRIES, "reason_code": VALUATION_INPUT_SET_ASIDE,
                            "cause": cause, **detail})
@@ -175,14 +250,69 @@ class ReferenceSetAsidePass:
                            "error": ",".join(str(code) for code in codes)[:_DETAIL_LENGTH]})
         return True
 
+    def hv_failed(self, ticker: str, error: BaseException | None, *, cause: str) -> bool:
+        """r207 iso2: a name whose HV20 / HV30 and equity metrics cannot be built this pass (its bar coverage is
+        missing, or a step raised). False unless iso2 is ON (the caller raises / blocks as r208; RECORD only notes it)."""
+        if not self.enabled or self.iso2_mode == "OFF":
+            return False
+        if error is not None:
+            self._note(error, "HV")
+        detail = {"error_type": "", "error": ""} if error is None else error_detail(error)
+        self.hv_names.append({"ticker": str(ticker), "expiration": HV_MEMBER, "reason_code": HV_INPUT_SET_ASIDE,
+                              "cause": cause, **detail})
+        return self.iso2_mode == "ON"
+
+    def oi_failed(self, ticker: str, contract_id: int, error: BaseException | None, *, cause: str) -> bool:
+        """r207 iso2: one contract whose dated OI is missing, ambiguous or does not match its scope this pass. False when
+        OFF (the caller raises / blocks as r208); RECORD only notes it and returns False."""
+        if not self.enabled or self.iso2_mode == "OFF":
+            return False
+        if error is not None:
+            self._note(error, "OI")
+        detail = {"error_type": "", "error": ""} if error is None else error_detail(error)
+        self.oi_items.append({"ticker": str(ticker), "expiration": f"{OI_MEMBER_PREFIX}{int(contract_id)}",
+                              "contract_id": str(int(contract_id)), "reason_code": OI_INPUT_SET_ASIDE,
+                              "cause": cause, **detail})
+        return self.iso2_mode == "ON"
+
+    def record_preview(self) -> None:
+        """r209 RECORD (iso2): one line naming the HV / OI inputs ON would have set aside in this assembly and whether
+        the valve would have refused (systemic). Outcomes are r208's (nothing was set aside). Never raises."""
+        try:
+            if self.iso2_mode != "RECORD" or not (self.hv_names or self.oi_items):
+                return
+            causes = [cause for cause in self.systemic_causes() if cause in ("HV", "OI")]
+            _emit(REFERENCE_SET_ASIDE_EVENT, {
+                **self._document("WOULD_SYSTEMIC_REFUSE" if causes else "WOULD_SET_ASIDE"),
+                "mode": "RECORD", "iso2_mode": "RECORD", "systemic_causes": causes,
+            })
+        except Exception:  # noqa: BLE001 - a preview never changes the work
+            pass
+
     def failed_names(self) -> tuple[str, ...]:
-        return tuple(sorted({row["ticker"] for row in (*self.items, *self.names)}))
+        return tuple(sorted({row["ticker"] for row in (*self.items, *self.names, *self.hv_names, *self.oi_items)}))
+
+    def _all_rows(self) -> tuple[dict[str, str], ...]:
+        return (*self.items, *self.names, *self.hv_names, *self.oi_items)
 
     def systemic(self) -> bool:
-        """More names than `systemic_limit`, or every name left without a valuation input: not one ticker's data."""
-        whole = len({row["ticker"] for row in self.names})
-        return len(self.failed_names()) > systemic_limit(len(self.underlyings)) or (
-            whole > 0 and whole >= len(self.underlyings))
+        return bool(self.systemic_causes())
+
+    def systemic_causes(self) -> tuple[str, ...]:
+        """Causes have separate valves so mixed partial losses cannot manufacture an exception."""
+        limit = systemic_limit(len(self.underlyings))
+        valuation = {row["ticker"] for row in (*self.items, *self.names)}
+        valuation_whole = {row["ticker"] for row in self.names}
+        hv = {row["ticker"] for row in self.hv_names}
+        oi = {row["ticker"] for row in self.oi_items}
+        causes = []
+        if len(valuation) > limit or (valuation_whole and len(valuation_whole) >= len(self.underlyings)):
+            causes.append("VALUATION")
+        if len(hv) > limit or (hv and len(hv) >= len(self.underlyings)):
+            causes.append("HV")
+        if len(oi) > limit or self.nothing_left:
+            causes.append("OI")
+        return tuple(causes)
 
     def _document(self, action: str) -> dict[str, object]:
         return {
@@ -199,6 +329,9 @@ class ReferenceSetAsidePass:
             "names": list(self.failed_names()),
             "underlyings": len(self.underlyings),
             "systemic_limit": systemic_limit(len(self.underlyings)),
+            # r207 iso2: present only when the pass set an HV / OI input aside (r205's line is unchanged otherwise).
+            **({"hv_names": list(self.hv_names)} if self.hv_names else {}),
+            **({"oi_items": list(self.oi_items)} if self.oi_items else {}),
         }
 
     def finish(self, *, valued: Iterable[tuple[str, str]] = ()) -> bool:
@@ -206,34 +339,59 @@ class ReferenceSetAsidePass:
         if not self.enabled:
             return True
         _PASS_SET_ASIDE[self.stage] = frozenset()
-        if (self.items or self.names) and self.systemic():
-            raised = self.first_error is not None
-            _emit(REFERENCE_SET_ASIDE_EVENT, self._document("SYSTEMIC_REFUSED"))
+        systemic_causes = self.systemic_causes()
+        if self._all_rows() and systemic_causes:
+            error = next(
+                (
+                    self.first_errors[category]
+                    for category in ("OI", "HV", "VALUATION")
+                    if category in systemic_causes and self.first_errors[category] is not None
+                ),
+                None,
+            )
+            raised = error is not None
+            _emit(REFERENCE_SET_ASIDE_EVENT, {
+                **self._document("SYSTEMIC_REFUSED"),
+                "systemic_causes": list(systemic_causes),
+            })
             _fault(kind="REFERENCE_SET_ASIDE_SYSTEMIC", severity="ERROR", recoverable=True,
                    action="RAISED_AS_BEFORE" if raised else "BLOCKED_AS_BEFORE",
                    service=_service(self.stage), key=f"reference-set-aside-systemic|{self.stage}",
-                   message=(f"{len(self.failed_names())} of {len(self.underlyings)} Options names failed their "
-                            f"reference valuation in one pass (limit {systemic_limit(len(self.underlyings))}): "
+                   message=(f"{len(self.failed_names())} of {len(self.underlyings)} Options names lost a reference "
+                            f"input in one pass (limit {systemic_limit(len(self.underlyings))}): "
                             f"not one ticker's data; "
-                            + (f"raised as before: {self.first_error!r}" if raised else "they block as before"))[:300],
-                   context={"names": list(self.failed_names()), "stage": self.stage})
+                            + (f"raised as before: {error!r}" if raised else "they block as before"))[:300],
+                   context={"names": list(self.failed_names()), "stage": self.stage,
+                            "systemic_causes": list(systemic_causes)})
             if raised:
-                raise self.first_error
+                raise error
             return False
         try:
-            current = {(row["ticker"], row["expiration"]) for row in (*self.items, *self.names)}
+            current = {(row["ticker"], row["expiration"]) for row in self._all_rows()}
             _PASS_SET_ASIDE[self.stage] = frozenset(current)
             earlier = _LAST_SET_ASIDE.get(self.stage, set())
-            valued_now = {(str(ticker), str(expiry)) for ticker, expiry in valued}
-            valued_names = {ticker for ticker, _expiry in valued_now}
+            valued_now = {(str(ticker), str(expiry)) for ticker, expiry in (*valued, *self.valued)}
+            # A name's valuation inputs (ALL) are back when one of its expiries is valued (not its HV or an OI).
+            valued_names = {ticker for ticker, expiry in valued_now
+                            if expiry != HV_MEMBER and not expiry.startswith(OI_MEMBER_PREFIX)}
             back = sorted(
                 (ticker, expiry) for ticker, expiry in earlier
-                if (ticker, expiry) in valued_now or (expiry == ALL_EXPIRIES and ticker in valued_names)
+                if (ticker, expiry) not in current
+                and ((ticker, expiry) in valued_now or (expiry == ALL_EXPIRIES and ticker in valued_names))
             )
             _LAST_SET_ASIDE[self.stage] = (earlier - set(back)) | current
-            if self.items or self.names:
+            if self._all_rows():
                 _emit(REFERENCE_SET_ASIDE_EVENT, self._document("SET_ASIDE"))
-                for row in (*self.items, *self.names):
+                for row in (*self.items, *self.names, *self.hv_names):
+                    if row["expiration"] == HV_MEMBER:
+                        _fault(kind=MEMBER_SET_ASIDE, severity="DEGRADED", recoverable=True,
+                               action="HV_SET_ASIDE_FOR_PASS", service=_service(self.stage),
+                               key=f"reference-set-aside|{row['ticker']}:{HV_MEMBER}",
+                               message=(f"{row['ticker']} HV20/HV30 and equity metrics set aside ({row['cause']}: "
+                                        f"{row['error_type']}: {row['error']}); its packages are unmarked this pass, "
+                                        f"the other names continue")[:300],
+                               context={"stage": self.stage, **row})
+                        continue
                     whole = row["expiration"] == ALL_EXPIRIES
                     _fault(kind=MEMBER_SET_ASIDE, severity="DEGRADED", recoverable=True,
                            action="NAME_SET_ASIDE_FOR_PASS" if whole else "SET_ASIDE_FOR_PASS",
@@ -244,6 +402,20 @@ class ReferenceSetAsidePass:
                                     + ("the name has no valuation input this pass, the other names continue" if whole
                                        else "the other expiries and names continue"))[:300],
                            context={"stage": self.stage, **row})
+                # r207 iso2: one fault per name for its contracts' OI (a name may have dozens); the line lists each.
+                by_name: dict[str, list[dict[str, str]]] = {}
+                for row in self.oi_items:
+                    by_name.setdefault(row["ticker"], []).append(row)
+                for ticker, rows in sorted(by_name.items()):
+                    causes = sorted({row["cause"] for row in rows})
+                    _fault(kind=MEMBER_SET_ASIDE, severity="DEGRADED", recoverable=True, action="OI_SET_ASIDE_FOR_PASS",
+                           service=_service(self.stage), key=f"reference-set-aside|{ticker}:OI",
+                           message=(f"{ticker} dated OI set aside for {len(rows)} contract(s) "
+                                    f"({','.join(causes)}: {rows[0]['error_type']} {rows[0]['error']}); "
+                                    f"those contracts are unmarked this pass, the other contracts and names continue"
+                                    )[:300],
+                           context={"stage": self.stage, "ticker": ticker, "causes": causes,
+                                    "contract_ids": [row["contract_id"] for row in rows][:64]})
             if back:
                 _emit(REFERENCE_SET_ASIDE_EVENT, {
                     "event": "REFERENCE_SET_ASIDE", "contract": "options-reference-set-aside-v1", "mode": self.mode,
@@ -254,7 +426,7 @@ class ReferenceSetAsidePass:
                 for ticker, expiry in back:
                     _fault(kind=MEMBER_RECOVERED, severity="RECOVERED", recoverable=True, action="VALUED_AGAIN",
                            service=_service(self.stage), key=f"reference-set-aside|{ticker}:{expiry}",
-                           message=f"{ticker} {expiry} reference valuation is valid again and included",
+                           message=f"{ticker} {expiry} reference input is valid again and included",
                            context={"stage": self.stage, "ticker": ticker, "expiration": expiry})
         except Exception:  # noqa: BLE001 - reporting never changes the work
             pass
@@ -270,20 +442,60 @@ def pass_set_aside(stage: str = "WINDOW") -> frozenset[tuple[str, str]]:
 def package_set_aside_codes(underlyer, legs, *, stage: str = "WINDOW") -> tuple[str, ...]:
     """(VALUATION_INPUT_SET_ASIDE,) when a package leg's expiry (or its whole name) was set aside by the newest pass,
     else (). Lane
-    evidence code for a package recorded unmarked because of it (`advanced_options_p8_window`). Never raises."""
+    evidence code for a package recorded unmarked because of it (`advanced_options_p8_window`). Never raises.
+    r207 iso2: also HV_INPUT_SET_ASIDE when the name's HV was set aside, OI_INPUT_SET_ASIDE when a leg's contract OI
+    was (sorted; the r205 result is unchanged when only a valuation input was set aside)."""
     try:
         aside = pass_set_aside(stage)
         if not aside:
             return ()
-        if (str(underlyer), ALL_EXPIRIES) in aside:
-            return (VALUATION_INPUT_SET_ASIDE,)
+        name = str(underlyer)
+        codes: set[str] = set()
+        if (name, ALL_EXPIRIES) in aside:
+            codes.add(VALUATION_INPUT_SET_ASIDE)
+        if (name, HV_MEMBER) in aside:
+            codes.add(HV_INPUT_SET_ASIDE)
         for leg in legs or ():
             expiry = getattr(leg, "expiration_date", None)
-            if expiry is not None and (str(underlyer), expiry.isoformat()) in aside:
-                return (VALUATION_INPUT_SET_ASIDE,)
-        return ()
+            if expiry is not None and (name, expiry.isoformat()) in aside:
+                codes.add(VALUATION_INPUT_SET_ASIDE)
+            contract_id = getattr(leg, "contract_id", None)
+            if contract_id is not None and (name, f"{OI_MEMBER_PREFIX}{int(contract_id)}") in aside:
+                codes.add(OI_INPUT_SET_ASIDE)
+        return tuple(sorted(codes))
     except Exception:  # noqa: BLE001
         return ()
+
+
+# r207 iso2: the reference assembly (`assemble_advanced_options_reference_state_cursor`, the opening loader) shares ONE
+# pass between its HV / metric, OI and valuation readers, so the valve counts every name that loses an input in the
+# pass. A reader called on its own (no shared pass) keeps r205's own pass (valuations) or r206's behaviour (HV, OI).
+_SHARED_PASS: contextvars.ContextVar["ReferenceSetAsidePass | None"] = contextvars.ContextVar(
+    "options_reference_set_aside_pass", default=None)
+
+
+def shared_pass() -> "ReferenceSetAsidePass | None":
+    """The pass of the reference assembly running in this context, or None."""
+    return _SHARED_PASS.get()
+
+
+@contextlib.contextmanager
+def shared_reference_pass(set_aside: "ReferenceSetAsidePass"):
+    """Runs the readers of one reference assembly with one shared pass (module doc).
+
+    r209 review fix: only when the iso2 gate is not OFF. OFF: no shared pass at all (yields None; every reader takes
+    its r208 path: HV / OI block or raise, valuations finish their own r205 pass). RECORD: the pass only collects the HV
+    / OI inputs ON would set aside (valuations keep their own r205 pass) and one preview line is written when the
+    assembly ends, raised or not. ON: the shared pass (one valve over every reader)."""
+    if set_aside.iso2_mode == "OFF":
+        yield None
+        return
+    token = _SHARED_PASS.set(set_aside)
+    try:
+        yield set_aside
+    finally:
+        _SHARED_PASS.reset(token)
+        set_aside.record_preview()
 
 
 ITEM_SET_ASIDE_EVENT = "OPTIONS_ITEM_SET_ASIDE"
@@ -360,6 +572,9 @@ def window_reference_blocked(window_key, error, *, environ: Mapping[str, str] | 
 
 
 __all__ = [
+    "HV_COVERAGE_MISSING", "HV_EVIDENCE_KIND", "HV_INPUT_INVALID", "HV_INPUT_SET_ASIDE", "HV_MEMBER",
+    "OI_EVIDENCE_KIND", "OI_INPUT_SET_ASIDE", "OI_MEMBER_PREFIX", "OI_SCOPE_MISMATCH", "options_iso2_mode", "shared_pass",
+    "shared_reference_pass",
     "ALL_EXPIRIES", "ITEM_ERRORS", "ITEM_SET_ASIDE_EVENT", "OS_STOCK_SIGNAL_INPUT_INVALID", "lane_item_set_aside", "MEMBER_RECOVERED", "MEMBER_SET_ASIDE", "REFERENCE_SET_ASIDE_EVENT",
     "REFERENCE_SET_ASIDE_SETTING", "REFERENCE_SET_ASIDE_SETTING_EVENT", "ReferenceSetAsidePass",
     "VALUATION_EVIDENCE_KIND", "VALUATION_INPUT_INVALID", "VALUATION_INPUT_SET_ASIDE", "error_detail",

@@ -90,6 +90,7 @@ test('the rail opens on Market Board with no section heading and ends Options wi
   assert.deepEqual(layout.breadcrumbFor('/options/overview'), ['Options', 'Options Research'])
   assert.deepEqual(layout.breadcrumbFor('/options/alerts'), ['Options', 'Options Alerts'])
   assert.deepEqual(layout.breadcrumbFor('/market-conditions'), ['Market', 'Market Conditions'])
+  assert.deepEqual(layout.breadcrumbFor('/sector-performance'), ['Market', 'Sector Performance'])
 })
 
 test('Strategy Overview is discoverable and shares exact pins with strategies and research, not the ticker workspace', () => {

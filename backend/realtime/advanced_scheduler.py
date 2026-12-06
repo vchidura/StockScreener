@@ -169,9 +169,17 @@ def discover_advanced_window_recovery_cursor(
     checked_at: datetime,
     retry_initial_backoff_seconds: int = 30,
     retry_max_backoff_seconds: int = 300,
+    window_kind: str = "ordinary",
 ) -> AdvancedWindowRecovery:
     cutoff_utc = _utc(cutoff, "cutoff")
     now = _utc(checked_at, "checked_at")
+    if window_kind not in {"ordinary", "session_close"}:
+        raise ValueError("Advanced window recovery kind is invalid")
+    window_key = (
+        f"advanced-{cutoff_utc:%Y%m%dT%H%M%SZ}"
+        if window_kind == "ordinary"
+        else f"advanced-session-close-{cutoff_utc:%Y%m%dT%H%M%SZ}"
+    )
     cursor.execute(
         "SELECT run.window_id,run.window_key,run.state,"
         "run.lease_until,run.updated_at,"
@@ -188,9 +196,11 @@ def discover_advanced_window_recovery_cursor(
         "ON receipt.window_id=run.window_id "
         "AND receipt.receipt_kind IN ('INPUT_READY','PORTAL_READY') "
         "WHERE run.cohort_id=%s AND run.provider_tier='MASSIVE_ADVANCED' "
-        "AND run.cutoff=%s ORDER BY run.updated_at,run.window_key,"
+        "AND run.cutoff=%s AND (run.window_key=%s OR "
+        "run.window_key LIKE %s) "
+        "ORDER BY run.updated_at,run.window_key,"
         "receipt.receipt_kind",
-        (str(cohort_id), cutoff_utc),
+        (str(cohort_id), cutoff_utc, window_key, f"{window_key}-retry%"),
     )
     rows = tuple(cursor.fetchall())
     if not rows:
@@ -317,13 +327,25 @@ def ensure_advanced_window_retry_cursor(
     retry_not_before: datetime,
     input_receipt: CycleReceiptSpec | None,
     portal_receipt: CycleReceiptSpec | None,
+    window_kind: str = "ordinary",
 ) -> AdvancedWindowRetry:
     cutoff_utc = _utc(cutoff, "cutoff")
     available = _utc(retry_not_before, "retry_not_before")
     if type(attempt) is not int or attempt < 0:
         raise ValueError("window retry attempt must be nonnegative")
-    suffix = "" if attempt == 0 else f"-retry{attempt}"
-    window_key = f"advanced-{cutoff_utc:%Y%m%dT%H%M%SZ}{suffix}"
+    if window_kind not in {"ordinary", "session_close"}:
+        raise ValueError("Advanced window retry kind is invalid")
+    suffix = (
+        f"-retry{attempt}"
+        if window_kind == "session_close" or attempt > 0
+        else ""
+    )
+    prefix = (
+        "advanced"
+        if window_kind == "ordinary"
+        else "advanced-session-close"
+    )
+    window_key = f"{prefix}-{cutoff_utc:%Y%m%dT%H%M%SZ}{suffix}"
     window_id = uuid5(
         NAMESPACE_URL,
         f"stockscreener:window:{cohort_id}:{window_key}",
@@ -331,7 +353,12 @@ def ensure_advanced_window_retry_cursor(
     retry_id = uuid5(
         NAMESPACE_URL,
         f"stockscreener:advanced-window-retry:{scheduler_session_id}:"
-        f"{cutoff_utc.isoformat()}:{attempt}",
+        f"{cutoff_utc.isoformat()}:{attempt}"
+        + (
+            ""
+            if window_kind == "ordinary"
+            else f":{window_kind}"
+        ),
     )
     return AdvancedWindowRetry(
         retry_id,
@@ -342,7 +369,7 @@ def ensure_advanced_window_retry_cursor(
         window_id,
         available,
         (
-            f"advanced-window-{cutoff_utc:%Y%m%dT%H%M%SZ}"
+            f"{prefix}-window-{cutoff_utc:%Y%m%dT%H%M%SZ}"
             f"-retry{attempt}.json"
         ),
         input_receipt is not None,

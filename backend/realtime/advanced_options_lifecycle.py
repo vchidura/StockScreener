@@ -41,6 +41,8 @@ from .database_access_v2 import APP_ROLE, V2ConnectionProvider
 # P1-1 (Nov 28, REALTIME_V3_OPEN_SET_ASIDE; OFF = nothing read, every statement as before): a name without usable
 # contracts at open + N min is set aside for the day, short retries before that, dependent rows wake on completion.
 from .advanced_options_member_set_aside import (
+    open_own_failure_evidence,
+    open_own_failure_tracking_enabled,
     open_set_aside_cursor,
     open_short_retry_at,
     wake_dependents_after_completion,
@@ -873,10 +875,27 @@ def fail_advanced_options_preparation_cursor(
     )
     delay = min(300, 2 ** min(claim.attempt, 8))
     status = "RETRY" if retryable else "FAILED"
+    # r207 iso2 (c): the open set-aside's durable own-failure count lives in the row's evidence. r209 review fix: only
+    # when (c) can read it (`open_own_failure_tracking_enabled`: OPEN_SET_ASIDE not OFF, REFERENCE_SET_ASIDE not OFF,
+    # REALTIME_V2_TICKER_SET_ASIDE=ON); otherwise the statement and its parameters are r208's (no evidence write).
+    tracked = open_own_failure_tracking_enabled()
+    evidence = (
+        open_own_failure_evidence(
+            claim.prior_evidence,
+            session_date=claim.session_date,
+            stage=claim.stage,
+            status=status,
+            reason=normalized,
+            failed_at=failed,
+        )
+        if tracked
+        else None
+    )
     cursor.execute(
         "UPDATE rt.advanced_options_preparation_work SET "
         "status=%s,failure_streak=failure_streak+1,"
-        "next_retry_at=%s,lease_owner=NULL,lease_until=NULL,"
+        + ("evidence=%s," if tracked else "")
+        + "next_retry_at=%s,lease_owner=NULL,lease_until=NULL,"
         "terminal_reason=%s,blocked_reason=NULL,retry_reason=%s,"
         "provider_request_count=provider_request_count+%s,"
         "response_bytes=response_bytes+%s,"
@@ -885,6 +904,7 @@ def fail_advanced_options_preparation_cursor(
         "AND status='RUNNING' AND lease_owner=%s AND lease_epoch=%s",
         (
             status,
+            *((Json(evidence),) if tracked else ()),
             (
                 failed + timedelta(seconds=delay)
                 if retry_at is None

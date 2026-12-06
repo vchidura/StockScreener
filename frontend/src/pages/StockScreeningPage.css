@@ -151,6 +151,9 @@
 .sw-desktop-pins { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .sw-desktop-pins > button { flex-shrink: 0; white-space: nowrap; }
 .sw-desktop-pins > span { display: flex; min-width: 0; max-width: 180px; }
+.sw-desktop-pins { position: relative; }
+.sw-tab-measure { position: absolute; left: 0; top: 0; width: max-content; height: 0; overflow: hidden; visibility: hidden; pointer-events: none; display: flex; gap: 4px; }
+.sw-tab-measure > span { display: flex; max-width: 180px; flex-shrink: 0; }
 .sw-desktop-pins button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--tm-muted); }
 .sw-desktop-pins .sw-pin-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; justify-content: start; display: block; }
 .sw-desktop-pins button[aria-selected=true] { color: var(--tm-accent); border-bottom-color: var(--tm-accent); background: var(--tm-accent-soft); }

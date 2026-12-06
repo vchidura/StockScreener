@@ -72,8 +72,11 @@ from .advanced_options_slot_side_balance import (
 )
 from .advanced_options_fast_preparation import FAST_PREPARATION_WORKERS
 from .advanced_options_slot_selection import (
+    ZeroDTESelectionAnchorMode,
     allocate_with_slot_selection,
     load_previous_session_chain,
+    prepare_zero_dte_selection_anchor,
+    record_zero_dte_selection_anchor,
 )
 from .advanced_options_stock_same_day import (
     STOCK_SAME_DAY_SETTING,
@@ -375,6 +378,7 @@ class PostgresAutomaticOptionsPreparationExecutor(
         selection_source_factory=None,
         combined_capture_factory=None,
         slot_side_balance: SlotSideBalanceMode | str = SlotSideBalanceMode.OFF,
+        zero_dte_selection_anchor: ZeroDTESelectionAnchorMode | str = ZeroDTESelectionAnchorMode.OFF,
         stock_same_day: StockSameDayMode | str = StockSameDayMode.OFF,
         same_day_admission: SameDayAdmissionMode | str = SameDayAdmissionMode.OFF,
     ) -> None:
@@ -393,6 +397,22 @@ class PostgresAutomaticOptionsPreparationExecutor(
         self._slot_side_balance = slot_side_balance
         # G106 AL11 (slot selection, policy v3) is permanent since r189 (was REALTIME_V3_OPTIONS_SLOT_SELECTION=ON,
         # REALTIME_V3_OPTIONS_SLOT_SELECTION_POLICY=v3): it runs in every v4 allocation, nothing to configure.
+        zero_dte_selection_anchor = prepare_zero_dte_selection_anchor({
+            "REALTIME_V3_0DTE_SELECTION_ANCHOR": (
+                zero_dte_selection_anchor.value
+                if isinstance(zero_dte_selection_anchor, ZeroDTESelectionAnchorMode)
+                else zero_dte_selection_anchor
+            )
+        })
+        if (
+            zero_dte_selection_anchor is not ZeroDTESelectionAnchorMode.OFF
+            and admission_profile_version != V4_ACTIVITY_MOMENTUM_PROFILE_VERSION
+        ):
+            raise ValueError(
+                "automatic Options preparation configuration is invalid: "
+                "REALTIME_V3_0DTE_SELECTION_ANCHOR requires the v4 admission profile"
+            )
+        self._zero_dte_selection_anchor = zero_dte_selection_anchor
         # G106 D5 follow-up: REALTIME_V3_OPTIONS_STOCK_SAME_DAY (OFF / RECORD / ON); anything else, or not OFF with a
         # non-v4 admission profile, refuses the configuration (the lifecycle service does not start).
         stock_same_day = parse_stock_same_day_mode(stock_same_day)
@@ -1745,7 +1765,7 @@ class PostgresAutomaticOptionsPreparationExecutor(
             def previous():
                 return self._load_previous_session_chain(claim)
 
-        return allocate_with_slot_selection(
+        selected = allocate_with_slot_selection(
             used=allocation,
             profile=profile,
             resolution=resolution,
@@ -1757,6 +1777,15 @@ class PostgresAutomaticOptionsPreparationExecutor(
             allocate=allocate,
             **({} if emit is None else {"emit": emit}),
         )
+        record_zero_dte_selection_anchor(
+            getattr(self, "_zero_dte_selection_anchor", ZeroDTESelectionAnchorMode.OFF),
+            selected=selected,
+            candidates=candidates,
+            resolution=resolution,
+            session_date=claim.session_date,
+            **({} if emit is None else {"emit": emit}),
+        )
+        return selected
 
     def _activate_session(self, claim):
         if (

@@ -186,11 +186,20 @@ class _Cursor:
             )
             self.rowcount = 1
         elif sql.startswith("UPDATE rt.advanced_options_preparation_work SET status=%s,failure_streak"):
-            (status, retry_at, terminal, retry_reason, requests, response_bytes, completed,
-             _revision, intent_id, stage, owner, epoch) = params
+            # r209: the evidence parameter is present only when the iso2 open set-aside tracks own failures (ON);
+            # otherwise the statement is r208's.
+            tracked = "evidence=%s," in sql
+            if tracked:
+                (status, evidence, retry_at, terminal, retry_reason, requests, response_bytes, completed,
+                 _revision, intent_id, stage, owner, epoch) = params
+            else:
+                (status, retry_at, terminal, retry_reason, requests, response_bytes, completed,
+                 _revision, intent_id, stage, owner, epoch) = params
             row = store.row(intent_id, stage)
             if (row["status"] == "RUNNING" and row["lease_owner"] == owner
                     and row["lease_epoch"] == epoch):
+                if tracked:
+                    row["evidence"] = _plain(evidence)
                 row.update(
                     status=status, failure_streak=row["failure_streak"] + 1,
                     next_retry_at=retry_at, lease_owner=None, lease_until=None,

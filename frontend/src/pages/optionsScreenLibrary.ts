@@ -1,6 +1,25 @@
 import type { EligibleChainRow, OptionDiscoveryCatalog, OptionScreenDefinitionSummary, OptionScreenOverrides } from '../services/api'
 
 export const OPTIONS_LIBRARY_KEY = 'options-screen-library-v1'
+
+/** Dec 6 (user, screener rebuild): the shared filter panel's tabs on the Options Screener. */
+export type OptionFilterTab = { key: string; label: string; fields: string[] }
+// ---- Options --------------------------------------------------------------------------------------------------
+
+export const OPTION_FILTER_TABS: OptionFilterTab[] = [
+  // Dec 6 (user, second pass): Option mark joins Contract, Volatility joins Activity, Advanced becomes Greeks (delta and
+  // gamma side by side).
+  { key: 'contract', label: 'Contract', fields: ['type', 'underlyer', 'model_mark'] },
+  { key: 'expiry', label: 'Expiry', fields: ['calendar_dte'] },
+  { key: 'moneyness', label: 'Moneyness', fields: ['otm_fraction'] },
+  { key: 'activity', label: 'Activity', fields: ['day_volume', 'open_interest', 'volume_open_interest_ratio', 'day_premium', 'spread_fraction', 'local_iv', 'iv_rank', 'iv_percentile'] },
+  { key: 'oi', label: 'OI change', fields: ['open_interest_change', 'open_interest_change_fraction'] },
+  { key: 'greeks', label: 'Greeks', fields: ['absolute_delta', 'local_gamma', 'local_theta_per_day', 'local_vega_per_vol_point'] },
+]
+
+/** Removed from the Options panel (Dec 6 review): the Underlying selector covers it; saved screens keep the bound. */
+export const OPTION_RETIRED_FIELDS = ['spot'] as const
+
 export type OptionsView = 'contracts' | 'packages' | 'chain'
 export type OptionsColumn = { key: string; label: string; locked?: boolean; group?: string; hiddenByDefault?: boolean; tip?: string }
 export const contractColumns: OptionsColumn[] = [
@@ -23,30 +42,36 @@ export const packageColumns: OptionsColumn[] = [
   { key: 'structure_risk_class', label: 'Risk class' }, { key: 'display_name', label: 'Model' },
   { key: 'market_data_time', label: 'Source (ET)' }, { key: 'eligibility', label: 'Eligibility' },
 ]
+// Dec 6 (user, screener rebuild): default columns are the contract, price, spread, activity and IV; the source time moves
+// to the banner above the table and the underlying spot to an optional column.
 export const chainColumns: OptionsColumn[] = [
-  { key: 'market_data_time', label: 'Source (ET)', group: 'Evidence' },
   { key: 'underlying', label: 'Ticker', group: 'Contract', locked: true },
   { key: 'contract', label: 'Contract', group: 'Contract', locked: true },
   { key: 'calendar_dte', label: 'DTE', group: 'Contract', tip: 'Calendar days to expiry at the retained source time.' },
-  { key: 'spot', label: 'Stock at source', group: 'Price & activity', tip: 'Underlying spot in the retained snapshot, not a live price.' },
   { key: 'otm_fraction', label: '% OTM', group: 'Price & activity', tip: 'Signed distance from spot to strike; negative means in the money.' },
   { key: 'model_mark', label: 'Option price / share', group: 'Price & activity', tip: 'Retained model mark in USD per share, not a current quote, last trade or fill.' },
+  { key: 'spread_fraction', label: 'Spread %', group: 'Price & activity', tip: 'Ask minus bid as a share of the midpoint of the retained quote. Unavailable without a two-sided quote.' },
   { key: 'day_volume', label: 'Volume', group: 'Price & activity', tip: 'Contract day volume in the retained snapshot.' },
-  { key: 'open_interest', label: 'OI', group: 'Price & activity', tip: 'Snapshot open interest, not intraday position changes.' },
+  { key: 'open_interest', label: 'OI', group: 'Price & activity', tip: 'Snapshot open interest: the previous settlement, not intraday position changes.' },
+  { key: 'open_interest_previous', label: 'Prior OI', group: 'Price & activity', hiddenByDefault: true, tip: "The previous session's open interest for this contract, from the previous close capture. Empty when the contract was not in that capture; its OI change is then not computed." },
+  { key: 'open_interest_change', label: 'OI change', group: 'Price & activity', hiddenByDefault: true, tip: "Open interest minus the previous session's. Open interest is the prior settlement, so this is what was opened or closed during the previous session. Unavailable when the comparison is not served or the contract has no previous value." },
+  { key: 'open_interest_change_fraction', label: 'OI change %', group: 'Price & activity', hiddenByDefault: true, tip: "OI change as a share of the previous session's open interest. Unavailable when that was zero or missing." },
+  { key: 'volume_open_interest_ratio', label: 'Volume / OI', group: 'Price & activity', tip: 'Unavailable when snapshot open interest is zero or missing.' },
+  { key: 'day_premium', label: 'Day premium', group: 'Price & activity', tip: 'Day volume x option price x 100 (USD).' },
   { key: 'local_iv', label: 'IV', group: 'Greeks & volatility', tip: 'Retained local model implied volatility, displayed as a percentage.' },
+  { key: 'iv_rank', label: 'IV rank', group: 'Greeks & volatility', hiddenByDefault: true, tip: "The underlying's 30-day at-the-money IV between its 252-session low (0%) and high (100%). SPY, QQQ and IWM only until the IV history covers the other underlyings." },
+  { key: 'iv_percentile', label: 'IV percentile', group: 'Greeks & volatility', hiddenByDefault: true, tip: "Share of the underlying's last 252 sessions with a lower 30-day IV. Same coverage as IV rank." },
   { key: 'local_delta', label: 'Delta', group: 'Greeks & volatility', hiddenByDefault: true, tip: 'Signed local model delta, not a calibrated probability.' },
   { key: 'absolute_delta', label: 'Absolute delta', group: 'Greeks & volatility', hiddenByDefault: true },
   { key: 'local_gamma', label: 'Gamma', group: 'Greeks & volatility', hiddenByDefault: true },
   { key: 'local_theta_per_day', label: 'Theta / day', group: 'Greeks & volatility', hiddenByDefault: true, tip: 'USD per share per day.' },
   { key: 'local_vega_per_vol_point', label: 'Vega / vol point', group: 'Greeks & volatility', hiddenByDefault: true, tip: 'USD per share per volatility percentage point.' },
   { key: 'local_rho_per_rate_point', label: 'Rho / rate point', group: 'Greeks & volatility', hiddenByDefault: true, tip: 'USD per share per interest-rate percentage point.' },
-  { key: 'volume_open_interest_ratio', label: 'Volume / OI', group: 'Price & activity', hiddenByDefault: true, tip: 'Unavailable when snapshot open interest is zero or missing.' },
-  { key: 'day_premium', label: 'Day premium', group: 'Price & activity', hiddenByDefault: true, tip: 'Day volume x option price x 100 (USD).' },
-  { key: 'open_interest_change', label: 'OI change', group: 'Price & activity', hiddenByDefault: true, tip: "Open interest minus the previous session's. Open interest is the prior settlement, so this is what was opened or closed during the previous session. Unavailable when the comparison is not served or the contract has no previous value." },
-  { key: 'open_interest_change_fraction', label: 'OI change %', group: 'Price & activity', hiddenByDefault: true, tip: "OI change as a share of the previous session's open interest. Unavailable when that was zero or missing." },
-  { key: 'coverage_source', label: 'Coverage', group: 'Evidence', hiddenByDefault: true, tip: 'BREADTH: the chain snapshot (not streamed, no detector evaluation). Empty: a streamed contract published by the Options window.' },
   { key: 'provider_iv', label: 'Provider IV', group: 'Greeks & volatility', hiddenByDefault: true, tip: "The data provider's implied volatility, shown beside ours (IV)." },
+  { key: 'spot', label: 'Stock at source', group: 'Price & activity', hiddenByDefault: true, tip: 'Underlying spot in the retained snapshot, not a live price.' },
   { key: 'bid_ask', label: 'Bid / ask', group: 'Price & activity', hiddenByDefault: true, tip: 'Retained quotes only; unavailable quotes are not inferred from model marks.' },
+  { key: 'market_data_time', label: 'Source (ET)', group: 'Evidence', hiddenByDefault: true, tip: 'Market time of the retained snapshot; the banner above the table gives the newest.' },
+  { key: 'coverage_source', label: 'Coverage', group: 'Evidence', hiddenByDefault: true, tip: 'BREADTH: the chain snapshot (not streamed, no detector evaluation). Empty: a streamed contract published by the Options window.' },
   { key: 'mark_market_data_time', label: 'Option price time (ET)', group: 'Evidence', hiddenByDefault: true },
   { key: 'mark_source', label: 'Option price basis', group: 'Evidence', hiddenByDefault: true },
   { key: 'first_observed_at', label: 'Observed (ET)', group: 'Evidence', hiddenByDefault: true },
@@ -83,10 +108,14 @@ const contractDetailGroups: Array<{ title: string; fields: Array<[keyof Eligible
     ['provider_iv', 'Provider IV', 'percent'], ['provider_delta', 'Provider delta', 'number'],
     ['provider_gamma', 'Provider gamma', 'number'], ['provider_theta', 'Provider theta / day', 'number'],
     ['provider_vega', 'Provider vega', 'number'],
+    ['iv_rank', 'Underlying IV rank (252 sessions)', 'percent'], ['iv_percentile', 'Underlying IV percentile (252 sessions)', 'percent'],
+    ['iv_rank_reason', 'Why IV rank is unavailable'],
   ] },
   { title: 'Activity', fields: [
     ['day_volume', 'Day volume (contracts)', 'number'], ['open_interest', 'Snapshot open interest', 'number'],
     ['volume_open_interest_ratio', 'Volume / OI ratio', 'number'], ['day_premium', 'Day premium (USD)', 'money'],
+    ['open_interest_previous', 'Prior session open interest', 'number'], ['open_interest_change', 'Open interest change', 'number'],
+    ['spread_fraction', 'Bid/ask spread / midpoint', 'percent'],
     ['last_trade_price', 'Last trade / share', 'money'], ['last_trade_at', 'Last trade (ET)', 'time'],
     ['coverage_source', 'Coverage'], ['screen_tier', 'Screen tier'],
   ] },
@@ -125,7 +154,7 @@ export function optionColumnPresets(view: OptionsView): Record<string, string[]>
     ...(view === 'chain' ? { 'Price / activity': visibleOptionsColumns(view).map(column => column.key) } : {}),
     All: all,
     'Greeks / volatility': [...shared, view === 'chain' ? 'model_mark' : 'mark', 'local_iv', ...(view === 'chain' ? ['local_delta', 'absolute_delta'] : ['local_delta']), 'local_gamma', ...(view === 'chain' ? ['local_theta_per_day', 'local_vega_per_vol_point', 'local_rho_per_rate_point'] : [])],
-    Activity: [...shared, 'day_volume', 'open_interest', 'volume_open_interest_ratio'],
+    Activity: [...shared, 'day_volume', 'open_interest', ...(view === 'chain' ? ['open_interest_previous', 'open_interest_change'] : []), 'volume_open_interest_ratio', ...(view === 'chain' ? ['day_premium', 'spread_fraction'] : [])],
   }
 }
 export type OptionsScreen = { id: string; name: string; query: Record<string, string>; created_at: string; updated_at: string }
@@ -210,7 +239,7 @@ export function switchOptionsView(params: URLSearchParams, view: OptionsView) {
 }
 
 export function screenQuery(params: URLSearchParams, catalog: OptionDiscoveryCatalog) {
-  return validateScreenQuery(Object.fromEntries([...params].filter(([key]) => !['screen', 'builtin', 'offset', 'session_date', 'cohort_id', 'snapshot_id'].includes(key))), catalog)
+  return validateScreenQuery(Object.fromEntries([...params].filter(([key]) => !['screen', 'builtin', 'new', 'offset', 'session_date', 'cohort_id', 'snapshot_id'].includes(key))), catalog)
 }
 
 export function readOptionsLibrary(storage: Pick<Storage, 'getItem'>, catalog: OptionDiscoveryCatalog): OptionsLibrary {
@@ -393,17 +422,10 @@ function localOptionTemplates(missing: string | undefined): OptionTemplate[] {
   ]
 }
 
-// Nov 22 (user): the panel's groups follow what the built-in screens filter on. A field the catalog does not publish
-// (the open interest change fields without their API switch) is not shown.
-export const optionFilterGroups: Record<string, string[]> = {
-  Expiration: ['calendar_dte'],
-  'Moneyness & delta': ['otm_fraction', 'absolute_delta'],
-  'Volume & open interest': ['day_volume', 'open_interest', 'volume_open_interest_ratio'],
-  Premium: ['day_premium'],
-  'Open interest change': ['open_interest_change', 'open_interest_change_fraction'],
-  'Volatility & Greeks': ['local_iv', 'local_gamma', 'local_theta_per_day', 'local_vega_per_vol_point'],
-  Price: ['model_mark', 'spot'],
-}
+// Nov 22 (user): the panel's groups follow what the built-in screens filter on. Dec 6: they are the shared panel's tabs
+// (screenerFilterModel); a field the catalog does not publish is not shown, and a retired field only as a chip.
+export const optionFilterGroups: Record<string, string[]> = Object.fromEntries(OPTION_FILTER_TABS
+  .map(tab => [tab.label, tab.fields.filter(field => field !== 'type' && field !== 'underlyer')] as const).filter(([, fields]) => fields.length > 0))
 
 /** Nov 22: one-click choices per filter, in the units the boxes use (percent for fraction fields). A choice sets both
  * bounds of its field; the built-in screens' own criteria are among them. */
@@ -420,10 +442,13 @@ export const optionFilterPresets: Record<string, OptionFilterPreset[]> = {
   open_interest_change_fraction: [{ label: 'Up 25%+', min: 25 }, { label: 'Up 50%+', min: 50 }, { label: 'Up 100%+', min: 100 }, { label: 'Down 25%+', max: -25 }, { label: 'Down 50%+', max: -50 }],
   local_iv: [{ label: 'Under 30%', max: 30 }, { label: '30%+', min: 30 }, { label: '50%+', min: 50 }, { label: '80%+', min: 80 }],
   model_mark: [{ label: 'Under $1', max: 1 }, { label: '$1-5', min: 1, max: 5 }, { label: '$5-20', min: 5, max: 20 }, { label: '$20+', min: 20 }],
+  spread_fraction: [{ label: 'Tight <=5%', max: 5 }, { label: '<=10%', max: 10 }, { label: '<=25%', max: 25 }],
+  iv_rank: [{ label: 'High 50%+', min: 50 }, { label: 'Very high 80%+', min: 80 }, { label: 'Low <=20%', max: 20 }],
+  iv_percentile: [{ label: 'High 50%+', min: 50 }, { label: 'Very high 80%+', min: 80 }, { label: 'Low <=20%', max: 20 }],
 }
 
 const sameNumber = (raw: string | undefined, value: number | undefined) => value == null ? raw == null || raw === '' : raw != null && raw.trim() !== '' && Number(raw) === value
-/** Whether the draft's two boxes of a field hold exactly this choice. */
+/** Whether the draft's two boxes of a field hold exactly this choice (the same rule as screenerFilterModel.presetMatches). */
 export const presetActive = (draft: Record<string, string>, field: string, preset: OptionFilterPreset) =>
   sameNumber(draft[`range_${field}_min`], preset.min) && sameNumber(draft[`range_${field}_max`], preset.max)
 /** The draft with a choice applied to its field (both bounds), or cleared when that choice is already on. */
@@ -439,7 +464,7 @@ export function togglePreset(draft: Record<string, string>, field: string, prese
 }
 
 export function independentScreenQuery(params: URLSearchParams, catalog: OptionDiscoveryCatalog) {
-  const raw = Object.fromEntries([...params].filter(([key]) => !['screen', 'builtin', 'offset', 'session_date', 'cohort_id', 'snapshot_id'].includes(key)))
+  const raw = Object.fromEntries([...params].filter(([key]) => !['screen', 'builtin', 'new', 'offset', 'session_date', 'cohort_id', 'snapshot_id'].includes(key)))
   if (raw.view && raw.view !== 'chain' || ['model', 'category', 'scope', 'preset'].some(key => key in raw)) throw new Error('This legacy screen uses alert-model output. Its saved definition is preserved; choose a contract screen from the library.')
   return validateScreenQuery({ ...raw, view: 'chain' }, catalog)
 }
@@ -455,4 +480,17 @@ export function optionRuleLabels(query: Record<string, string>, catalog: OptionD
     labels.push(`${spec.label}: ${lower != null ? `>= ${lower}` : ''}${lower != null && upper != null ? ', ' : ''}${upper != null ? `<= ${upper}` : ''}${spec.unit === 'fraction' ? '%' : ` ${spec.unit}`}`)
   }
   return labels.length ? labels : ['All eligible retained contracts']
+}
+
+/** Dec 6 (user): the displayed contracts as CSV (the visible columns, raw values; the contract column expands to its
+ * identifying fields and bid / ask to two columns). Text that a spreadsheet would run as a formula is prefixed with '. */
+export function optionsChainCsv(rows: Record<string, unknown>[], columns: string[], session?: string | null): string {
+  const keys = ['session', ...columns.flatMap(key => key === 'contract' ? ['contract_ticker', 'underlying', 'contract_type', 'strike', 'expiration_date']
+    : key === 'bid_ask' ? ['bid', 'ask'] : [key])].filter((key, index, all) => all.indexOf(key) === index)
+  const escape = (value: unknown) => {
+    const text = value == null ? '' : Array.isArray(value) ? value.join(' / ') : String(value)
+    const safe = typeof value === 'number' || !/^[=+\-@\t\r]/.test(text) ? text : `'${text}`
+    return `"${safe.replace(/"/g, '""')}"`
+  }
+  return [keys.map(escape).join(','), ...rows.map(row => keys.map(key => escape(key === 'session' ? session ?? '' : row[key])).join(','))].join('\r\n')
 }

@@ -331,7 +331,8 @@ class ScreeningInputLoader:
              known_by: datetime | None = None,
              allow_late_identity_continuity: bool = False,
              bar_shard: tuple[int, int] | None = None,
-             intraday_depth: IntradayHistoryDepth | None = None) -> RealtimeScreeningInput:
+             intraday_depth: IntradayHistoryDepth | None = None,
+             complete_session_history: bool | None = None) -> RealtimeScreeningInput:
         with self._lock:
             return load_screening_input(
                 cursor, cohort_id=cohort_id, session=session, cutoff=cutoff, source_generation=source_generation,
@@ -341,6 +342,7 @@ class ScreeningInputLoader:
                 allow_late_identity_continuity=allow_late_identity_continuity,
                 bar_shard=bar_shard,
                 intraday_depth=intraday_depth,
+                complete_session_history=complete_session_history,
             )
 
     def reset(self) -> None:

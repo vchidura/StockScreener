@@ -277,6 +277,9 @@ def _dell_cursor(activated=None, candidates=(("DELL", DELL),), sticky=()):
 
 def test_on_sets_the_name_aside_at_open_plus_n_and_wakes_the_allocation(monkeypatch, capsys):
     monkeypatch.setenv(OPEN_SET_ASIDE_SETTING, "ON")
+    # r207 iso2: the r206 statements exactly (the kill switch); with it unset (c) adds its two reads
+    # (tests/realtime/test_open_set_aside_stuck_stage_dec4.py).
+    monkeypatch.setenv("REALTIME_V3_REFERENCE_SET_ASIDE", "OFF")
     checked = OPEN + timedelta(minutes=5, seconds=1)
     cursor = _dell_cursor()
     assert _set_aside(cursor, checked) == ("DELL",)
@@ -298,7 +301,7 @@ def test_record_names_the_name_and_writes_nothing(monkeypatch, capsys):
     cursor = _dell_cursor()
     for _pass in range(3):
         assert _set_aside(cursor, OPEN + timedelta(minutes=6)) == ()
-    assert not any("UPDATE" in sql for sql, _params in cursor.executed)
+    assert not any(sql.lstrip().startswith("UPDATE") for sql, _params in cursor.executed)
     lines = _lines(capsys.readouterr().out, "OPTIONS_OPEN_SET_ASIDE")
     assert len(lines) == 1 and lines[0]["action"] == "WOULD_SET_ASIDE" and lines[0]["names"] == {"DELL": DELL}
 
@@ -313,7 +316,7 @@ def test_above_the_cap_waits_as_today(monkeypatch, capsys):
     three = (("DELL", DELL), ("MU", DELL.replace("DELL", "MU")), ("WMT", DELL.replace("DELL", "WMT")))
     cursor = _dell_cursor(candidates=three)
     assert _set_aside(cursor, OPEN + timedelta(minutes=6)) == ()
-    assert not any("UPDATE" in sql for sql, _params in cursor.executed)
+    assert not any(sql.lstrip().startswith("UPDATE") for sql, _params in cursor.executed)
     assert _lines(capsys.readouterr().out, "OPTIONS_OPEN_SET_ASIDE")[0]["action"] == "ABOVE_CAP_WAIT"
 
 
@@ -321,7 +324,7 @@ def test_after_activation_nothing_new_is_set_aside(monkeypatch):
     monkeypatch.setenv(OPEN_SET_ASIDE_SETTING, "ON")
     cursor = _dell_cursor(activated="binding")
     assert _set_aside(cursor, OPEN + timedelta(minutes=6)) == ()
-    assert not any("UPDATE" in sql for sql, _params in cursor.executed)
+    assert not any(sql.lstrip().startswith("UPDATE") for sql, _params in cursor.executed)
 
 
 def test_wake_on_updates_the_waiting_rows_and_record_only_counts(monkeypatch):

@@ -8,6 +8,7 @@ import test from 'node:test'
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r/g, '')
 const board = read('../src/pages/DashboardNext.tsx')
 const conditions = read('../src/pages/MarketConditionsPage.tsx')
+const sectors = read('../src/pages/SectorPerformancePage.tsx')
 const research = read('../src/pages/OptionsOverviewPage.tsx')
 const css = read('../src/pages/OptionsOverviewPage.css')
 
@@ -29,8 +30,12 @@ test('Market Conditions: one banner under the header, with the data facts; no se
   assert.doesNotMatch(conditions, /<strong>Session \{formatSession\(board\.session, true\)\} · prices as of/)
   assert.doesNotMatch(conditions, /updating…/)
   assert.match(conditions, /<section className=\{`ov-brief\$\{board\.stale \? ' is-stale' : ''\}`\} aria-label="Market summary">\n\s+<Radio size=\{15\} aria-hidden="true" \/>/)
-  for (const fact of ['tracked tickers', 'stored daily sessions', 'seasonality from stored monthly bars', 'no daily history', 'not in a sector'])
+  for (const fact of ['tracked tickers', 'stored daily sessions', 'no daily history'])
     assert.match(conditions, new RegExp(`ov-brief__facts[\\s\\S]*${fact}`))
+  // Dec 5 (user): the sector reads moved to Sector Performance, and their facts with them.
+  for (const fact of ['tracked tickers', 'stored daily sessions', 'seasonality from stored monthly bars', 'not in a sector'])
+    assert.match(sectors, new RegExp(`ov-brief__facts[\\s\\S]*${fact}`))
+  assert.doesNotMatch(sectors, /aria-label="Data stamp"/)
 })
 
 test('Options Research: the summary is the banner with the coverage line; no separate data stamp', () => {

@@ -30,6 +30,7 @@ from realtime.historical_reference_backfill import (
     encode_historical_reference_artifact,
     historical_fact_counts,
     historical_reference_blockers,
+    historical_treasury_sources,
     mark_historical_earnings_unavailable,
     persist_historical_reference_backfill_cursor,
 )
@@ -176,6 +177,7 @@ def _acquire(args, settings):
             "provider_requests": result.provider_requests,
             "response_bytes": result.response_bytes,
             "fact_counts": historical_fact_counts(result.facts),
+            "treasury_sources": historical_treasury_sources(result),
             "receipts": tuple({
                 "host": row.host,
                 "path": row.path,
